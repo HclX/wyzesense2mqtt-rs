@@ -82,14 +82,50 @@ impl SensorJob {
     }
 }
 
-/// The boards our sensor firmware runs on, by the sensor type they report.
-pub fn board_of(sensor_type: crate::protocol::telemetry::SensorType) -> Option<&'static str> {
-    use crate::protocol::telemetry::SensorType;
-    match sensor_type {
-        SensorType::ContactV1 => Some("contact-v1"),
-        SensorType::MotionV1 => Some("motion-v1"),
+/// Map OpenWyzeSense `boot_board()` CRC-32 IDs to OTA manifest board names.
+pub fn board_for_id(board_id: u32) -> Option<&'static str> {
+    match board_id {
+        0x8489_2881 => Some("contact-v1"), // crc32("Wyze Sense v1 contact")
+        0xc961_98da => Some("motion-v1"),  // crc32("Wyze Sense v1 motion")
         _ => None,
     }
+}
+
+/// Parse a release tag like `"v0.2.4"` or `"v0.2.5-3"` into the packed `u32`
+/// format `(major << 24) | (minor << 16) | (patch << 8) | commits`.
+pub fn parse_release_version_u32(v: &str) -> Option<u32> {
+    let s = v.trim().trim_start_matches(['v', 'V']);
+    let (main, commits) = match s.split_once('-') {
+        Some((m, c)) => {
+            let commits_str = c.split('-').next().unwrap_or("0");
+            (m, commits_str.parse::<u32>().ok()?)
+        }
+        None => (s, 0),
+    };
+    let mut parts = main.split('.');
+    let major = parts.next()?.parse::<u32>().ok()?;
+    let minor = parts.next()?.parse::<u32>().ok()?;
+    let patch = parts.next()?.parse::<u32>().ok()?;
+    if parts.next().is_some() || major > 255 || minor > 255 || patch > 255 || commits > 255 {
+        return None;
+    }
+    Some((major << 24) | (minor << 16) | (patch << 8) | commits)
+}
+
+/// Returns the OTA board name if and only if `s` has reported OpenWyzeSense
+/// info (`s.ows`), is dual-slot (`slot >= 0`), maps to a supported OTA board,
+/// and `target_release` is strictly newer than `s.ows.fw_version`.
+pub fn sensor_ota_board(s: &crate::protocol::sensor::WyzeSensor, target_release: &str) -> Option<&'static str> {
+    let info = s.ows.as_ref()?;
+    if info.slot < 0 {
+        return None;
+    }
+    let board = board_for_id(info.board_id)?;
+    let target = parse_release_version_u32(target_release)?;
+    if target <= info.fw_version {
+        return None;
+    }
+    Some(board)
 }
 
 /// How long a gateway's reading of a sensor counts.
@@ -169,6 +205,37 @@ impl Firmware {
         let gateway = gateway_owned.as_str();
         if !matches!(board, "contact-v1" | "motion-v1") {
             return Err(format!("no sensor firmware for board {}", board));
+        }
+        {
+            let target_ver = parse_release_version_u32(RELEASE_VERSION)
+                .ok_or_else(|| format!("invalid target release version {}", RELEASE_VERSION))?;
+            let manager = self.local.sensor_manager.lock().unwrap();
+            let sensors = manager.get_sensors();
+            for m in &macs {
+                let s = sensors
+                    .get(m)
+                    .ok_or_else(|| format!("sensor {} is not registered", m))?;
+                let info = s.ows.as_ref().ok_or_else(|| {
+                    format!("sensor {} has not reported OpenWyzeSense firmware info (stock or unknown)", m)
+                })?;
+                if info.slot < 0 {
+                    return Err(format!("sensor {} is a single-slot build and cannot receive OTA", m));
+                }
+                let actual_board = board_for_id(info.board_id).ok_or_else(|| {
+                    format!("sensor {} board ID 0x{:08x} is not supported for OTA", m, info.board_id)
+                })?;
+                if actual_board != board {
+                    return Err(format!("sensor {} is a {} board, not {}", m, actual_board, board));
+                }
+                if target_ver <= info.fw_version {
+                    return Err(format!(
+                        "sensor {} is already running {} (target {})",
+                        m,
+                        crate::protocol::sensor::format_ows_version(info.fw_version),
+                        RELEASE_VERSION
+                    ));
+                }
+            }
         }
         let targets: Vec<[u8; 8]> = macs.iter().map(|m| mac_bytes(m)).collect::<Result<_, _>>()?;
         if targets.is_empty() {
@@ -354,6 +421,49 @@ mod tests {
         assert_eq!(state_of(1), SensorState::Failed);
         assert_eq!(mac_bytes("777b42df").unwrap(), *b"777B42DF");
         assert!(mac_bytes("777B42").is_err());
+    }
+
+    #[test]
+    fn ota_gating_by_ows_info() {
+        use crate::config::state::OwsPersistedInfo;
+        use crate::protocol::sensor::WyzeSensor;
+        use crate::protocol::telemetry::SensorType;
+
+        assert_eq!(board_for_id(0x8489_2881), Some("contact-v1"));
+        assert_eq!(board_for_id(0xc961_98da), Some("motion-v1"));
+        assert_eq!(board_for_id(0x8a28_da17), None); // LaunchPad not in manifest
+        assert_eq!(parse_release_version_u32("v0.2.4"), Some(0x0002_0400));
+        assert_eq!(parse_release_version_u32("v0.2.5-34-gb65af72"), Some(0x0002_0522));
+
+        let mut s = WyzeSensor::new("77BD514D".into(), SensorType::ContactV1, "Test".into());
+        // Stock sensor (ows: None) -> never updatable
+        assert_eq!(sensor_ota_board(&s, "v0.2.4"), None);
+
+        // Single-slot build (slot: -1) -> never updatable
+        s.ows = Some(OwsPersistedInfo {
+            board_id: 0x8489_2881,
+            fw_version: 0x0002_0300,
+            slot: -1,
+            confirmed: true,
+            cfg_type: 0x0E,
+            last_seen: 100,
+        });
+        assert_eq!(sensor_ota_board(&s, "v0.2.4"), None);
+
+        // Older dual-slot contact-v1 -> updatable
+        s.ows.as_mut().unwrap().slot = 0;
+        assert_eq!(sensor_ota_board(&s, "v0.2.4"), Some("contact-v1"));
+
+        // Equal or newer version -> not updatable
+        s.ows.as_mut().unwrap().fw_version = 0x0002_0400;
+        assert_eq!(sensor_ota_board(&s, "v0.2.4"), None);
+        s.ows.as_mut().unwrap().fw_version = 0x0002_0500;
+        assert_eq!(sensor_ota_board(&s, "v0.2.4"), None);
+
+        // Unsupported board -> not updatable
+        s.ows.as_mut().unwrap().fw_version = 0x0002_0300;
+        s.ows.as_mut().unwrap().board_id = 0x8a28_da17;
+        assert_eq!(sensor_ota_board(&s, "v0.2.4"), None);
     }
 }
 

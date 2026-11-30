@@ -18,6 +18,10 @@ pub const SUB_OTA_DATA: u8 = 0x12;
 pub const SUB_OTA_DONE: u8 = 0x13;
 pub const SUB_OVERHEARD: u8 = 0x20;
 pub const SUB_ADDR_RANGE: u8 = 0x23;
+pub const SUB_SENSOR_INFO: u8 = 0x24;
+pub const SUB_REQ_SENSOR_INFO: u8 = 0x25;
+pub const SUB_SENSOR_DEBUG: u8 = 0x26;
+pub const SUB_GW_BOOT: u8 = 0x27;
 
 pub const NV_ADD_SENSOR: u8 = 0x03;
 pub const NV_GET_SENSOR: u8 = 0x04;
@@ -218,6 +222,120 @@ pub fn parse_overheard(p: &[u8]) -> Result<(u16, &[u8]), String> {
     Ok((u16::from_le_bytes([p[1], p[2]]), &p[3..]))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwsSensorInfo {
+    pub timestamp_ms: u64,
+    pub mac: String,
+    pub format_ver: u8,
+    /// Slot: -1 for single-slot build, 0 for slot A, 1 for slot B.
+    pub slot: i8,
+    pub confirmed: bool,
+    pub gw_ours: bool,
+    pub ota_window: bool,
+    pub cfg_type: u8,
+    pub fw_version: u32,
+    pub board_id: u32,
+    pub rssi: i8,
+}
+
+/// `OWS_SUB_SENSOR_INFO` (32 bytes):
+/// `[0] = 0x24`, `[1..9] = time_ms_be64`, `[9] = 0xC4 (APP_OWS_INFO)`,
+/// `[10..18] = mac[8]`, `[18] = format_ver`, `[19] = flags`, `[20] = cfg_type`,
+/// `[21..25] = fw_version_be32`, `[25..29] = board_id_be32`, `[29..31] = reserved`,
+/// `[31] = rssi as i8`.
+pub fn parse_sensor_info(p: &[u8]) -> Result<OwsSensorInfo, String> {
+    if p.len() < 32 || p[0] != SUB_SENSOR_INFO || p[9] != 0xC4 {
+        return Err(format!("bad sensor info report: {:02x?}", p));
+    }
+    let timestamp_ms = u64::from_be_bytes(p[1..9].try_into().unwrap());
+    let mac = String::from_utf8(p[10..18].to_vec())
+        .map_err(|_| "bad sensor info MAC (non-UTF8)".to_string())?;
+    let format_ver = p[18];
+    let flags = p[19];
+    let slot = match flags & 0x03 {
+        1 => 0,
+        2 => 1,
+        _ => -1,
+    };
+    Ok(OwsSensorInfo {
+        timestamp_ms,
+        mac,
+        format_ver,
+        slot,
+        confirmed: (flags & (1 << 2)) != 0,
+        gw_ours: (flags & (1 << 3)) != 0,
+        ota_window: (flags & (1 << 4)) != 0,
+        cfg_type: p[20],
+        fw_version: u32::from_be_bytes(p[21..25].try_into().unwrap()),
+        board_id: u32::from_be_bytes(p[25..29].try_into().unwrap()),
+        rssi: p[31] as i8,
+    })
+}
+
+/// `OWS_SUB_REQ_SENSOR_INFO`: `[0x25, mac[8]]`.
+pub fn build_req_sensor_info(mac: &str) -> Result<Vec<u8>, String> {
+    let b = mac.as_bytes();
+    if b.len() != 8 {
+        return Err(format!("bad sensor mac length for req_sensor_info: {:?}", mac));
+    }
+    let mut out = Vec::with_capacity(9);
+    out.push(SUB_REQ_SENSOR_INFO);
+    out.extend_from_slice(b);
+    Ok(out)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwsSensorDebug {
+    pub timestamp_ms: u64,
+    pub mac: String,
+    pub data: Vec<u8>,
+    pub rssi: i8,
+}
+
+/// `OWS_SUB_SENSOR_DEBUG`:
+/// `[0] = 0x26`, `[1..9] = time_ms_be64`, `[9..17] = mac[8]`, `[17] = len`,
+/// `[18..18+len] = data`, `[18+len] = rssi as i8`.
+pub fn parse_sensor_debug(p: &[u8]) -> Result<OwsSensorDebug, String> {
+    if p.len() < 19 || p[0] != SUB_SENSOR_DEBUG {
+        return Err(format!("bad sensor debug report: {:02x?}", p));
+    }
+    let len = p[17] as usize;
+    if len > 18 || p.len() < 19 + len {
+        return Err(format!("bad sensor debug length {}: {:02x?}", len, p));
+    }
+    let timestamp_ms = u64::from_be_bytes(p[1..9].try_into().unwrap());
+    let mac = String::from_utf8(p[9..17].to_vec())
+        .map_err(|_| "bad sensor debug MAC (non-UTF8)".to_string())?;
+    Ok(OwsSensorDebug {
+        timestamp_ms,
+        mac,
+        data: p[18..18 + len].to_vec(),
+        rssi: p[18 + len] as i8,
+    })
+}
+
+/// `OWS_SUB_GW_BOOT`: `[0x27, reset_source, radio_ok]`.
+pub fn parse_gw_boot(p: &[u8]) -> Result<(u8, bool), String> {
+    if p.len() < 3 || p[0] != SUB_GW_BOOT {
+        return Err(format!("bad gw boot report: {:02x?}", p));
+    }
+    Ok((p[1], p[2] != 0))
+}
+
+pub fn reset_source_name(src: u8) -> &'static str {
+    match src {
+        0 => "PWR_ON",
+        1 => "PIN_RESET",
+        2 => "VDDS_LOSS",
+        3 => "VDD_LOSS",
+        4 => "VDDR_LOSS",
+        5 => "CLK_LOSS",
+        6 => "SYSRESET",
+        7 => "WARMRESET_WDT",
+        _ => "UNKNOWN",
+    }
+}
+
 /// The address range a gateway gets right before it pairs: everything above
 /// the highest short address any gateway in the network already uses, so the
 /// new sensor cannot collide with one paired elsewhere.
@@ -335,5 +453,49 @@ mod tests {
         assert!(is_zero_mac("\0\0\0\0\0\0\0\0"));
         assert!(is_zero_mac("00000000"));
         assert!(!is_zero_mac("77BD514D"));
+    }
+
+    #[test]
+    fn sensor_info_round_trip() {
+        let mut p = vec![SUB_SENSOR_INFO];
+        p.extend_from_slice(&1700000000123u64.to_be_bytes());
+        p.push(0xC4);
+        p.extend_from_slice(b"77FED830");
+        p.push(0x01); // format_ver
+        p.push(0x02 | (1 << 2) | (1 << 3)); // slot B (2), confirmed, gw_ours
+        p.push(0x0E); // cfg_type
+        p.extend_from_slice(&0x0002_0503u32.to_be_bytes());
+        p.extend_from_slice(&0x8a28_da17u32.to_be_bytes());
+        p.extend_from_slice(&[0x00, 0x00]);
+        p.push((-54i8) as u8);
+        let info = parse_sensor_info(&p).unwrap();
+        assert_eq!(info.mac, "77FED830");
+        assert_eq!(info.timestamp_ms, 1700000000123);
+        assert_eq!(info.slot, 1);
+        assert!(info.confirmed);
+        assert!(info.gw_ours);
+        assert!(!info.ota_window);
+        assert_eq!(info.cfg_type, 0x0E);
+        assert_eq!(info.fw_version, 0x0002_0503);
+        assert_eq!(info.board_id, 0x8a28_da17);
+        assert_eq!(info.rssi, -54);
+
+        let req = build_req_sensor_info("77FED830").unwrap();
+        assert_eq!(req, b"\x2577FED830");
+    }
+
+    #[test]
+    fn sensor_debug_round_trip() {
+        let mut p = vec![SUB_SENSOR_DEBUG];
+        p.extend_from_slice(&1700000000456u64.to_be_bytes());
+        p.extend_from_slice(b"7779519F");
+        p.push(4);
+        p.extend_from_slice(&[0x01, 0x0b, 0xf6, 0x0b]);
+        p.push((-61i8) as u8);
+        let dbg = parse_sensor_debug(&p).unwrap();
+        assert_eq!(dbg.timestamp_ms, 1700000000456);
+        assert_eq!(dbg.mac, "7779519F");
+        assert_eq!(dbg.data, vec![0x01, 0x0b, 0xf6, 0x0b]);
+        assert_eq!(dbg.rssi, -61);
     }
 }

@@ -303,7 +303,7 @@ impl Engine {
         // OpenWyzeSense replies all share 0x53F1 and are told apart by sub-ID.
         // An overheard report (sub 0x20) is unsolicited and completes nothing.
         match (cmd, pkt.payload_bytes().and_then(|b| b.first())) {
-            (ows::CMD_OWS_RESPONSE, Some(&ows::SUB_OVERHEARD)) => None,
+            (ows::CMD_OWS_RESPONSE, Some(&ows::SUB_OVERHEARD | &ows::SUB_SENSOR_INFO | &ows::SUB_SENSOR_DEBUG | &ows::SUB_GW_BOOT)) => None,
             (ows::CMD_OWS_RESPONSE, Some(&sub)) => Some(ows::response_key(sub)),
             _ => Some(cmd),
         }
@@ -436,17 +436,57 @@ impl Engine {
                 }
             }
             ows::CMD_OWS_RESPONSE => {
-                // A roaming gateway's report of another gateway's sensor.
-                if let Some(bytes) = pkt.payload_bytes().filter(|b| b.first() == Some(&ows::SUB_OVERHEARD)) {
-                    match ows::parse_overheard(bytes)
-                        .and_then(|(short, alarm)| Ok((short, DongleEvent::parse_alarm1(alarm).map_err(|e| e.to_string())?)))
-                    {
-                        Ok((short, mut evt)) => {
-                            evt.dongle_mac = shared_dongle_mac.lock().unwrap().clone();
-                            evt.overheard_short = Some(short);
-                            let _ = event_tx.send(evt).await;
+                // Unsolicited OpenWyzeSense gateway reports (overheard roaming traffic or sensor info).
+                if let Some(bytes) = pkt.payload_bytes() {
+                    match bytes.first().copied() {
+                        Some(ows::SUB_OVERHEARD) => {
+                            match ows::parse_overheard(bytes)
+                                .and_then(|(short, alarm)| Ok((short, DongleEvent::parse_alarm1(alarm).map_err(|e| e.to_string())?)))
+                            {
+                                Ok((short, mut evt)) => {
+                                    evt.dongle_mac = shared_dongle_mac.lock().unwrap().clone();
+                                    evt.overheard_short = Some(short);
+                                    let _ = event_tx.send(evt).await;
+                                }
+                                Err(e) => warn!("Failed to parse overheard report: {}", e),
+                            }
                         }
-                        Err(e) => warn!("Failed to parse overheard report: {}", e),
+                        Some(ows::SUB_SENSOR_INFO) => {
+                            match ows::parse_sensor_info(bytes) {
+                                Ok(info) => {
+                                    let mut evt = DongleEvent::from_ows_sensor_info(info);
+                                    evt.dongle_mac = shared_dongle_mac.lock().unwrap().clone();
+                                    let _ = event_tx.send(evt).await;
+                                }
+                                Err(e) => warn!("Failed to parse OWS sensor info: {}", e),
+                            }
+                        }
+                        Some(ows::SUB_SENSOR_DEBUG) => {
+                            match ows::parse_sensor_debug(bytes) {
+                                Ok(dbg) => {
+                                    let mut evt = DongleEvent::from_ows_sensor_debug(dbg);
+                                    evt.dongle_mac = shared_dongle_mac.lock().unwrap().clone();
+                                    let _ = event_tx.send(evt).await;
+                                }
+                                Err(e) => warn!("Failed to parse OWS sensor debug: {}", e),
+                            }
+                        }
+                        Some(ows::SUB_GW_BOOT) => {
+                            match ows::parse_gw_boot(bytes) {
+                                Ok((src, radio_ok)) => {
+                                    let mac = shared_dongle_mac.lock().unwrap().clone().unwrap_or_else(|| "?".into());
+                                    warn!(
+                                        "Gateway {} booted/reset: source={} ({}), radio_ok={}",
+                                        mac,
+                                        src,
+                                        ows::reset_source_name(src),
+                                        radio_ok
+                                    );
+                                }
+                                Err(e) => warn!("Failed to parse OWS gw boot: {}", e),
+                            }
+                        }
+                        _ => {}
                     }
                 }
             }

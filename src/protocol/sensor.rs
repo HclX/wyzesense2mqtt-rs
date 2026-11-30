@@ -89,6 +89,8 @@ pub struct WyzeSensor {
     /// How strongly each gateway heard it last, and when (unix seconds); not
     /// persisted. Gateways sharing a network all hear a sensor.
     pub heard: std::collections::HashMap<String, (i8, u64)>,
+    /// OpenWyzeSense firmware & board identity reported by the sensor (`APP_OWS_INFO`).
+    pub ows: Option<crate::config::state::OwsPersistedInfo>,
 }
 
 /// The gateway that heard a sensor best within the last 10 minutes before `now`.
@@ -101,6 +103,18 @@ pub fn best_recent(heard: &std::collections::HashMap<String, (i8, u64)>, now: u6
 }
 
 /// The signal strength a report carries, if any.
+pub fn format_ows_version(v: u32) -> String {
+    let major = (v >> 24) & 0xFF;
+    let minor = (v >> 16) & 0xFF;
+    let patch = (v >> 8) & 0xFF;
+    let commits = v & 0xFF;
+    if commits == 0 {
+        format!("v{}.{}.{}", major, minor, patch)
+    } else {
+        format!("v{}.{}.{}-{}", major, minor, patch, commits)
+    }
+}
+
 pub fn report_rssi(data: &TelemetryData) -> Option<i8> {
     match data {
         TelemetryData::Heartbeat { rssi, .. }
@@ -109,6 +123,8 @@ pub fn report_rssi(data: &TelemetryData) -> Option<i8> {
         | TelemetryData::Climate { rssi, .. }
         | TelemetryData::Leak { rssi, .. }
         | TelemetryData::Keypad { rssi, .. } => Some(*rssi),
+        TelemetryData::OwsSensorInfo(info) => Some(info.rssi),
+        TelemetryData::OwsSensorDebug(dbg) => Some(dbg.rssi),
         _ => None,
     }
 }
@@ -251,6 +267,7 @@ impl WyzeSensor {
             state,
             dongle_mac: None,
             heard: Default::default(),
+            ows: None,
         }
     }
 
@@ -289,6 +306,10 @@ impl WyzeSensor {
         }
         self.rssi_dbm = cached.signal;
         self.heard = cached.heard.iter().map(|(g, h)| (g.clone(), (h.rssi, h.at))).collect();
+        self.ows = cached.ows.clone();
+        if let Some(ref ows) = self.ows {
+            self.sw_version = format_ows_version(ows.fw_version);
+        }
         self.last_seen = cached.last_seen;
         self.state = cached.state.clone();
         self.is_online = now.saturating_sub(self.last_seen) <= self.timeout_sec;
@@ -327,6 +348,26 @@ impl WyzeSensor {
             TelemetryData::Keypad { battery, rssi, sequence, .. } =>
                 (Some(*battery), Some(*rssi), None, Some(*sequence as u16)),
             TelemetryData::Scanned { .. } => (Some(100), Some(0), None, None),
+            TelemetryData::OwsSensorInfo(info) => {
+                self.rssi_dbm = info.rssi;
+                self.sw_version = format_ows_version(info.fw_version);
+                self.ows = Some(crate::config::state::OwsPersistedInfo {
+                    board_id: info.board_id,
+                    fw_version: info.fw_version,
+                    slot: info.slot,
+                    confirmed: info.confirmed,
+                    cfg_type: info.cfg_type,
+                    last_seen: self.last_seen,
+                });
+                (None, None, None, None)
+            }
+            TelemetryData::OwsSensorDebug(dbg) => {
+                self.rssi_dbm = dbg.rssi;
+                if dbg.data.first() == Some(&0x01) && dbg.data.len() >= 13 {
+                    self.die_temperature_c = Some(dbg.data[11] as i8);
+                }
+                (None, None, None, None)
+            }
             _ => (None, None, None, None),
         };
 
@@ -401,6 +442,7 @@ impl WyzeSensor {
             // Common events handled by all sensor types (including Unknown that couldn't be upgraded)
             (_, TelemetryData::Heartbeat { .. } | TelemetryData::AlarmData { .. }
                | TelemetryData::Scanned { .. } | TelemetryData::Paired { .. }
+               | TelemetryData::OwsSensorInfo(_) | TelemetryData::OwsSensorDebug(_)
                | TelemetryData::Offline | TelemetryData::UnknownEvent(_)) => Ok(()),
             (state, other) => {
                 warn!("Sensor (MAC={}) with state {:?} received unexpected telemetry event: {:?}",
@@ -1017,6 +1059,7 @@ impl SensorManager {
                     .iter()
                     .map(|(g, (rssi, at))| (g.clone(), crate::config::state::HeardBy { rssi: *rssi, at: *at }))
                     .collect(),
+                ows: sensor.ows.clone(),
             });
         }
         system_state.save_to_yaml_atomic(&self.state_path)?;
@@ -1231,6 +1274,36 @@ impl SensorManager {
             }
         }
         if success {
+            if let TelemetryData::OwsSensorDebug(ref dbg) = event.data {
+                if dbg.data.first() == Some(&0x01) && dbg.data.len() >= 13 {
+                    let idle_mv = u16::from_be_bytes([dbg.data[1], dbg.data[2]]);
+                    let tx_min_mv = u16::from_be_bytes([dbg.data[3], dbg.data[4]]);
+                    let tx_post_mv = u16::from_be_bytes([dbg.data[5], dbg.data[6]]);
+                    let flash_min_mv = u16::from_be_bytes([dbg.data[7], dbg.data[8]]);
+                    let tx_count = u16::from_be_bytes([dbg.data[9], dbg.data[10]]);
+                    let temp_c = dbg.data[11] as i8;
+                    let flags = dbg.data[12];
+                    let delta_mv = idle_mv as i32 - tx_min_mv as i32;
+                    let ts_s = event.timestamp.duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_secs();
+                    info!(
+                        "Battery debug {}: idle={}mV tx_min={}mV tx_post={}mV delta={}mV flash_min={}mV tx_count={} temp={}C flags=0x{:02x} rssi={}",
+                        dbg.mac, idle_mv, tx_min_mv, tx_post_mv, delta_mv, flash_min_mv, tx_count, temp_c, flags, dbg.rssi
+                    );
+                    let csv_path = std::path::Path::new(&self.state_path).with_file_name("bat-debug.csv");
+                    let needs_header = !csv_path.exists();
+                    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&csv_path) {
+                        use std::io::Write;
+                        if needs_header {
+                            let _ = writeln!(f, "ts_s,mac,idle_mv,tx_min_mv,tx_post_mv,delta_mv,flash_min_mv,tx_count,temp_c,flags,rssi");
+                        }
+                        let _ = writeln!(
+                            f,
+                            "{},{},{},{},{},{},{},{},{},0x{:02x},{}",
+                            ts_s, dbg.mac, idle_mv, tx_min_mv, tx_post_mv, delta_mv, flash_min_mv, tx_count, temp_c, flags, dbg.rssi
+                        );
+                    }
+                }
+            }
             let _ = self.save_state_to_disk();
         }
         success
@@ -1529,6 +1602,7 @@ mod tests {
                 state: SensorState::Leak { is_wet: false, probe_is_wet: None },
                 dongle_mac: Some("778B5F63".to_string()),
                 heard: Default::default(),
+                ows: None,
             },
         );
         state.sensors.insert(
@@ -1545,6 +1619,7 @@ mod tests {
                 state: SensorState::Leak { is_wet: false, probe_is_wet: None },
                 dongle_mac: Some("778B5F63".to_string()),
                 heard: Default::default(),
+                ows: None,
             },
         );
         state.save_to_yaml_atomic(&state_path).unwrap();
