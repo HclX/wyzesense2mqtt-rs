@@ -99,7 +99,22 @@ async fn ctx(tag: &str, ours: bool) -> Ctx {
     let exit = engine.start();
     engine.initialize_handshake().await.unwrap();
     let list = engine.get_sensor_list().await.unwrap();
-    sm.lock().unwrap().assign_dongle(GW, &list);
+    {
+        let mut mgr = sm.lock().unwrap();
+        mgr.assign_dongle(GW, &list);
+        if ours {
+            if let Some(s) = mgr.get_sensors_mut().get_mut(S) {
+                s.ows = Some(wyzesense2mqtt_rs::config::state::OwsPersistedInfo {
+                    board_id: 0x8489_2881,
+                    fw_version: 0x0002_0300,
+                    slot: 0,
+                    confirmed: true,
+                    cfg_type: 0x01,
+                    last_seen: 0,
+                });
+            }
+        }
+    }
     engines.lock().await.insert(GW.into(), engine);
     roaming.gateway_connected(GW).await;
 

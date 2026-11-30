@@ -559,6 +559,7 @@ fn sensor_info_to_json(s: &crate::protocol::sensor::WyzeSensor) -> serde_json::V
         "state": s.state,
         "dongle_mac": s.dongle_mac,
         "heard": heard,
+        "ows": s.ows,
     })
 }
 
@@ -582,6 +583,7 @@ async fn list_sensors(
             state: sensor.state.clone(),
             dongle_mac: sensor.dongle_mac.clone(),
             heard: Default::default(),
+            ows: sensor.ows.clone(),
         })
         .collect();
     sensors.sort_by_key(|s| s.mac.clone());
@@ -606,6 +608,7 @@ async fn list_cached_sensors(
             state: sensor.state.clone(),
             dongle_mac: sensor.dongle_mac.clone(),
             heard: Default::default(),
+            ows: sensor.ows.clone(),
         }
     }).collect();
     sensors.sort_by_key(|s| s.mac.clone());
@@ -1309,7 +1312,7 @@ const HTML_CONTENT: &str = concat!(r##"
             const ota = f?.ota;
             if (!ota || !ota.supported) return null;
             const entry = (ota.sensors || []).find(x => x.mac === s.mac);
-            if (!entry || !entry.board) return null;
+            if (!entry || !entry.board || !entry.updatable) return null;
             return {board: entry.board, target: fwData.release || "", entry};
         }
         function sensorJobRow(mac) {

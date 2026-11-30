@@ -342,16 +342,19 @@ impl Firmware {
                     // sharing a network each hear the sensor, and the update has
                     // to go through the one the sensor talks to.
                     .filter_map(|s| {
-                        let board = match (sensors::board_of(s.sensor_type), s.sensor_type) {
-                            (Some(b), _) => Some(b),
-                            // Not reported since start-up: it may be one of ours.
-                            (None, crate::protocol::telemetry::SensorType::Unknown(_)) => None,
-                            _ => return None,
-                        };
+                        let ows = s.ows.as_ref()?;
+                        let board = sensors::board_for_id(ows.board_id);
+                        let updatable = sensors::sensor_ota_board(s, RELEASE_VERSION).is_some();
                         let best = sensors::best_gateway(s);
                         Some(serde_json::json!({
                             "mac": s.mac,
                             "board": board,
+                            "board_id": format!("0x{:08x}", ows.board_id),
+                            "fw_version": crate::protocol::sensor::format_ows_version(ows.fw_version),
+                            "fw_version_u32": ows.fw_version,
+                            "slot": ows.slot,
+                            "confirmed": ows.confirmed,
+                            "updatable": updatable,
                             "heard_here": best.as_ref().map(|(g, _)| g == &mac).unwrap_or(s.dongle_mac.as_deref() == Some(mac.as_str())),
                             "heard_by": best.as_ref().map(|(g, _)| g.clone()).or_else(|| s.dongle_mac.clone()),
                             "rssi_here": sensors::recent(s, &mac),
