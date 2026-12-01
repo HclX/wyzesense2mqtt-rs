@@ -1318,6 +1318,7 @@ mod tests {
             event_type: 0xA3,
             data: TelemetryData::Scanned { version: 25 },
             dongle_mac: Some("DONGLE_B".to_string()),
+            overheard_short: None,
         };
         manager.lock().unwrap().dispatch_event(&scan_evt);
         assert_eq!(

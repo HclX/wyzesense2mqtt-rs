@@ -2800,6 +2800,8 @@ mod tests {
             dongle_status_tx,
             bridge_auth_token: None,
             bridge: fast_settings(),
+            firmware: None,
+            roaming: None,
         });
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2976,6 +2978,8 @@ vm.runInContext(scriptCode, ctx);
             dongle_status_tx,
             bridge_auth_token: None,
             bridge: fast_settings(),
+            firmware: None,
+            roaming: None,
         });
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

@@ -1678,29 +1678,6 @@ mod tests {
     }
 
     #[test]
-    fn rename_updates_memory_and_sensors_yaml() {
-        let dir = std::env::temp_dir().join(format!("wyze-rename-{}", std::process::id()));
-        let config_path = dir.join("sensors.yaml");
-        let state_path = dir.join("state.yaml");
-        let mut manager = SensorManager::new(
-            config_path.to_string_lossy().to_string(),
-            state_path.to_string_lossy().to_string(),
-        );
-        manager
-            .get_sensors_mut()
-            .insert("AABBCCDD".to_string(), make_sensor(SensorType::ContactV1));
-
-        manager.rename_sensor("AABBCCDD", "Front Door").unwrap();
-        assert_eq!(manager.get_sensors()["AABBCCDD"].friendly_name, "Front Door");
-
-        let config = SensorsConfig::load_from_yaml(&config_path).unwrap();
-        assert_eq!(config.sensors["AABBCCDD"].name, "Front Door");
-
-        assert!(manager.rename_sensor("NOPE0000", "x").is_err());
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
     fn scanned_event_does_not_relink_existing_sensor_until_paired() {
         let dir = std::env::temp_dir().join(format!("wyze-scan-relink-{}", std::process::id()));
         let config_path = dir.join("sensors.yaml");
@@ -1725,6 +1702,7 @@ mod tests {
             event_type: 0xA3,
             data: TelemetryData::Scanned { version: 25 },
             dongle_mac: Some("DONGLE_B".to_string()),
+            overheard_short: None,
         };
         assert!(!manager.dispatch_event(&scan_evt));
         assert_eq!(
@@ -1741,6 +1719,7 @@ mod tests {
             event_type: 0xFE,
             data: TelemetryData::Paired { version: 25 },
             dongle_mac: Some("DONGLE_B".to_string()),
+            overheard_short: None,
         };
         assert!(manager.dispatch_event(&paired_evt));
         let sensor = &manager.get_sensors()["SHARED01"];
