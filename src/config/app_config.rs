@@ -399,15 +399,24 @@ bridge:
   enabled: false
   # auth_token: "your_secret_token"
 
-# OpenWyzeSense gateway features (off unless turned on, except roaming, which
-# is automatic; stock dongles are detected and never touched). Per-gateway
-# settings override the defaults.
+# OpenWyzeSense gateway features (announce and roaming are automatic;
+# stock dongles are detected and never touched). Per-gateway settings
+# override the defaults.
 openwyzesense:
   dedup: false            # forward each sensor resend once
   fix_zero_mac: false     # name v1 contacts' zero-MAC reports
+  announce: true          # advertise OpenWyzeSense capabilities (enables sensor version reporting)
   # roam: true            # roaming between gateways sharing one network identity: automatic when unset
   roam_hysteresis_db: 10  # how much stronger another gateway must hear a sensor to take it
-  # firmware_source: "/path/to/release"  # dongle firmware: a local release directory or URL (default: GitHub release)
+  # firmware_source: "/path/to/release"  # optional local release directory or URL template
+  ota:
+    enabled: true                         # background catalog sync (never auto-flashes)
+    channel: "stable"                     # "stable" or "prerelease"
+    # catalog_url: "https://raw.githubusercontent.com/HclX/openwyzesense/ota-catalog/ota-catalog.json"
+    check_interval_hours: 6               # periodic catalog check interval
+    auto_download: true                   # pre-cache verified assets for connected devices
+    overrides_file: "config/ota_overrides.yaml"  # per-MAC / per-version manual overrides
+    pending_timeout_hours: 48             # max wait for sensor check-in before pending OTA expires
   # gateways:
   #   "77E0000A": { roam: true, dedup: true }
 

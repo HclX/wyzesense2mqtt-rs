@@ -1379,6 +1379,7 @@ const HTML_CONTENT: &str = concat!(r##"
         .modal-backdrop { position: fixed; inset: 0; background: rgba(0, 0, 0, .6); backdrop-filter: blur(4px); z-index: 100; display: none; align-items: center; justify-content: center; }
         .modal-backdrop.open { display: flex; }
         .modal-panel { background: #0f172a; border: 1px solid #1e293b; border-radius: 1rem; width: 90%; max-width: 460px; max-height: 85vh; overflow-y: auto; box-shadow: 0 25px 50px rgba(0, 0, 0, .5); }
+        .modal-panel.wide { max-width: 760px; }
         /* Touch: keep controls at least 40px tall on phones. */
         @media (max-width: 639px) {
             button { min-height: 40px; }
@@ -1394,7 +1395,10 @@ const HTML_CONTENT: &str = concat!(r##"
                 <h1 class="text-lg sm:text-xl font-bold tracking-tight text-teal-400 truncate">Wyze Sense Bridge</h1>
                 <span class="hidden sm:inline text-xs text-slate-600 font-mono">v"##, env!("CARGO_PKG_VERSION"), r##"</span>
             </div>
-            <div class="flex items-center gap-3 shrink-0">
+            <div class="flex items-center gap-2 sm:gap-3 shrink-0">
+                <button id="updates-btn" onclick="openOtaManager('updates')" class="inline-flex items-center gap-1.5 bg-slate-800 hover:bg-slate-700 border border-slate-700 px-3 py-1.5 rounded-full text-xs font-semibold text-slate-300 transition">
+                    <span>⬆️</span><span id="updates-btn-text">OTA</span>
+                </button>
                 <div class="flex items-center space-x-2 bg-slate-800 px-3 py-1.5 rounded-full text-xs font-semibold text-slate-400" id="header-badge">
                     <span class="w-2 h-2 rounded-full bg-slate-600" id="status-dot"></span>
                     <span id="status-text">Connecting...</span>
@@ -1436,13 +1440,44 @@ const HTML_CONTENT: &str = concat!(r##"
         </div>
     </div>
 
+    <div id="ota-confirm-modal" class="modal-backdrop" onclick="if(event.target===this)closeOtaConfirm()">
+        <div class="modal-panel wide p-5">
+            <div class="flex items-center justify-between mb-2">
+                <h3 id="ota-confirm-title" class="font-bold text-base text-emerald-400">⬆️ Confirm Firmware Update</h3>
+                <button onclick="closeOtaConfirm()" class="text-slate-500 hover:text-slate-300 text-xl leading-none px-2">✕</button>
+            </div>
+            <div id="ota-confirm-body" class="text-xs text-slate-300 space-y-3"></div>
+            <div id="ota-confirm-actions" class="flex flex-wrap justify-end gap-2 mt-5"></div>
+        </div>
+    </div>
+
+    <div id="ota-manager-modal" class="modal-backdrop" onclick="if(event.target===this)closeOtaManager()">
+        <div class="modal-panel wide p-5">
+            <div class="flex items-center justify-between gap-2 mb-3">
+                <div>
+                    <h3 class="font-bold text-base text-teal-400">⬆️ Firmware &amp; OTA Manager</h3>
+                    <div id="ota-manager-sub" class="text-[11px] text-slate-500 mt-0.5"></div>
+                </div>
+                <div class="flex items-center gap-2 shrink-0">
+                    <button onclick="fwCheckCatalog()" class="py-1.5 px-3 bg-slate-800 hover:bg-slate-700 text-teal-300 text-xs font-semibold rounded-lg border border-slate-700 transition">↻ Check updates</button>
+                    <button onclick="closeOtaManager()" class="text-slate-500 hover:text-slate-300 text-xl leading-none px-2">✕</button>
+                </div>
+            </div>
+            <div class="flex flex-wrap gap-1.5 border-b border-slate-800 pb-3 mb-4 text-xs" id="ota-manager-tabs"></div>
+            <div id="ota-manager-body" class="space-y-4"></div>
+        </div>
+    </div>
+
     <script>
         const API = "";
         let donglesData = { dongles: [], unassociated_sensors: [] };
-        let fwData = { release: null, job: null, sensor_job: null, dongles: {} };
+        let fwData = { release: null, catalog: null, overrides: { devices: {}, rules: [] }, plans: { dongles: {}, relays: {}, sensors: {} }, summary: {}, job: null, sensor_job: null, sensor_queue: [], history: [], dongles: {} };
         let roamingData = { enabled: false };
         let fwDismissed = null;
-        let sensorDismissed = null;
+        let sensorDismissed = new Set();
+        let otaManagerTab = "updates";
+        let otaSelectedSensors = new Set();
+        let otaConfirmCtx = null;
         let scanState = {};
         let openSensors = new Set();
         let openDongles = new Set();
@@ -1581,67 +1616,118 @@ const HTML_CONTENT: &str = concat!(r##"
         function fwBusy() {
             return !!(fwData.job && ["download","backup","review","flash","replug","restart"].includes(fwData.job.step));
         }
-        function otaEntry(d, s) {
-            if (!d) return null;
-            const f = fwData.dongles?.[d.mac];
-            const ota = f?.ota;
-            if (!ota || !ota.supported) return null;
-            const entry = (ota.sensors || []).find(x => x.mac === s.mac);
-            if (!entry || !entry.board) return null;
-            return {board: entry.board, target: fwData.release || "", entry};
+        function sensorPlan(mac) {
+            return fwData.plans?.sensors?.[mac] || null;
         }
-        function sensorJobRow(mac) {
-            const j = fwData.sensor_job;
-            if (!j || j.id === sensorDismissed) return null;
-            const row = (j.sensors || []).find(r => r.mac === mac);
-            return row ? {job: j, row} : null;
+        function sensorQueueItem(mac) {
+            const list = fwData.sensor_queue || [];
+            const item = [...list].reverse().find(q => q.mac === mac);
+            if (!item || sensorDismissed.has(item.id)) return null;
+            return item;
         }
         function sensorOtaSection(s, d) {
             const emac = esc(s.mac);
-            const sj = sensorJobRow(s.mac);
-            if (sj) {
-                const {job: j, row: r} = sj;
-                const active = ["download", "running"].includes(j.step);
-                const pct = r.total ? Math.floor(r.done * 100 / r.total) : null;
-                const barPct = r.state === "done" ? 100 : (pct ?? 0);
-                const label = {queued: "Waiting for its turn", press_button: "Press its button briefly now (under 1 s)", updating: "Updating", done: "Done", refused: "Turned down", failed: "Failed", timed_out: "Timed out (button not pressed, or not running OpenWyzeSense)", stopped: "Stopped"};
-                const color = {done: "text-emerald-400", refused: "text-amber-400", failed: "text-rose-400", timed_out: "text-amber-400", press_button: "text-teal-300 font-semibold"};
-                const statusText = j.step === "download"
-                    ? "Downloading the sensor firmware…"
-                    : (j.step === "failed" && r.state !== "done" && !r.message
-                        ? `Failed: ${esc(j.message || "update failed")}`
-                        : `${label[r.state] || esc(r.state)}${r.state === "updating" && pct !== null ? ` ${pct}%` : ""}${r.message ? `: ${esc(r.message)}` : ""}`);
-                const statusCls = j.step === "download"
-                    ? "text-slate-300"
-                    : (j.step === "failed" && r.state !== "done" && !r.message ? "text-rose-400" : (color[r.state] || "text-slate-300"));
-                const showBar = active || r.state === "updating" || r.state === "done";
+            const q = sensorQueueItem(s.mac);
+            if (q) {
+                const active = ["queued", "pending_check_in", "updating"].includes(q.state);
+                const verifying = q.state === "verifying";
+                const pct = q.total ? Math.floor(q.done * 100 / q.total) : null;
+                const barPct = ["done", "verified", "verifying"].includes(q.state) ? 100 : (pct ?? 0);
+                const label = {
+                    queued: "Queued (waiting for wave slot)",
+                    pending_check_in: q.legacy_button_hint
+                        ? "Staged — legacy firmware: short-press button (< 1 s) once to start"
+                        : "Staged — will start on next sensor check-in (or short-press button to start now)",
+                    updating: "Transferring firmware",
+                    verifying: "Rebooting into new slot — waiting for confirmation…",
+                    done: "Transfer completed",
+                    verified: "Verified",
+                    rolled_back: "Rolled back to previous firmware",
+                    refused: "Turned down by sensor",
+                    failed: "Failed",
+                    timed_out: "Timed out waiting for check-in",
+                    stopped: "Cancelled",
+                };
+                const color = {
+                    pending_check_in: "text-teal-300 font-semibold",
+                    updating: "text-emerald-300 font-semibold",
+                    verifying: "text-sky-300 font-semibold",
+                    done: "text-emerald-400",
+                    verified: "text-emerald-400 font-semibold",
+                    rolled_back: "text-rose-400 font-semibold",
+                    refused: "text-amber-400",
+                    failed: "text-rose-400",
+                    timed_out: "text-amber-400",
+                    stopped: "text-slate-400",
+                };
+                const statusText = `${label[q.state] || esc(q.state)}${q.state === "updating" && pct !== null ? ` ${pct}%` : ""}${q.message ? ` — ${esc(q.message)}` : ""}`;
+                const showBar = active || verifying || q.state === "done" || q.state === "verified";
                 const bar = showBar
-                    ? `<div class="w-full bg-slate-800 rounded-full h-1.5 mt-2"><div class="bg-emerald-500 h-1.5 rounded-full transition-all" style="width:${barPct}%"></div></div>`
+                    ? `<div class="w-full bg-slate-800 rounded-full h-1.5 mt-2"><div class="${q.state === "verifying" ? "bg-sky-500 animate-pulse" : "bg-emerald-500"} h-1.5 rounded-full transition-all" style="width:${barPct}%"></div></div>`
                     : "";
                 const btn = active
-                    ? `<button onclick="fwPost('sensors/cancel')" class="shrink-0 py-1.5 px-4 bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold rounded-lg border border-slate-700 transition">Stop</button>`
-                    : `<button onclick="sensorDismissed=${j.id};render()" class="shrink-0 py-1.5 px-4 bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold rounded-lg border border-slate-700 transition">Dismiss</button>`;
+                    ? `<button onclick="fwCancelSensor('${emac}')" class="shrink-0 py-1.5 px-3 bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold rounded-lg border border-slate-700 transition">Cancel</button>`
+                    : (!verifying ? `<button onclick="sensorDismissed.add(${q.id});render()" class="shrink-0 py-1.5 px-3 bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold rounded-lg border border-slate-700 transition">Dismiss</button>` : "");
                 return `<div data-sensor-ota="${emac}" class="mt-3 rounded-xl border border-emerald-900/60 bg-emerald-950/20 px-3 py-2.5">
                     <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
                         <div class="text-xs min-w-0">
-                            <div class="font-semibold text-emerald-400">📶 Updating ${esc(j.board)} to OpenWyzeSense ${esc(j.target)} · gateway ${esc(dongleName(j.gateway))}</div>
-                            <div class="mt-0.5 break-words ${statusCls}">${statusText}</div>
+                            <div class="font-semibold text-emerald-400">📶 ${esc(q.board)} → ${esc(q.target_version)} · gateway ${esc(dongleName(q.gateway))} <span class="text-slate-500 font-normal">(${esc(q.rule_source)})</span></div>
+                            <div class="mt-0.5 break-words ${color[q.state] || "text-slate-300"}">${statusText}</div>
                         </div>
                         ${btn}
                     </div>
                     ${bar}
                 </div>`;
             }
-            const ota = otaEntry(d, s);
-            if (!ota) return "";
-            const busy = !!(fwData.sensor_job && ["download", "running"].includes(fwData.sensor_job.step));
-            return `<div data-sensor-ota="${emac}" class="mt-3 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 rounded-xl border border-emerald-900/60 bg-emerald-950/20 px-3 py-2.5">
-                <div class="text-xs min-w-0">
-                    <div class="font-semibold text-emerald-400">OpenWyzeSense ${esc(ota.target)} is available</div>
-                    <div class="text-slate-500 mt-0.5">Current ${esc(s.sw_version || "unknown")} · ${esc(ota.board)} · press the sensor's button briefly when asked</div>
-                </div>
-                <button ${busy ? 'disabled' : ''} onclick="fwUpdateSensor('${esc(d.mac)}', '${emac}', '${esc(ota.board)}')" class="ota-btn-${emac} shrink-0 py-2 px-4 ${busy ? 'bg-slate-700 cursor-not-allowed opacity-60' : 'bg-emerald-700 hover:bg-emerald-600'} text-white text-xs font-semibold rounded-lg transition">${busy ? 'Update busy…' : '⬆️ Update sensor'}</button>
-            </div>`;
+            const plan = sensorPlan(s.mac);
+            if (!plan) return "";
+            const gwMac = d?.mac || s.dongle_mac || "";
+            if (plan.status === "update_available") {
+                return `<div data-sensor-ota="${emac}" class="mt-3 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 rounded-xl border border-emerald-900/60 bg-emerald-950/20 px-3 py-2.5">
+                    <div class="text-xs min-w-0">
+                        <div class="font-semibold text-emerald-400">⬆️ OpenWyzeSense ${esc(plan.target_version)} available</div>
+                        <div class="text-slate-400 mt-0.5">Current ${esc(plan.current_version || s.sw_version || "unknown")} · ${esc(plan.rule_source)}${plan.reason ? ` · ${esc(plan.reason)}` : ""}</div>
+                    </div>
+                    <div class="flex items-center gap-2 shrink-0">
+                        <button onclick="openOtaManager('overrides', '${emac}')" class="py-2 px-3 bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold rounded-lg border border-slate-700 transition">Override</button>
+                        <button onclick="openOtaConfirm('sensors', {macs:['${emac}'], gateway:'${esc(gwMac)}'})" class="ota-btn-${emac} py-2 px-4 bg-emerald-700 hover:bg-emerald-600 text-white text-xs font-semibold rounded-lg transition">⬆️ Update…</button>
+                    </div>
+                </div>`;
+            }
+            if (plan.status === "blocked") {
+                return `<div data-sensor-ota="${emac}" class="mt-3 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 rounded-xl border border-amber-900/50 bg-amber-950/20 px-3 py-2.5 text-xs">
+                    <div class="min-w-0">
+                        <div class="font-semibold text-amber-400">⚠️ OTA blocked (${esc(plan.rule_source)})</div>
+                        <div class="text-amber-200/80 mt-0.5">${(plan.blockers || []).map(esc).join(" · ")}</div>
+                    </div>
+                    <button onclick="openOtaManager('overrides', '${emac}')" class="shrink-0 py-1.5 px-3 bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold rounded-lg border border-slate-700 transition">Override</button>
+                </div>`;
+            }
+            if (plan.status === "held") {
+                return `<div data-sensor-ota="${emac}" class="mt-3 flex items-center justify-between gap-2 rounded-xl border border-slate-800 bg-slate-900/40 px-3 py-2 text-xs">
+                    <span class="text-slate-400">⏸️ OTA held by override${plan.reason ? `: ${esc(plan.reason)}` : ""}</span>
+                    <button onclick="openOtaManager('overrides', '${emac}')" class="shrink-0 py-1 px-2.5 bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold rounded-lg border border-slate-700 transition">Manage</button>
+                </div>`;
+            }
+            if (plan.status === "legacy_manual") {
+                return `<details class="mt-3 rounded-xl border border-slate-800/80 bg-slate-900/30 px-3 py-2 text-xs">
+                    <summary class="cursor-pointer text-slate-500 hover:text-slate-300 select-none">Legacy pre-v0.2.8 OpenWyzeSense sensor? Manual OTA / Override…</summary>
+                    <div class="mt-2 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 text-slate-400">
+                        <div>No OpenWyzeSense version info received yet (stock sensors ignore OTA). If this sensor already runs legacy OWS firmware, you can offer ${esc(plan.target_version || "latest")} manually.</div>
+                        <div class="flex items-center gap-2 shrink-0">
+                            <button onclick="openOtaManager('overrides', '${emac}')" class="py-1.5 px-3 bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold rounded-lg border border-slate-700 transition">Override</button>
+                            <button onclick="openOtaConfirm('sensors', {macs:['${emac}'], gateway:'${esc(gwMac)}'})" class="py-1.5 px-3 bg-emerald-800 hover:bg-emerald-700 text-white text-xs font-semibold rounded-lg transition">Offer ${esc(plan.target_version || "")}…</button>
+                        </div>
+                    </div>
+                </details>`;
+            }
+            if (plan.status === "up_to_date") {
+                return `<div class="mt-3 flex items-center justify-between gap-2 rounded-xl border border-slate-800/70 bg-slate-900/30 px-3 py-2 text-xs">
+                    <span class="text-slate-400">✓ Firmware up to date (${esc(plan.current_version || s.sw_version)}) · ${esc(plan.rule_source)}</span>
+                    <button onclick="openOtaManager('overrides', '${emac}')" class="shrink-0 py-1 px-2.5 bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold rounded-lg border border-slate-700 transition">Override</button>
+                </div>`;
+            }
+            return "";
         }
 
         // ===== Heard-by gateways =====
@@ -1714,7 +1800,13 @@ const HTML_CONTENT: &str = concat!(r##"
                 </div>
                 <div class="grid grid-cols-2 sm:grid-cols-4 gap-x-4 gap-y-3">
                     ${detailCell("Sensor type", esc(typeLabel(s.sensor_type)))}
-                    ${detailCell("Firmware", esc(s.sw_version || "Unknown"))}
+                    ${detailCell(
+                        "Firmware",
+                        s.ows_info
+                            ? `${esc(s.sw_version)} <button onclick="fwRefreshSensorInfo('${emac}')" title="Request version check-in on next poll" class="ml-1 text-teal-400 hover:text-teal-300">↻</button>`
+                            : esc(s.sw_version || "Unknown"),
+                        s.ows_info ? `Slot ${esc(s.ows_info.slot)} · ${s.ows_info.confirmed ? "confirmed" : "probation"}` : null
+                    )}
                     ${detailCell("MAC", `<span class="font-mono">${emac}</span>`)}
                     ${detailCell("Gateway", gatewayValue, gatewaySub)}
                     ${detailCell("Last seen", esc(absSeen(s.last_seen)), esc(relSeen(s.last_seen)))}
@@ -1733,9 +1825,21 @@ const HTML_CONTENT: &str = concat!(r##"
         }
 
         function updateBadge(s, d) {
-            return otaEntry(d, s)
-                ? `<span class="tag border border-emerald-900 bg-emerald-950/20 text-emerald-400" title="OpenWyzeSense update available">⬆️ update</span>`
-                : '';
+            const q = sensorQueueItem(s.mac);
+            if (q && ["queued", "pending_check_in", "updating", "verifying"].includes(q.state)) {
+                const pct = q.total ? ` ${Math.floor(q.done * 100 / q.total)}%` : "";
+                const txt = q.state === "updating" ? `📶 ${pct.trim() || "OTA"}` : q.state === "verifying" ? "🔍 verifying" : "⏳ OTA pending";
+                return `<span class="tag border border-sky-900 bg-sky-950/30 text-sky-300">${txt}</span>`;
+            }
+            const plan = sensorPlan(s.mac);
+            if (!plan) return '';
+            if (plan.status === "update_available") {
+                return `<span class="tag border border-emerald-900 bg-emerald-950/20 text-emerald-400" title="${esc(plan.rule_source)}">⬆️ ${esc(plan.target_version || "update")}</span>`;
+            }
+            if (plan.status === "blocked") {
+                return `<span class="tag border border-amber-900 bg-amber-950/30 text-amber-400" title="${esc((plan.blockers || []).join('; '))}">⚠️ OTA</span>`;
+            }
+            return '';
         }
         function conflictBadge(s) {
             return s.address_conflict
@@ -1982,14 +2086,19 @@ const HTML_CONTENT: &str = concat!(r##"
         function relayFirmware(d, r, busy) {
             if (!r) return '';
             const emac = esc(d.mac);
-            const current = r.build && fwData.release && r.build.startsWith(fwData.release);
-            const pw = r.auth ? `<input data-relay-pass="${emac}" type="password" placeholder="Relay admin password (not stored)" class="w-full mb-2 bg-slate-950 border border-slate-800 text-sm rounded-xl px-3 py-2 focus:outline-none focus:border-teal-500">` : '';
+            const plan = fwData.plans?.relays?.[d.mac];
+            const target = plan?.target_version || fwData.catalog?.relay_latest || "";
+            const upToDate = plan?.status === "up_to_date";
+            const label = target ? (upToDate ? `Reinstall relay ${esc(target)}…` : `Update relay to ${esc(target)}…`) : "Update relay…";
             return `<div class="mt-4 border-t border-slate-800/60 pt-3">
-                <div class="text-[10px] uppercase tracking-wide text-slate-600 mb-1.5">🔧 Relay firmware</div>
+                <div class="flex items-center justify-between gap-2 mb-1.5 flex-wrap">
+                    <div class="text-[10px] uppercase tracking-wide text-slate-600">🔧 Relay firmware</div>
+                    ${plan ? `<span class="text-[11px] text-slate-500">${esc(plan.rule_source)}</span>` : ""}
+                </div>
                 <p class="text-xs text-slate-500 mb-2 break-words">${esc(r.name || "")}: <span class="text-slate-300">${esc(r.chip || "")} · ${esc(r.build || "")}</span>.
                     The relay restarts into the new firmware and updates its contact board's radio, then reconnects (about a minute).
                     A build that can't rejoin Wi-Fi rolls back by itself.</p>
-                ${r.product ? `${pw}<button ${busy ? 'disabled' : ''} onclick="fwRelay('${emac}')" class="w-full py-2.5 bg-emerald-700 hover:bg-emerald-600 disabled:opacity-40 text-white text-xs font-semibold rounded-lg transition">${current ? 'Reinstall' : 'Update relay to'} OpenWyzeSense ${esc(fwData.release || "")}</button>`
+                ${r.product ? `<div class="flex gap-2"><button ${busy || !target ? 'disabled' : ''} onclick="openOtaConfirm('relay', {mac:'${emac}', auth:${r.auth ? 'true' : 'false'}})" class="flex-1 py-2.5 bg-emerald-700 hover:bg-emerald-600 disabled:opacity-40 text-white text-xs font-semibold rounded-lg transition">${label}</button><button onclick="openOtaManager('overrides', '${emac}')" class="py-2.5 px-3 bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold rounded-lg border border-slate-700 transition">Override</button></div>`
                     : `<p class="text-xs text-amber-400">No relay firmware for a ${esc(r.chip || "unknown")}.</p>`}
             </div>`;
         }
@@ -2001,21 +2110,28 @@ const HTML_CONTENT: &str = concat!(r##"
             if (d.transport === "bridge") return relayFirmware(d, f.relay, busy);
             const emac = esc(d.mac);
             const ows = !!d.openwyzesense;
-            const release = esc(fwData.release || "");
-            const install = ows ? `Reinstall / update to OpenWyzeSense ${release}` : `Install OpenWyzeSense ${release}`;
+            const plan = fwData.plans?.dongles?.[d.mac];
+            const release = esc(plan?.target_version || fwData.release || "");
+            const install = ows ? `Update / reinstall OpenWyzeSense ${release}…` : `Install OpenWyzeSense ${release}…`;
             const restore = ows && f.can_restore_stock
                 ? `<button ${busy ? 'disabled' : ''} onclick="fwRestore('${emac}')" class="w-full mt-2 py-2.5 bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-slate-300 text-xs font-semibold rounded-lg border border-slate-700 transition">Restore stock firmware</button>`
                 : '';
             const backups = (f.backups || []).length;
             return `<div class="mt-4 border-t border-slate-800/60 pt-3">
-                <div class="flex items-center gap-2 mb-1.5 flex-wrap">
-                    <div class="text-[10px] uppercase tracking-wide text-slate-600">🔧 Firmware</div>
-                    ${busy ? '<span class="tag border border-amber-900 bg-amber-950/20 text-amber-400">job running</span>' : ''}
+                <div class="flex items-center justify-between gap-2 mb-1.5 flex-wrap">
+                    <div class="flex items-center gap-2">
+                        <div class="text-[10px] uppercase tracking-wide text-slate-600">🔧 Firmware</div>
+                        ${busy ? '<span class="tag border border-amber-900 bg-amber-950/20 text-amber-400">job running</span>' : ''}
+                    </div>
+                    ${plan ? `<span class="text-[11px] text-slate-500">${esc(plan.rule_source)}</span>` : ""}
                 </div>
                 <p class="text-xs text-slate-500 mb-2 break-words">Running: <span class="text-slate-300">${esc(f.firmware || "unknown")}</span>.
                     The dongle is backed up first (the only way back to stock), then you see which sensors carry over before anything is written.
                     It is offline for about a minute.${backups ? ` ${backups} backup${backups > 1 ? 's' : ''} saved.` : ''}</p>
-                <button ${busy ? 'disabled' : ''} onclick="fwInstall('${emac}')" class="w-full py-2.5 bg-emerald-700 hover:bg-emerald-600 disabled:opacity-40 text-white text-xs font-semibold rounded-lg transition">${install}</button>
+                <div class="flex gap-2">
+                    <button ${busy ? 'disabled' : ''} onclick="openOtaConfirm('dongle', {mac:'${emac}'})" class="flex-1 py-2.5 bg-emerald-700 hover:bg-emerald-600 disabled:opacity-40 text-white text-xs font-semibold rounded-lg transition">${install}</button>
+                    <button onclick="openOtaManager('overrides', '${emac}')" class="py-2.5 px-3 bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold rounded-lg border border-slate-700 transition">Override</button>
+                </div>
                 ${restore}
             </div>`;
         }
@@ -2280,20 +2396,469 @@ const HTML_CONTENT: &str = concat!(r##"
             const {ok, data} = await postJson(`/api/firmware/${path}`, body);
             await loadDongles();
             if (!ok) toast(data.error || "Firmware request failed", "error");
-            return ok;
+            return {ok, data};
         }
-        async function fwInstall(mac) { fwDismissed = null; if (await fwPost("install", {dongle: mac})) toast(`Firmware install started on ${dongleName(mac)}`, "ok"); }
+        async function fwDelete(path) {
+            const r = await fetch(`${API}/api/firmware/${path}`, {method: "DELETE"});
+            const data = await r.json().catch(() => ({}));
+            await loadDongles();
+            if (!r.ok) toast(data.error || "Delete failed", "error");
+            return {ok: r.ok, data};
+        }
         async function fwConfirm() { await fwPost("confirm"); }
         async function fwCancel() { await fwPost("cancel"); }
-        async function fwRestore(mac) { fwDismissed = null; if (await fwPost("restore", {dongle: mac})) toast(`Restoring stock firmware on ${dongleName(mac)}`, "ok"); }
-        async function fwRelay(mac) {
+        async function fwRestore(mac) {
+            if (!confirm(`Restore stock firmware on dongle ${dongleName(mac)}? Sensors paired since the backup will need pairing again.`)) return;
             fwDismissed = null;
-            const password = document.querySelector(`[data-relay-pass="${CSS.escape(mac)}"]`)?.value || null;
-            if (await fwPost("relay", {dongle: mac, password})) toast(`Relay update started on ${dongleName(mac)}`, "ok");
+            if ((await fwPost("restore", {dongle: mac})).ok) toast(`Restoring stock firmware on ${dongleName(mac)}`, "ok");
         }
-        async function fwUpdateSensor(gateway, mac, board) {
-            sensorDismissed = null;
-            if (await fwPost("sensors", {gateway, sensors: [mac], board})) toast(`Sensor update queued for ${sensorName(mac)}`, "ok");
+        async function fwCancelSensor(mac) {
+            const body = mac ? {mac} : {};
+            if ((await fwPost("sensors/cancel", body)).ok) {
+                toast(mac ? `Cancelled OTA for ${sensorName(mac)}` : "Cancelled all pending sensor updates", "ok");
+                renderOtaManager();
+            }
+        }
+        async function fwRefreshSensorInfo(mac) {
+            const {ok} = await fwPost(`sensors/${encodeURIComponent(mac)}/refresh-info`, {});
+            if (ok) toast(`Version check-in requested for ${sensorName(mac)} (arrives on next poll)`, "ok");
+        }
+        async function fwCheckCatalog() {
+            toast("Checking for firmware updates…", "ok");
+            const {ok} = await fwPost("check", {});
+            if (ok) {
+                toast("Firmware catalog refreshed", "ok");
+                renderOtaManager();
+            }
+        }
+
+        // ===== Unified Explicit Confirmation Modal =====
+        async function openOtaConfirm(kind, opts) {
+            const req = {kind, ...(opts || {})};
+            const {ok, data} = await postJson("/api/firmware/plan", req);
+            if (!ok) {
+                toast(data.error || "Could not prepare update plan", "error");
+                return;
+            }
+            const plans = data.plans || [];
+            if (!plans.length) {
+                toast("No devices to update", "error");
+                return;
+            }
+            otaConfirmCtx = {kind, opts: opts || {}, plans};
+            const titleEl = document.getElementById("ota-confirm-title");
+            const bodyEl = document.getElementById("ota-confirm-body");
+            const actEl = document.getElementById("ota-confirm-actions");
+            titleEl.textContent = kind === "sensors"
+                ? `⬆️ Confirm Sensor OTA (${plans.length} sensor${plans.length > 1 ? "s" : ""})`
+                : kind === "relay" ? "⬆️ Confirm Relay Firmware Update"
+                : "⬆️ Confirm USB Dongle Firmware Update";
+
+            const hasBlockers = plans.some(p => (p.blockers || []).length > 0);
+            const allWarnings = [...new Set(plans.flatMap(p => p.warnings || []))];
+            const secBadge = (sec) => {
+                if (sec === "authenticated") return `<span class="tag border border-emerald-900 bg-emerald-950/30 text-emerald-400">🔒 Authenticated link</span>`;
+                if (sec === "plaintext") return `<span class="tag border border-amber-900 bg-amber-950/30 text-amber-300">⚠️ Plaintext link (unauthenticated)</span>`;
+                if (sec === "local_usb") return `<span class="tag border border-teal-900 bg-teal-950/30 text-teal-300">🔌 Local USB</span>`;
+                return `<span class="tag border border-violet-900 bg-violet-950/30 text-violet-300">🌐 LAN HTTP</span>`;
+            };
+
+            const rowsHtml = plans.map(p => {
+                const name = kind === "sensors" ? sensorName(p.mac) : dongleName(p.mac);
+                const blk = (p.blockers || []).length
+                    ? `<div class="mt-1.5 text-[11px] text-rose-300 bg-rose-950/40 border border-rose-900/60 rounded-lg px-2.5 py-1.5">⛔ ${(p.blockers || []).map(esc).join("<br>")}</div>`
+                    : "";
+                return `<div class="rounded-xl border border-slate-800 bg-slate-950/70 p-3">
+                    <div class="flex flex-wrap items-center justify-between gap-2">
+                        <div class="min-w-0">
+                            <span class="font-semibold text-slate-100">${esc(name)}</span>
+                            <span class="font-mono text-[11px] text-teal-500/80 ml-1.5">${esc(p.mac)}</span>
+                        </div>
+                        <div class="flex items-center gap-1.5 flex-wrap">
+                            ${secBadge(p.link_security)}
+                            <span class="tag border border-slate-700 text-slate-300">${esc(p.rule_source)}</span>
+                        </div>
+                    </div>
+                    <div class="mt-1.5 text-xs text-slate-400">
+                        <span class="font-mono text-slate-300">${esc(p.current_version || "unknown")}</span>
+                        <span class="mx-1.5 text-emerald-400">→</span>
+                        <span class="font-mono font-semibold text-emerald-400">${esc(p.target_version || "—")}</span>
+                        <span class="text-slate-600 ml-2">${esc(p.product)}</span>
+                    </div>
+                    ${p.summary ? `<div class="mt-1 text-[11px] text-slate-400">${esc(p.summary)}${p.release_url ? ` · <a href="${esc(p.release_url)}" target="_blank" rel="noopener" class="text-teal-400 hover:underline">Release notes</a>` : ""}</div>` : ""}
+                    ${p.reason ? `<div class="mt-1 text-[11px] text-sky-300">${esc(p.reason)}</div>` : ""}
+                    ${blk}
+                </div>`;
+            }).join("");
+
+            const warnHtml = allWarnings.length
+                ? `<div class="rounded-xl border border-amber-900/60 bg-amber-950/25 px-3 py-2.5 text-amber-200 space-y-1">
+                    <div class="font-semibold text-amber-400 text-[11px] uppercase tracking-wide">⚠️ Pre-flight notices</div>
+                    <ul class="list-disc ml-4 space-y-0.5 text-[11px]">${allWarnings.map(w => `<li>${esc(w)}</li>`).join("")}</ul>
+                </div>`
+                : "";
+
+            const howHtml = kind === "sensors"
+                ? `<div class="rounded-xl border border-slate-800 bg-slate-900/50 px-3 py-2 text-[11px] text-slate-400">
+                    After confirming, updates are persisted in the pending queue and start automatically on each sensor's next heartbeat/wake-up (~2.5 min transfer per sensor; short-press &lt; 1 s if you want it to start right away).
+                </div>`
+                : kind === "relay"
+                    ? `<div class="rounded-xl border border-slate-800 bg-slate-900/50 px-3 py-2 text-[11px] text-slate-400">
+                        The relay uploads the image, reboots (~1 min), syncs its contact-board radio, and automatically rolls back if it cannot rejoin Wi-Fi.
+                    </div>${opts?.auth ? `<div><label class="block text-[10px] uppercase tracking-wide text-slate-500 mb-1">Relay admin password (not stored)</label><input id="ota-confirm-relay-pw" type="password" placeholder="Leave blank to try bridge auth token" class="w-full bg-slate-950 border border-slate-800 text-sm rounded-xl px-3 py-2 focus:outline-none focus:border-teal-500"></div>` : ""}`
+                    : `<div class="rounded-xl border border-slate-800 bg-slate-900/50 px-3 py-2 text-[11px] text-slate-400">
+                        Step 1 backs up the full dongle flash and previews which sensors carry over before writing anything to the chip.
+                    </div>`;
+
+            bodyEl.innerHTML = `<div class="space-y-2 max-h-[42vh] overflow-y-auto pr-0.5">${rowsHtml}</div>${warnHtml}${howHtml}`;
+            actEl.innerHTML = `<button onclick="closeOtaConfirm()" class="py-2 px-4 bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold rounded-xl border border-slate-700">Cancel</button>
+                <button ${hasBlockers ? "disabled" : ""} onclick="executeOtaConfirm()" class="py-2 px-4 bg-emerald-700 hover:bg-emerald-600 disabled:opacity-40 disabled:cursor-not-allowed text-white text-xs font-semibold rounded-xl">✓ Confirm &amp; Start Update</button>`;
+            document.getElementById("ota-confirm-modal").classList.add("open");
+        }
+        function closeOtaConfirm() {
+            document.getElementById("ota-confirm-modal").classList.remove("open");
+            otaConfirmCtx = null;
+        }
+        async function executeOtaConfirm() {
+            if (!otaConfirmCtx) return;
+            const {kind, opts, plans} = otaConfirmCtx;
+            let ok = false;
+            if (kind === "dongle") {
+                fwDismissed = null;
+                ok = (await fwPost("install", {dongle: plans[0].mac, plan_hash: plans[0].plan_hash})).ok;
+                if (ok) toast(`Backup & install started on ${dongleName(plans[0].mac)}`, "ok");
+            } else if (kind === "relay") {
+                fwDismissed = null;
+                const password = document.getElementById("ota-confirm-relay-pw")?.value || null;
+                ok = (await fwPost("relay", {dongle: plans[0].mac, password, plan_hash: plans[0].plan_hash})).ok;
+                if (ok) toast(`Relay update started on ${dongleName(plans[0].mac)}`, "ok");
+            } else if (kind === "sensors") {
+                const expected_plans = {};
+                const sensors = plans.map(p => { expected_plans[p.mac] = p.plan_hash; return p.mac; });
+                ok = (await fwPost("sensors", {gateway: opts.gateway || null, sensors, expected_plans, confirmed: true})).ok;
+                if (ok) {
+                    otaSelectedSensors.clear();
+                    toast(`Queued ${sensors.length} sensor${sensors.length > 1 ? "s" : ""} for OTA`, "ok");
+                }
+            }
+            if (ok) {
+                closeOtaConfirm();
+                renderOtaManager();
+            }
+        }
+
+        // ===== OTA & Firmware Manager Modal =====
+        function openOtaManager(tab, prefillMac) {
+            otaManagerTab = tab || "updates";
+            document.getElementById("ota-manager-modal").classList.add("open");
+            renderOtaManager(prefillMac);
+        }
+        function closeOtaManager() {
+            document.getElementById("ota-manager-modal").classList.remove("open");
+        }
+        function renderOtaManager(prefillMac) {
+            const modal = document.getElementById("ota-manager-modal");
+            if (!modal || !modal.classList.contains("open")) return;
+            const cat = fwData.catalog || {};
+            const sum = fwData.summary || {};
+            document.getElementById("ota-manager-sub").textContent =
+                `Channel: ${cat.channel || "stable"} · OWS latest: ${cat.ows_latest || "—"} · Relay latest: ${cat.relay_latest || "—"} · Checked: ${cat.last_checked ? relSeen(cat.last_checked) : "never"}`;
+
+            const tabs = [
+                {id: "updates", label: `Updates${sum.total_updates ? ` (${sum.total_updates})` : ""}`},
+                {id: "queue", label: `Queue & History${sum.pending_sensors ? ` (${sum.pending_sensors})` : ""}`},
+                {id: "overrides", label: "Overrides"},
+                {id: "local", label: `Custom Firmware (${(cat.local_artifacts || []).length})`},
+            ];
+            document.getElementById("ota-manager-tabs").innerHTML = tabs.map(t =>
+                `<button onclick="otaManagerTab='${t.id}';renderOtaManager()" class="py-1.5 px-3 rounded-lg font-semibold transition ${otaManagerTab === t.id ? "bg-teal-900/50 text-teal-300 border border-teal-700/60" : "bg-slate-900 text-slate-400 hover:text-slate-200 border border-slate-800"}">${t.label}</button>`
+            ).join("");
+
+            const body = document.getElementById("ota-manager-body");
+            if (otaManagerTab === "updates") {
+                const dPlans = Object.values(fwData.plans?.dongles || {}).filter(p => p.status === "update_available");
+                const rPlans = Object.values(fwData.plans?.relays || {}).filter(p => p.status === "update_available");
+                const sPlans = Object.values(fwData.plans?.sensors || {}).filter(p => p.status === "update_available");
+                const activeSet = new Set((fwData.sensor_queue || []).filter(q => ["queued","pending_check_in","updating","verifying"].includes(q.state)).map(q => q.mac));
+                const availSensors = sPlans.filter(p => !activeSet.has(p.mac));
+
+                let html = "";
+                if (cat.last_error) {
+                    html += `<div class="rounded-xl border border-amber-900/60 bg-amber-950/20 px-3 py-2 text-xs text-amber-300">Catalog notice: ${esc(cat.last_error)}</div>`;
+                }
+                if (!dPlans.length && !rPlans.length && !availSensors.length) {
+                    html += `<div class="text-center py-8 text-xs text-slate-500">All identified devices are up to date (or already queued).</div>`;
+                }
+                if (dPlans.length || rPlans.length) {
+                    html += `<div class="space-y-2"><div class="text-[10px] uppercase tracking-wide text-slate-500">Gateways &amp; Relays</div>`
+                        + dPlans.map(p => `<div class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-800 bg-slate-950/60 px-3 py-2.5 text-xs">
+                            <div><span class="font-semibold text-slate-200">🔌 ${esc(dongleName(p.mac))}</span> <span class="font-mono text-slate-500">${esc(p.mac)}</span><div class="text-slate-400 mt-0.5">${esc(p.current_version || "stock")} → <span class="text-emerald-400 font-mono">${esc(p.target_version)}</span> · ${esc(p.rule_source)}</div></div>
+                            <button onclick="openOtaConfirm('dongle',{mac:'${esc(p.mac)}'})" class="py-1.5 px-3 bg-emerald-700 hover:bg-emerald-600 text-white font-semibold rounded-lg">Update…</button>
+                        </div>`).join("")
+                        + rPlans.map(p => {
+                            const rinfo = fwData.dongles?.[p.mac]?.relay;
+                            return `<div class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-800 bg-slate-950/60 px-3 py-2.5 text-xs">
+                                <div><span class="font-semibold text-slate-200">🌐 ${esc(dongleName(p.mac))}</span> <span class="font-mono text-slate-500">${esc(p.mac)}</span><div class="text-slate-400 mt-0.5">${esc(p.current_version || "?")} → <span class="text-emerald-400 font-mono">${esc(p.target_version)}</span> · ${esc(p.rule_source)}</div></div>
+                                <button onclick="openOtaConfirm('relay',{mac:'${esc(p.mac)}',auth:${rinfo?.auth ? 'true' : 'false'}})" class="py-1.5 px-3 bg-emerald-700 hover:bg-emerald-600 text-white font-semibold rounded-lg">Update…</button>
+                            </div>`;
+                        }).join("")
+                        + `</div>`;
+                }
+                if (availSensors.length) {
+                    const selCount = availSensors.filter(p => otaSelectedSensors.has(p.mac)).length;
+                    html += `<div class="space-y-2">
+                        <div class="flex flex-wrap items-center justify-between gap-2">
+                            <div class="text-[10px] uppercase tracking-wide text-slate-500">Sensors (${availSensors.length})</div>
+                            <div class="flex items-center gap-2 text-xs">
+                                <button onclick="toggleSelectAllOtaSensors(${JSON.stringify(availSensors.map(p => p.mac)).replace(/"/g, '&quot;')})" class="text-teal-400 hover:underline">${selCount === availSensors.length ? "Clear all" : "Select all"}</button>
+                                <button ${selCount ? "" : "disabled"} onclick="openOtaConfirm('sensors',{macs:[...otaSelectedSensors]})" class="py-1.5 px-3 bg-emerald-700 hover:bg-emerald-600 disabled:opacity-40 text-white font-semibold rounded-lg">⬆️ Update selected (${selCount})…</button>
+                            </div>
+                        </div>`
+                        + availSensors.map(p => {
+                            const checked = otaSelectedSensors.has(p.mac);
+                            return `<label class="flex items-center justify-between gap-3 rounded-xl border ${checked ? "border-emerald-800 bg-emerald-950/20" : "border-slate-800 bg-slate-950/60"} px-3 py-2.5 text-xs cursor-pointer">
+                                <div class="flex items-center gap-2.5 min-w-0">
+                                    <input type="checkbox" ${checked ? "checked" : ""} onchange="toggleOtaSensorSel('${esc(p.mac)}', this.checked)" class="accent-emerald-500">
+                                    <div class="min-w-0">
+                                        <div class="font-semibold text-slate-200 truncate">${esc(sensorName(p.mac))} <span class="font-mono text-[11px] text-teal-500/80">${esc(p.mac)}</span></div>
+                                        <div class="text-slate-400">${esc(p.current_version || "?")} → <span class="text-emerald-400 font-mono">${esc(p.target_version)}</span> · ${esc(p.rule_source)}</div>
+                                    </div>
+                                </div>
+                                <button type="button" onclick="event.preventDefault();openOtaConfirm('sensors',{macs:['${esc(p.mac)}']})" class="shrink-0 py-1 px-2.5 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-lg border border-slate-700">Update…</button>
+                            </label>`;
+                        }).join("")
+                        + `</div>`;
+                }
+                body.innerHTML = html;
+            } else if (otaManagerTab === "queue") {
+                const q = fwData.sensor_queue || [];
+                const activeCount = q.filter(i => ["queued","pending_check_in","updating"].includes(i.state)).length;
+                const hist = fwData.history || [];
+                body.innerHTML = `<div class="space-y-3">
+                    <div class="flex items-center justify-between">
+                        <div class="text-[10px] uppercase tracking-wide text-slate-500">Sensor OTA Queue (${q.length})</div>
+                        ${activeCount ? `<button onclick="fwCancelSensor(null)" class="py-1 px-3 bg-rose-900/50 hover:bg-rose-800/60 text-rose-200 text-xs font-semibold rounded-lg border border-rose-800">Cancel all active</button>` : ""}
+                    </div>
+                    ${q.length ? q.map(i => `<div class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-800 bg-slate-950/60 px-3 py-2 text-xs">
+                        <div class="min-w-0">
+                            <div class="font-semibold text-slate-200">${esc(sensorName(i.mac))} <span class="font-mono text-slate-500">${esc(i.mac)}</span> · ${esc(i.target_version)}</div>
+                            <div class="text-slate-400">${esc(i.state)}${i.total ? ` (${Math.floor(i.done*100/i.total)}%)` : ""} · gw ${esc(dongleName(i.gateway))}${i.message ? ` · ${esc(i.message)}` : ""}</div>
+                        </div>
+                        ${["queued","pending_check_in","updating"].includes(i.state) ? `<button onclick="fwCancelSensor('${esc(i.mac)}')" class="py-1 px-2.5 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-lg border border-slate-700">Cancel</button>` : ""}
+                    </div>`).join("") : `<div class="text-xs text-slate-500 italic">No sensor updates in queue.</div>`}
+                    <div class="text-[10px] uppercase tracking-wide text-slate-500 pt-2 border-t border-slate-800">Recent OTA History (${hist.length})</div>
+                    ${hist.length ? `<div class="space-y-1.5 max-h-60 overflow-y-auto">${hist.slice(0, 30).map(h => `<div class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-800/70 bg-slate-950/40 px-3 py-1.5 text-[11px]">
+                        <div><span class="font-mono text-teal-400">${esc(h.mac)}</span> · ${esc(h.from_version || "?")} → <b>${esc(h.target_version || "?")}</b> <span class="text-slate-500">(${esc(h.rule_source)})</span>${h.message ? `<div class="text-slate-500">${esc(h.message)}</div>` : ""}</div>
+                        <div class="text-right"><span class="tag border border-slate-700 ${h.outcome === "verified" || h.outcome === "done" ? "text-emerald-400" : "text-amber-400"}">${esc(h.outcome)}</span> <span class="text-slate-600 ml-1">${relSeen(h.time)}</span></div>
+                    </div>`).join("")}</div>` : `<div class="text-xs text-slate-500 italic">No OTA history yet.</div>`}
+                </div>`;
+            } else if (otaManagerTab === "overrides") {
+                const ovr = fwData.overrides || {devices: {}, rules: []};
+                const devEntries = Object.entries(ovr.devices || {});
+                const rules = ovr.rules || [];
+                const locals = fwData.catalog?.local_artifacts || [];
+                const allVersions = [...new Set([...(fwData.catalog?.ows_versions || []), ...(fwData.catalog?.relay_versions || [])])];
+                body.innerHTML = `<div class="space-y-4 text-xs">
+                    <div class="rounded-xl border border-slate-800 bg-slate-950/60 p-3 space-y-2">
+                        <div class="font-semibold text-slate-200">Add / Edit Device Override (by MAC)</div>
+                        <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                            <input id="ovr-mac" value="${esc(prefillMac || "")}" placeholder="Device MAC (e.g. 777B42DF)" class="bg-slate-900 border border-slate-800 rounded-lg px-2.5 py-2 font-mono">
+                            <select id="ovr-mode" onchange="toggleOvrMode()" class="bg-slate-900 border border-slate-800 rounded-lg px-2.5 py-2">
+                                <option value="version">Pin catalog version</option>
+                                <option value="local">Use custom local firmware</option>
+                                <option value="hold">Hold (suppress updates)</option>
+                                <option value="channel">Override channel (prerelease)</option>
+                            </select>
+                            <input id="ovr-target" list="ovr-ver-list" placeholder="Target version (e.g. v0.2.8)" class="bg-slate-900 border border-slate-800 rounded-lg px-2.5 py-2 font-mono">
+                            <datalist id="ovr-ver-list">${allVersions.map(v => `<option value="${esc(v)}">`).join("")}</datalist>
+                            <select id="ovr-local" class="hidden bg-slate-900 border border-slate-800 rounded-lg px-2.5 py-2">${locals.length ? locals.map(a => `<option value="${esc(a.id)}">${esc(a.id)} (${esc(a.product)} ${esc(a.version)})</option>`).join("") : `<option value="">No local artifacts uploaded</option>`}</select>
+                            <input id="ovr-note" placeholder="Reason / note (optional)" class="bg-slate-900 border border-slate-800 rounded-lg px-2.5 py-2 sm:col-span-2">
+                        </div>
+                        <button onclick="saveDeviceOverride()" class="py-1.5 px-4 bg-teal-600 hover:bg-teal-500 text-white font-semibold rounded-lg">Save device override</button>
+                    </div>
+                    <div class="space-y-1.5">
+                        <div class="text-[10px] uppercase tracking-wide text-slate-500">Active Device Overrides (${devEntries.length})</div>
+                        ${devEntries.length ? devEntries.map(([mac, d]) => `<div class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-800 bg-slate-950/50 px-3 py-2">
+                            <div><span class="font-mono text-teal-400">${esc(mac)}</span> · ${d.hold ? "<b>HOLD</b>" : d.local_artifact ? `local: <b>${esc(d.local_artifact)}</b>` : d.target_version ? `version: <b>${esc(d.target_version)}</b>` : `channel: <b>${esc(d.channel || "stable")}</b>`}${d.note ? ` <span class="text-slate-500">— ${esc(d.note)}</span>` : ""}</div>
+                            <button onclick="deleteDeviceOverride('${esc(mac)}')" class="py-1 px-2.5 bg-slate-800 hover:bg-rose-900/60 text-rose-300 rounded-lg border border-slate-700">Remove</button>
+                        </div>`).join("") : `<div class="text-slate-500 italic">None configured.</div>`}
+                    </div>
+                    <div class="rounded-xl border border-slate-800 bg-slate-950/60 p-3 space-y-2">
+                        <div class="font-semibold text-slate-200">Add Version Rule (Product + From Version)</div>
+                        <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                            <input id="rule-id" placeholder="Rule ID (e.g. fix-motion-026)" class="bg-slate-900 border border-slate-800 rounded-lg px-2.5 py-2 font-mono">
+                            <input id="rule-product" placeholder="Product (e.g. sensor-motion-v1 or sensor-*)" class="bg-slate-900 border border-slate-800 rounded-lg px-2.5 py-2 font-mono">
+                            <input id="rule-from" placeholder="From version (e.g. <0.2.8, ==0.2.6, unknown)" class="bg-slate-900 border border-slate-800 rounded-lg px-2.5 py-2 font-mono">
+                            <select id="rule-action" class="bg-slate-900 border border-slate-800 rounded-lg px-2.5 py-2">
+                                <option value="target">target (redirect to version/artifact)</option>
+                                <option value="block">block (prevent upgrade)</option>
+                                <option value="annotate">annotate (warning / min gateway)</option>
+                            </select>
+                            <input id="rule-target" placeholder="Target version (optional)" class="bg-slate-900 border border-slate-800 rounded-lg px-2.5 py-2 font-mono">
+                            <input id="rule-local" placeholder="Or local artifact ID (optional)" class="bg-slate-900 border border-slate-800 rounded-lg px-2.5 py-2 font-mono">
+                            <input id="rule-reason" placeholder="Reason shown to user (optional)" class="bg-slate-900 border border-slate-800 rounded-lg px-2.5 py-2 sm:col-span-2">
+                        </div>
+                        <button onclick="saveLocalRule()" class="py-1.5 px-4 bg-teal-600 hover:bg-teal-500 text-white font-semibold rounded-lg">Save version rule</button>
+                    </div>
+                    <div class="space-y-1.5">
+                        <div class="text-[10px] uppercase tracking-wide text-slate-500">Active Local Version Rules (${rules.length})</div>
+                        ${rules.length ? rules.map(r => `<div class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-800 bg-slate-950/50 px-3 py-2">
+                            <div><b>${esc(r.id)}</b> · <span class="font-mono text-slate-300">${esc(r.product)}</span> (${esc(r.from_version || "*")}) → <b>${esc(r.action)}</b> ${esc(r.local_artifact || r.target_version || "")}${r.reason ? ` <span class="text-slate-500">— ${esc(r.reason)}</span>` : ""}</div>
+                            <button onclick="deleteLocalRule('${esc(r.id)}')" class="py-1 px-2.5 bg-slate-800 hover:bg-rose-900/60 text-rose-300 rounded-lg border border-slate-700">Remove</button>
+                        </div>`).join("") : `<div class="text-slate-500 italic">None configured.</div>`}
+                    </div>
+                </div>`;
+            } else if (otaManagerTab === "local") {
+                const locals = fwData.catalog?.local_artifacts || [];
+                body.innerHTML = `<div class="space-y-4 text-xs">
+                    <div class="rounded-xl border border-slate-800 bg-slate-950/60 p-3 space-y-2.5">
+                        <div class="font-semibold text-slate-200">Upload Custom / Hotfix Firmware</div>
+                        <p class="text-[11px] text-slate-500">Sensor firmware requires both Slot A and Slot B <code>.img</code> files (OWSI header, board ID, version, and CRC-32 are validated automatically).</p>
+                        <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                            <input id="loc-id" placeholder="Artifact ID (e.g. contact-hotfix-029)" class="bg-slate-900 border border-slate-800 rounded-lg px-2.5 py-2 font-mono">
+                            <select id="loc-product" onchange="toggleLocalUploadFields()" class="bg-slate-900 border border-slate-800 rounded-lg px-2.5 py-2">
+                                <option value="sensor-contact-v1">sensor-contact-v1 (Slot A + B)</option>
+                                <option value="sensor-motion-v1">sensor-motion-v1 (Slot A + B)</option>
+                                <option value="gateway-dongle">gateway-dongle (.bin)</option>
+                                <option value="relay-esp32s3-ota">relay-esp32s3-ota (.bin)</option>
+                                <option value="relay-esp32-ota">relay-esp32-ota (.bin)</option>
+                                <option value="relay-esp8266">relay-esp8266 (.bin)</option>
+                            </select>
+                            <input id="loc-note" placeholder="Note (optional)" class="bg-slate-900 border border-slate-800 rounded-lg px-2.5 py-2 sm:col-span-2">
+                            <div><label class="block text-[10px] uppercase text-slate-500 mb-1" id="loc-f1-lbl">Slot A .img</label><input id="loc-f1" type="file" class="w-full text-[11px] text-slate-300"></div>
+                            <div id="loc-f2-wrap"><label class="block text-[10px] uppercase text-slate-500 mb-1">Slot B .img</label><input id="loc-f2" type="file" class="w-full text-[11px] text-slate-300"></div>
+                        </div>
+                        <button onclick="uploadLocalArtifact()" class="py-1.5 px-4 bg-emerald-700 hover:bg-emerald-600 text-white font-semibold rounded-lg">Validate &amp; Upload</button>
+                    </div>
+                    <div class="space-y-1.5">
+                        <div class="text-[10px] uppercase tracking-wide text-slate-500">Stored Local Firmware (${locals.length})</div>
+                        ${locals.length ? locals.map(a => `<div class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-800 bg-slate-950/50 px-3 py-2">
+                            <div><b>${esc(a.id)}</b> · <span class="font-mono text-emerald-400">${esc(a.version)}</span> · <span class="font-mono text-slate-400">${esc(a.product)}</span>${a.note ? ` <span class="text-slate-500">— ${esc(a.note)}</span>` : ""}</div>
+                            <button onclick="deleteLocalArtifact('${esc(a.id)}')" class="py-1 px-2.5 bg-slate-800 hover:bg-rose-900/60 text-rose-300 rounded-lg border border-slate-700">Delete</button>
+                        </div>`).join("") : `<div class="text-slate-500 italic">No custom local firmware uploaded yet.</div>`}
+                    </div>
+                </div>`;
+            }
+        }
+        function toggleOtaSensorSel(mac, checked) {
+            if (checked) otaSelectedSensors.add(mac); else otaSelectedSensors.delete(mac);
+            renderOtaManager();
+        }
+        function toggleSelectAllOtaSensors(macs) {
+            const allSelected = macs.every(m => otaSelectedSensors.has(m));
+            if (allSelected) macs.forEach(m => otaSelectedSensors.delete(m));
+            else macs.forEach(m => otaSelectedSensors.add(m));
+            renderOtaManager();
+        }
+        function toggleOvrMode() {
+            const mode = document.getElementById("ovr-mode")?.value;
+            document.getElementById("ovr-target")?.classList.toggle("hidden", mode !== "version");
+            document.getElementById("ovr-local")?.classList.toggle("hidden", mode !== "local");
+        }
+        function toggleLocalUploadFields() {
+            const prod = document.getElementById("loc-product")?.value || "";
+            const isSensor = prod.startsWith("sensor-");
+            const lbl = document.getElementById("loc-f1-lbl");
+            if (lbl) lbl.textContent = isSensor ? "Slot A .img" : "Firmware .bin";
+            document.getElementById("loc-f2-wrap")?.classList.toggle("hidden", !isSensor);
+        }
+        async function saveDeviceOverride() {
+            const mac = document.getElementById("ovr-mac")?.value.trim().toUpperCase();
+            const mode = document.getElementById("ovr-mode")?.value;
+            const note = document.getElementById("ovr-note")?.value.trim() || null;
+            if (!mac) { toast("MAC is required", "error"); return; }
+            const payload = {mac, note, hold: mode === "hold"};
+            if (mode === "version") payload.target_version = document.getElementById("ovr-target")?.value.trim() || null;
+            if (mode === "local") payload.local_artifact = document.getElementById("ovr-local")?.value || null;
+            if (mode === "channel") payload.channel = "prerelease";
+            if ((await fwPost("overrides/device", payload)).ok) {
+                toast(`Saved override for ${mac}`, "ok");
+                renderOtaManager();
+            }
+        }
+        async function deleteDeviceOverride(mac) {
+            if ((await fwDelete(`overrides/device/${encodeURIComponent(mac)}`)).ok) {
+                toast(`Removed override for ${mac}`, "ok");
+                renderOtaManager();
+            }
+        }
+        async function saveLocalRule() {
+            const id = document.getElementById("rule-id")?.value.trim();
+            const product = document.getElementById("rule-product")?.value.trim();
+            const from_version = document.getElementById("rule-from")?.value.trim() || null;
+            const action = document.getElementById("rule-action")?.value;
+            const target_version = document.getElementById("rule-target")?.value.trim() || null;
+            const local_artifact = document.getElementById("rule-local")?.value.trim() || null;
+            const reason = document.getElementById("rule-reason")?.value.trim() || null;
+            if (!id || !product) { toast("Rule ID and product are required", "error"); return; }
+            if ((await fwPost("overrides/rule", {id, product, from_version, action, target_version, local_artifact, reason})).ok) {
+                toast(`Saved rule ${id}`, "ok");
+                renderOtaManager();
+            }
+        }
+        async function deleteLocalRule(id) {
+            if ((await fwDelete(`overrides/rule/${encodeURIComponent(id)}`)).ok) {
+                toast(`Removed rule ${id}`, "ok");
+                renderOtaManager();
+            }
+        }
+        function fileToBase64(file) {
+            return new Promise((resolve, reject) => {
+                const reader = new FileReader();
+                reader.onload = () => {
+                    const bytes = new Uint8Array(reader.result);
+                    let bin = "";
+                    for (let i = 0; i < bytes.length; i += 0x8000) {
+                        bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+                    }
+                    resolve(btoa(bin));
+                };
+                reader.onerror = reject;
+                reader.readAsArrayBuffer(file);
+            });
+        }
+        async function uploadLocalArtifact() {
+            const id = document.getElementById("loc-id")?.value.trim();
+            const product = document.getElementById("loc-product")?.value;
+            const note = document.getElementById("loc-note")?.value.trim() || null;
+            const f1 = document.getElementById("loc-f1")?.files?.[0];
+            const f2 = document.getElementById("loc-f2")?.files?.[0];
+            if (!id || !f1) { toast("Artifact ID and firmware file are required", "error"); return; }
+            if (product.startsWith("sensor-") && !f2) { toast("Both Slot A and Slot B .img files are required", "error"); return; }
+            const files = [{filename: f1.name, data_b64: await fileToBase64(f1)}];
+            if (product.startsWith("sensor-") && f2) files.push({filename: f2.name, data_b64: await fileToBase64(f2)});
+            if ((await fwPost("local", {id, product, note, files})).ok) {
+                toast(`Uploaded & validated ${id}`, "ok");
+                renderOtaManager();
+            }
+        }
+        async function deleteLocalArtifact(id) {
+            if ((await fwDelete(`local/${encodeURIComponent(id)}`)).ok) {
+                toast(`Deleted ${id}`, "ok");
+                renderOtaManager();
+            }
+        }
+
+        function updatesBanner() {
+            const s = fwData.summary || {};
+            const total = s.total_updates || 0;
+            const pending = s.pending_sensors || 0;
+            if (!total && !pending) return "";
+            const parts = [];
+            if (s.dongles) parts.push(`${s.dongles} dongle${s.dongles > 1 ? "s" : ""}`);
+            if (s.relays) parts.push(`${s.relays} relay${s.relays > 1 ? "s" : ""}`);
+            if (s.sensors) parts.push(`${s.sensors} sensor${s.sensors > 1 ? "s" : ""}`);
+            return `<div class="bg-slate-900 rounded-2xl border border-emerald-900/70 shadow-lg px-4 sm:px-5 py-3 flex flex-wrap items-center justify-between gap-3">
+                <div class="text-xs min-w-0">
+                    ${total ? `<span class="font-bold text-emerald-400">⬆️ ${total} firmware update${total > 1 ? "s" : ""} available</span> <span class="text-slate-400">(${parts.join(", ")})</span>` : ""}
+                    ${total && pending ? `<span class="text-slate-600 mx-1.5">·</span>` : ""}
+                    ${pending ? `<span class="font-semibold text-sky-300">⏳ ${pending} sensor OTA${pending > 1 ? "s" : ""} pending / active</span>` : ""}
+                </div>
+                <div class="flex items-center gap-2 shrink-0">
+                    <button onclick="fwCheckCatalog()" class="py-1.5 px-3 bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold rounded-lg border border-slate-700 transition">↻ Check</button>
+                    <button onclick="openOtaManager('${pending && !total ? "queue" : "updates"}')" class="py-1.5 px-3.5 bg-emerald-700 hover:bg-emerald-600 text-white text-xs font-semibold rounded-lg transition">Manage updates</button>
+                </div>
+            </div>`;
         }
 
         // ===== Firmware job cards =====
@@ -2351,6 +2916,20 @@ const HTML_CONTENT: &str = concat!(r##"
                 txt.innerText = "No dongles";
                 badge.className = "flex items-center space-x-2 bg-slate-800 px-3 py-1.5 rounded-full text-xs font-semibold text-slate-400";
             }
+            const ub = document.getElementById("updates-btn"), ut = document.getElementById("updates-btn-text");
+            const sum = fwData.summary || {};
+            if (ub && ut) {
+                if (sum.pending_sensors) {
+                    ut.innerText = `OTA (${sum.pending_sensors} active)`;
+                    ub.className = "inline-flex items-center gap-1.5 bg-sky-950/60 hover:bg-sky-900/60 border border-sky-700/60 px-3 py-1.5 rounded-full text-xs font-semibold text-sky-300 transition";
+                } else if (sum.total_updates) {
+                    ut.innerText = `Updates (${sum.total_updates})`;
+                    ub.className = "inline-flex items-center gap-1.5 bg-emerald-950/60 hover:bg-emerald-900/60 border border-emerald-700/60 px-3 py-1.5 rounded-full text-xs font-semibold text-emerald-300 transition";
+                } else {
+                    ut.innerText = "OTA";
+                    ub.className = "inline-flex items-center gap-1.5 bg-slate-800 hover:bg-slate-700 border border-slate-700 px-3 py-1.5 rounded-full text-xs font-semibold text-slate-300 transition";
+                }
+            }
         }
 
         function render() {
@@ -2358,12 +2937,13 @@ const HTML_CONTENT: &str = concat!(r##"
             const dongles = donglesData.dongles || [];
             const orphans = donglesData.unassociated_sensors || [];
             if (!dongles.length && !orphans.length) {
-                c.innerHTML = fwJobCard() + `<div class="text-center py-16"><div class="text-4xl mb-3">📡</div>
+                c.innerHTML = fwJobCard() + updatesBanner() + `<div class="text-center py-16"><div class="text-4xl mb-3">📡</div>
                     <div class="text-slate-400 text-sm">No dongles connected</div>
                     <div class="text-slate-600 text-xs mt-1">Connect a USB dongle or start a WebSocket bridge</div></div>`;
                 return;
             }
             c.innerHTML = fwJobCard()
+                + updatesBanner()
                 + gatewaysCard(dongles)
                 + sensorsCard(dongles, orphans);
         }
@@ -2371,7 +2951,10 @@ const HTML_CONTENT: &str = concat!(r##"
         function editingInline() {
             const el = document.activeElement;
             const c = document.getElementById("dongles-container");
-            return !!(el && c && c.contains(el) && (el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.tagName === "SELECT"));
+            const m = document.getElementById("ota-manager-modal");
+            const inMain = !!(el && c && c.contains(el) && (el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.tagName === "SELECT"));
+            const inModal = !!(el && m && m.contains(el) && (el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.tagName === "SELECT"));
+            return inMain || inModal;
         }
 
         async function loadDongles() {
@@ -2410,6 +2993,7 @@ const HTML_CONTENT: &str = concat!(r##"
                 updateHeader();
                 if (editingInline()) { pendingRender = true; return; }
                 render();
+                renderOtaManager();
                 pendingRender = false;
             } catch (e) {
                 document.getElementById("dongles-container").innerHTML = `<div class="text-center text-sm text-rose-500 py-12">Failed to load</div>`;

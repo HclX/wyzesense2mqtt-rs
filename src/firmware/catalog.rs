@@ -828,7 +828,9 @@ fn sanitize_filename(name: &str) -> Result<String, String> {
     Ok(base.to_string())
 }
 
-fn order_sensor_slots(files: Vec<(String, Vec<u8>)>) -> Result<((String, Vec<u8>), (String, Vec<u8>)), String> {
+type NamedBytes = (String, Vec<u8>);
+
+fn order_sensor_slots(files: Vec<NamedBytes>) -> Result<(NamedBytes, NamedBytes), String> {
     let mut a = None;
     let mut b = None;
     for (name, bytes) in files {
