@@ -425,13 +425,25 @@ impl Engine {
                         }
                         Some(ows::SUB_SENSOR_INFO) => match ows::parse_sensor_info(bytes) {
                             Ok(info) => {
+                                let gw_mac = shared_dongle_mac.lock().unwrap().clone();
+                                info!(
+                                    "OWS sensor info (0x24) from {} via {}: {} slot={} confirmed={} board={} ({:08X}) rssi={}dBm",
+                                    info.mac,
+                                    gw_mac.as_deref().unwrap_or("unknown"),
+                                    info.version_string(),
+                                    info.slot_label(),
+                                    info.confirmed,
+                                    info.board_name().unwrap_or("unknown"),
+                                    info.board_id,
+                                    info.rssi,
+                                );
                                 let evt = DongleEvent {
                                     mac: info.mac.clone(),
                                     timestamp: SystemTime::now(),
                                     sensor_type: SensorType::from(info.sensor_type),
                                     event_type: 0xC4,
                                     data: TelemetryData::OwsInfo(info),
-                                    dongle_mac: shared_dongle_mac.lock().unwrap().clone(),
+                                    dongle_mac: gw_mac,
                                     overheard_short: None,
                                 };
                                 let _ = event_tx.send(evt).await;
@@ -826,6 +838,13 @@ impl Engine {
         let payload = ows::build_req_sensor_info(mac).map_err(|e| Error::new(ErrorKind::InvalidInput, e))?;
         let p = self.ows_command(payload, OWS_TIMEOUT).await?;
         let status = ows::parse_req_sensor_info(&p).map_err(|e| Error::new(ErrorKind::InvalidData, e))?;
+        info!(
+            "OWS request sensor info (0x25) for {} via {}: status=0x{:02X} ({})",
+            mac.to_ascii_uppercase(),
+            self.dongle_mac.as_deref().unwrap_or("unknown"),
+            status,
+            if status == ows::STATUS_OK { "queued" } else { "refused" }
+        );
         Ok(status == ows::STATUS_OK)
     }
 

@@ -377,6 +377,9 @@ impl Firmware {
         tokio::spawn(async move {
             me.run_pending_queue_supervisor().await;
         });
+
+        // 3. Resume post-OTA verification for any sensors persisted in `Verifying` across a restart
+        self.resume_verifying_items();
     }
 
     /// Refreshes the upstream/local catalog and optionally pre-caches verified firmware
@@ -723,6 +726,7 @@ impl Firmware {
                 match board {
                     "contact-v1" => Some(crate::protocol::ows::board_id_of("wyze_contact_v1")),
                     "motion-v1" => Some(crate::protocol::ows::board_id_of("wyze_motion_v1")),
+                    "launchpad" => Some(crate::protocol::ows::board_id_of("launchxl_cc1310")),
                     _ => None,
                 }
             });

@@ -298,12 +298,13 @@ impl Firmware {
         }
 
         // Resolve and validate every target sensor before mutating the queue.
-        let mut resolved: Vec<(String, String, UpgradePlan)> = Vec::new();
+        let mut resolved: Vec<(String, String, Option<u32>, UpgradePlan)> = Vec::new();
         for mac in &unique_macs {
             let plan = self.plan_for_sensor(mac, picked_gateway).await?;
             if let Some(expected) = expected_plans {
-                if let Some(want_hash) = expected.get(mac) {
-                    if plan.plan_hash != *want_hash {
+                match expected.get(mac) {
+                    Some(want_hash) if plan.plan_hash == *want_hash => {}
+                    _ => {
                         return Err(format!(
                             "plan for sensor {} changed since preview; review and confirm again",
                             mac
@@ -321,7 +322,19 @@ impl Firmware {
             if let Some(j) = self.job().filter(|j| j.step.active() && j.dongle == gw) {
                 return Err(format!("a firmware job is running on gateway {}", j.dongle));
             }
-            resolved.push((mac.clone(), gw, plan));
+            let from_u32 = {
+                let mgr = self.local.sensor_manager.lock().unwrap();
+                mgr.get_sensors()
+                    .get(mac)
+                    .and_then(|s| s.ows_info.as_ref().map(|i| i.version_u32))
+            }
+            .or_else(|| {
+                plan.current_version
+                    .as_deref()
+                    .and_then(crate::protocol::ows::OwsVersion::parse)
+                    .map(|v| v.0)
+            });
+            resolved.push((mac.clone(), gw, from_u32, plan));
         }
 
         let now = unix_now();
@@ -330,7 +343,7 @@ impl Firmware {
 
         self.mutate_queue(|q| {
             // Remove finished entries for sensors being re-queued; reject if already active.
-            for (mac, gw, plan) in resolved {
+            for (mac, gw, from_u32, plan) in resolved {
                 if q.iter().any(|existing| existing.mac == mac && existing.active()) {
                     continue;
                 }
@@ -347,7 +360,7 @@ impl Firmware {
                     product: plan.product.clone(),
                     gateway: gw.clone(),
                     from_version: plan.current_version.clone(),
-                    from_version_u32: None,
+                    from_version_u32: from_u32,
                     target_version: plan.target_version.clone().unwrap_or_default(),
                     target_version_u32: plan.target_version_u32,
                     artifact_source: plan.artifact_source.clone().unwrap(),
@@ -464,7 +477,7 @@ impl Firmware {
                 list.join(", ")
             ));
         }
-        if !matches!(board, "contact-v1" | "motion-v1") {
+        if !matches!(board, "contact-v1" | "motion-v1" | "launchpad") {
             return Err(format!("no sensor firmware for board {}", board));
         }
         if macs.is_empty() {
@@ -562,6 +575,7 @@ impl Firmware {
     pub fn cancel_pending_sensor(&self, mac: Option<&str>) -> Result<(), String> {
         let target_mac = mac.map(|m| m.to_ascii_uppercase());
         let mut affected_gateways: HashSet<String> = HashSet::new();
+        let mut cancelled_items: Vec<PendingSensorOta> = Vec::new();
         let mut found = false;
         let now = unix_now();
 
@@ -577,9 +591,24 @@ impl Firmware {
                     item.state = SensorState::Stopped;
                     item.message = Some("Cancelled by user".into());
                     item.updated_at = now;
+                    cancelled_items.push(item.clone());
                 }
             }
         });
+
+        for item in cancelled_items {
+            self.record_history(OtaHistoryEntry {
+                time: now,
+                kind: DeviceKind::Sensor,
+                mac: item.mac,
+                product: item.product,
+                from_version: item.from_version,
+                target_version: Some(item.target_version),
+                rule_source: item.rule_source,
+                outcome: "cancelled".into(),
+                message: item.message,
+            });
+        }
 
         if !found && !self.sensor_job().is_some_and(|j| j.active()) {
             return Err("no sensor update is running".into());
@@ -620,6 +649,27 @@ impl Firmware {
             .cloned()
             .ok_or_else(|| format!("gateway {} is not connected", gw))?;
         engine.ows_request_sensor_info(&mac).await.map_err(|e| e.to_string())
+    }
+
+    /// Spawns verification tasks for any `Verifying` items recovered from `ota_queue.yaml` on startup.
+    pub(super) fn resume_verifying_items(self: &Arc<Self>) {
+        if !self.verify_after_ota {
+            return;
+        }
+        let items: Vec<PendingSensorOta> = self
+            .pending_queue
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|q| q.state == SensorState::Verifying)
+            .cloned()
+            .collect();
+        for item in items {
+            let me = Arc::clone(self);
+            tokio::spawn(async move {
+                me.verify_sensor_after_ota(item).await;
+            });
+        }
     }
 
     /// Background supervisor: recovers persisted pending OTA items across daemon/gateway restarts,
@@ -806,7 +856,7 @@ impl Firmware {
             .ok_or("the gateway doesn't answer as OpenWyzeSense")?;
         let mut rx = engine.subscribe_ota();
         let mut pinned_macs: HashSet<String> = HashSet::new();
-        let mut verify_spawns: Vec<PendingSensorOta> = Vec::new();
+        let mut wave_finished_normally = false;
 
         let res = async {
             engine
@@ -827,14 +877,25 @@ impl Firmware {
 
             loop {
                 if ota.finished(Instant::now()) {
+                    wave_finished_normally = true;
                     break;
                 }
-                // Check if all wave sensors were cancelled or moved to another gateway
-                let still_wanted = {
+                // Check if all wave sensors left (cancelled/roamed), or if a non-transferring wave
+                // had one of its sensors cancelled/roamed so we should cleanly re-stage the remainder.
+                let (still_wanted, any_updating, any_left) = {
                     let q = self.pending_queue.lock().unwrap();
-                    q.iter().any(|i| wave_macs.contains(&i.mac) && i.gateway == gateway && i.active())
+                    let still = q.iter().any(|i| wave_macs.contains(&i.mac) && i.gateway == gateway && i.active());
+                    let updating = q.iter().any(|i| {
+                        wave_macs.contains(&i.mac) && i.gateway == gateway && i.state == SensorState::Updating
+                    });
+                    let left = wave_macs.iter().any(|m| {
+                        q.iter().find(|i| &i.mac == m).is_some_and(|i| {
+                            i.gateway != gateway || i.state == SensorState::Stopped
+                        })
+                    });
+                    (still, updating, left)
                 };
-                if !still_wanted {
+                if !still_wanted || (any_left && !any_updating) {
                     break;
                 }
 
@@ -870,6 +931,7 @@ impl Firmware {
                 }
                 if !step.events.is_empty() {
                     let now = unix_now();
+                    let mut newly_verifying: Vec<PendingSensorOta> = Vec::new();
                     self.mutate_queue(|q| {
                         for ev in &step.events {
                             match ev {
@@ -912,11 +974,12 @@ impl Firmware {
                                         }
                                     }
                                     if let Some(item) = q.iter_mut().find(|i| i.mac == mac_s) {
+                                        item.updated_at = now;
                                         if *status == 0 {
                                             if self.verify_after_ota {
                                                 item.state = SensorState::Verifying;
                                                 item.message = Some("Rebooting into new firmware; waiting for confirmation…".into());
-                                                verify_spawns.push(item.clone());
+                                                newly_verifying.push(item.clone());
                                             } else {
                                                 item.state = SensorState::Done;
                                                 item.message = None;
@@ -925,12 +988,18 @@ impl Firmware {
                                             item.state = state_of(*status);
                                             item.message = Some(status_message(*status));
                                         }
-                                        item.updated_at = now;
                                     }
                                 }
                             }
                         }
                     });
+                    // Spawn post-OTA verification immediately so other sensors in the wave don't delay it.
+                    for item in newly_verifying {
+                        let me = Arc::clone(self);
+                        tokio::spawn(async move {
+                            me.verify_sensor_after_ota(item).await;
+                        });
+                    }
                 }
             }
             if ota.refused() {
@@ -975,6 +1044,7 @@ impl Firmware {
                             if !self.verify_after_ota {
                                 item.state = SensorState::Done;
                                 item.message = None;
+                                item.updated_at = now;
                                 history_batch.push(("done", item.clone()));
                             }
                         }
@@ -982,21 +1052,29 @@ impl Firmware {
                             let st_enum = state_of(*st);
                             item.state = st_enum;
                             item.message = Some(status_message(*st));
+                            item.updated_at = now;
                             let label = if st_enum == SensorState::Refused { "refused" } else { "failed" };
                             history_batch.push((label, item.clone()));
                         }
                         Outcome::Refused => {
                             item.state = SensorState::Refused;
+                            item.updated_at = now;
                             history_batch.push(("refused", item.clone()));
                         }
-                        Outcome::TimedOut if item.active() => {
+                        Outcome::TimedOut if item.active() && wave_finished_normally => {
                             item.state = SensorState::TimedOut;
                             item.message = Some("Timed out waiting for sensor check-in".into());
+                            item.updated_at = now;
                             history_batch.push(("timed_out", item.clone()));
+                        }
+                        Outcome::TimedOut if item.active() => {
+                            // Wave restarted early because another sensor was cancelled or roamed;
+                            // keep this sensor Queued so the gateway worker re-stages it immediately.
+                            item.state = SensorState::Queued;
+                            item.updated_at = now;
                         }
                         Outcome::TimedOut => {}
                     }
-                    item.updated_at = now;
                 }
             }
         });
@@ -1015,20 +1093,12 @@ impl Firmware {
             });
         }
 
-        // Spawn asynchronous post-OTA verification tasks (non-blocking for next wave!)
-        for item in verify_spawns {
-            let me = Arc::clone(self);
-            tokio::spawn(async move {
-                me.verify_sensor_after_ota(item).await;
-            });
-        }
-
         res
     }
 
     async fn verify_sensor_after_ota(self: &Arc<Self>, item: PendingSensorOta) {
         let started = Instant::now();
-        let started_unix = unix_now();
+        let done_unix = if item.updated_at > 0 { item.updated_at } else { unix_now() };
         let mut requested_info = false;
         let deadline = started + VERIFY_TIMEOUT;
 
@@ -1040,7 +1110,7 @@ impl Firmware {
                     .get(&item.mac)
                     .and_then(|s| s.ows_info.clone())
             };
-            if let Some(info) = info.filter(|i| i.reported_at >= started_unix) {
+            if let Some(info) = info.filter(|i| i.reported_at >= done_unix) {
                 if item.target_version_u32.is_some_and(|t| info.version_u32 == t) && info.confirmed {
                     let msg = format!("Confirmed {} (Slot {})", info.version_string(), info.slot_label());
                     info!("Sensor {} OTA verified: {}", item.mac, msg);

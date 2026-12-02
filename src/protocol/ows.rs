@@ -308,10 +308,62 @@ impl std::fmt::Display for OwsVersion {
     }
 }
 
-/// Standard IEEE CRC-32 used by OpenWyzeSense for board IDs (`CRC-32(board_name)`).
-pub fn board_id_of(board_name: &str) -> u32 {
+/// Canonical metadata for a known OpenWyzeSense hardware board.
+///
+/// Sensors and `.img` headers carry the compact 4-byte `CRC-32(firmware_name)`
+/// (matching `BOARD_NAME` in `openwyzesense/firmware/boards/*/board_config.h`);
+/// the host maps that CRC back to human-readable board/directory/product names
+/// for storage layouts, UI display, and logging.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BoardSpec {
+    /// Exact `BOARD_NAME` string compiled into CC1310 firmware (hashed to `board_id`).
+    pub firmware_name: &'static str,
+    /// Directory / slug name used in manifests, paths, and logs (e.g. `"wyze_contact_v1"`).
+    pub slug: &'static str,
+    /// Short OTA board key used by sensor OTA workflows (e.g. `"contact-v1"`).
+    pub short_name: Option<&'static str>,
+    /// Canonical OpenWyzeSense product name (e.g. `"sensor-contact-v1"`).
+    pub product: &'static str,
+}
+
+/// Known OpenWyzeSense boards (matching `openwyzesense/firmware/boards/*/board_config.h`).
+pub const KNOWN_BOARDS: &[BoardSpec] = &[
+    BoardSpec {
+        firmware_name: "Wyze Sense v1 contact",
+        slug: "wyze_contact_v1",
+        short_name: Some("contact-v1"),
+        product: "sensor-contact-v1",
+    },
+    BoardSpec {
+        firmware_name: "Wyze Sense v1 motion",
+        slug: "wyze_motion_v1",
+        short_name: Some("motion-v1"),
+        product: "sensor-motion-v1",
+    },
+    BoardSpec {
+        firmware_name: "LAUNCHXL-CC1310",
+        slug: "launchxl_cc1310",
+        short_name: Some("launchpad"),
+        product: "sensor-launchpad",
+    },
+    BoardSpec {
+        firmware_name: "Wyze Sense dongle",
+        slug: "wyze_dongle",
+        short_name: None,
+        product: "gateway-dongle",
+    },
+    BoardSpec {
+        firmware_name: "host",
+        slug: "host",
+        short_name: None,
+        product: "host",
+    },
+];
+
+/// Raw IEEE CRC-32 used by OpenWyzeSense (`boot_board_id(BOARD_NAME)`).
+pub fn crc32_ieee(bytes: &[u8]) -> u32 {
     let mut crc: u32 = 0xFFFF_FFFF;
-    for &b in board_name.as_bytes() {
+    for &b in bytes {
         crc ^= b as u32;
         for _ in 0..8 {
             let mask = (crc & 1).wrapping_neg();
@@ -321,26 +373,54 @@ pub fn board_id_of(board_name: &str) -> u32 {
     !crc
 }
 
-/// Maps a known OpenWyzeSense `board_id` (CRC-32 of board directory name) back to its name.
-pub fn board_name_of(board_id: u32) -> Option<&'static str> {
-    const KNOWN: &[&str] = &[
-        "wyze_contact_v1",
-        "wyze_motion_v1",
-        "wyze_dongle",
-        "launchxl_cc1310",
-        "host",
-    ];
-    KNOWN.iter().copied().find(|name| board_id_of(name) == board_id)
+/// Looks up a known board by its `firmware_name`, `slug`, `short_name`, or `product`.
+pub fn board_spec_by_name(name: &str) -> Option<&'static BoardSpec> {
+    KNOWN_BOARDS.iter().find(|spec| {
+        spec.firmware_name == name
+            || spec.slug == name
+            || spec.product == name
+            || spec.short_name == Some(name)
+    })
 }
 
-/// Maps an OpenWyzeSense board directory name to the short OTA board key used by `w2m`.
+/// Looks up a known board by its 4-byte `board_id` (`CRC-32(BOARD_NAME)`).
+pub fn board_spec_of(board_id: u32) -> Option<&'static BoardSpec> {
+    KNOWN_BOARDS
+        .iter()
+        .find(|spec| crc32_ieee(spec.firmware_name.as_bytes()) == board_id)
+}
+
+/// Computes the OpenWyzeSense `board_id` (`CRC-32(BOARD_NAME)`).
+///
+/// Accepts any known alias (`"Wyze Sense v1 contact"`, `"wyze_contact_v1"`,
+/// `"contact-v1"`, `"sensor-contact-v1"`), falling back to raw `CRC-32(name)`
+/// for unrecognized custom boards.
+pub fn board_id_of(name: &str) -> u32 {
+    let canonical = board_spec_by_name(name).map_or(name, |spec| spec.firmware_name);
+    crc32_ieee(canonical.as_bytes())
+}
+
+/// Maps a known OpenWyzeSense `board_id` to its canonical slug/directory name
+/// (e.g. `0x84892881` -> `Some("wyze_contact_v1")`).
+pub fn board_name_of(board_id: u32) -> Option<&'static str> {
+    board_spec_of(board_id).map(|spec| spec.slug)
+}
+
+/// Maps a known OpenWyzeSense `board_id` to its firmware display name
+/// (e.g. `0x84892881` -> `Some("Wyze Sense v1 contact")`).
+pub fn board_display_name_of(board_id: u32) -> Option<&'static str> {
+    board_spec_of(board_id).map(|spec| spec.firmware_name)
+}
+
+/// Maps a known OpenWyzeSense `board_id` to its canonical product name
+/// (e.g. `0x84892881` -> `Some("sensor-contact-v1")`).
+pub fn product_of_board_id(board_id: u32) -> Option<&'static str> {
+    board_spec_of(board_id).map(|spec| spec.product)
+}
+
+/// Maps an OpenWyzeSense board name, slug, or product to the short sensor OTA board key.
 pub fn short_board_name(board_name: &str) -> Option<&'static str> {
-    match board_name {
-        "wyze_contact_v1" | "contact-v1" => Some("contact-v1"),
-        "wyze_motion_v1" | "motion-v1" => Some("motion-v1"),
-        "launchxl_cc1310" | "launchpad" => Some("launchpad"),
-        _ => None,
-    }
+    board_spec_by_name(board_name).and_then(|spec| spec.short_name)
 }
 
 /// Identity and firmware metadata reported by an OpenWyzeSense sensor (`APP_OWS_INFO` `0xC4`
@@ -378,6 +458,14 @@ impl SensorInfo {
 
     pub fn board_name(&self) -> Option<&'static str> {
         board_name_of(self.board_id)
+    }
+
+    pub fn board_display_name(&self) -> Option<&'static str> {
+        board_display_name_of(self.board_id)
+    }
+
+    pub fn product_name(&self) -> Option<&'static str> {
+        product_of_board_id(self.board_id)
     }
 
     pub fn slot_label(&self) -> &'static str {
@@ -579,8 +667,34 @@ mod tests {
     }
 
     #[test]
+    fn board_id_matches_openwyzesense_firmware_names() {
+        assert_eq!(board_id_of("Wyze Sense v1 contact"), 0x8489_2881);
+        assert_eq!(board_id_of("wyze_contact_v1"), 0x8489_2881);
+        assert_eq!(board_id_of("contact-v1"), 0x8489_2881);
+        assert_eq!(board_id_of("sensor-contact-v1"), 0x8489_2881);
+        assert_eq!(board_name_of(0x8489_2881), Some("wyze_contact_v1"));
+        assert_eq!(board_display_name_of(0x8489_2881), Some("Wyze Sense v1 contact"));
+        assert_eq!(product_of_board_id(0x8489_2881), Some("sensor-contact-v1"));
+
+        assert_eq!(board_id_of("Wyze Sense v1 motion"), 0xC961_98DA);
+        assert_eq!(board_id_of("wyze_motion_v1"), 0xC961_98DA);
+        assert_eq!(board_name_of(0xC961_98DA), Some("wyze_motion_v1"));
+
+        assert_eq!(board_id_of("LAUNCHXL-CC1310"), 0x8A28_DA17);
+        assert_eq!(board_id_of("launchxl_cc1310"), 0x8A28_DA17);
+        assert_eq!(board_id_of("sensor-launchpad"), 0x8A28_DA17);
+        assert_eq!(board_name_of(0x8A28_DA17), Some("launchxl_cc1310"));
+        assert_eq!(short_board_name("launchxl_cc1310"), Some("launchpad"));
+
+        assert_eq!(board_id_of("Wyze Sense dongle"), 0xAA02_6E9C);
+        assert_eq!(board_id_of("wyze_dongle"), 0xAA02_6E9C);
+        assert_eq!(board_name_of(0xAA02_6E9C), Some("wyze_dongle"));
+    }
+
+    #[test]
     fn sensor_info_parse_and_request() {
         let board_id = board_id_of("wyze_contact_v1");
+        assert_eq!(board_id, 0x8489_2881);
         assert_eq!(board_name_of(board_id), Some("wyze_contact_v1"));
         let ver = OwsVersion::new(0, 2, 8, 0).0;
         let mut pkt = vec![SUB_SENSOR_INFO];

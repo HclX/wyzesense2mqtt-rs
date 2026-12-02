@@ -381,6 +381,19 @@ impl CatalogStore {
             ows_host::ota::validate_builds(&[slot_a.1.clone(), slot_b.1.clone()])
                 .map_err(|e| format!("invalid sensor slot images: {}", e))?;
             let (brd, ver, _, _) = ows_host::ota::header(&slot_a.1);
+            if let Some(expected_spec) = crate::protocol::ows::board_spec_by_name(product) {
+                let expected_brd = crate::protocol::ows::board_id_of(expected_spec.firmware_name);
+                if brd != expected_brd {
+                    return Err(format!(
+                        "board ID mismatch: image header is {:08X} ({}), expected {:08X} ({}) for {}",
+                        brd,
+                        crate::protocol::ows::board_name_of(brd).unwrap_or("unknown"),
+                        expected_brd,
+                        expected_spec.slug,
+                        product
+                    ));
+                }
+            }
             let ver_str = version_override
                 .filter(|s| !s.trim().is_empty())
                 .map(|s| s.trim().to_string())

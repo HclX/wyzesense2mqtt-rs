@@ -289,16 +289,36 @@ async fn per_sensor_local_artifact_override_and_plan_hash_confirmation() {
     assert_eq!(plan.target_version.as_deref(), Some("v0.2.9"));
     assert!(plan.rule_source.contains("Device override"));
 
-    // Wrong plan_hash is rejected
+    // Wrong plan_hash or missing MAC in expected_plans is rejected
     let bad_hash = HashMap::from([(S.to_string(), "wronghash".to_string())]);
     assert!(c.firmware.enqueue_sensor_updates(vec![S.into()], Some(GW), Some(&bad_hash)).await.is_err());
+    let empty_hashes = HashMap::new();
+    assert!(c.firmware.enqueue_sensor_updates(vec![S.into()], Some(GW), Some(&empty_hashes)).await.is_err());
+
+    // Uploading a motion-v1 image under sensor-contact-v1 is rejected by board_id check
+    let motion_brd = board_id_of("wyze_motion_v1");
+    let wrong_a = slot_image(0, motion_brd, v029, 960);
+    let wrong_b = slot_image(1, motion_brd, v029, 960);
+    let err = c
+        .firmware
+        .register_local_artifact(
+            "wrong-board-test",
+            "sensor-contact-v1",
+            None,
+            None,
+            vec![("a.img".into(), wrong_a), ("b.img".into(), wrong_b)],
+        )
+        .await
+        .unwrap_err();
+    assert!(err.contains("board ID mismatch"), "unexpected error: {}", err);
 
     // Matching plan_hash enqueues and serves the custom hotfix image
     let good_hash = HashMap::from([(S.to_string(), plan.plan_hash.clone())]);
-    c.firmware
+    let queued = c.firmware
         .enqueue_sensor_updates(vec![S.into()], Some(GW), Some(&good_hash))
         .await
         .unwrap();
+    assert_eq!(queued[0].from_version_u32, Some(v024));
     wait(&c.firmware, "custom hotfix offer", |j| j.sensors[0].state == SensorState::PendingCheckIn).await;
 
     let mut off = 0u32;
@@ -318,4 +338,68 @@ async fn per_sensor_local_artifact_override_and_plan_hash_confirmation() {
     assert_eq!(done.sensors[0].state, SensorState::Done);
     assert!(!c.firmware.history().is_empty());
     assert_eq!(c.firmware.history()[0].target_version.as_deref(), Some("v0.2.9"));
+}
+
+#[tokio::test]
+async fn launchpad_sensor_identified_by_board_id_and_updated_via_local_artifact() {
+    use wyzesense2mqtt_rs::firmware::{DeviceOverride, PlanStatus};
+    use wyzesense2mqtt_rs::protocol::ows::{board_id_of, OwsVersion, SensorInfo};
+
+    let c = ctx("launchpad", true).await;
+    let lp_brd = board_id_of("LAUNCHXL-CC1310");
+    assert_eq!(lp_brd, 0x8A28_DA17);
+    let v028 = OwsVersion::new(0, 2, 8, 0).0;
+    let v029 = OwsVersion::new(0, 2, 9, 0).0;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+
+    {
+        let mut sm = c.sm.lock().unwrap();
+        let s = sm.get_sensors_mut().get_mut(S).unwrap();
+        // LaunchPad defaults to sensor type 0x0E (v2 contact); must still resolve via board_id!
+        s.sensor_type = wyzesense2mqtt_rs::protocol::telemetry::SensorType::from(0x0E);
+        s.ows_info = Some(SensorInfo {
+            mac: S.into(),
+            schema: 1,
+            slot: Some(0),
+            confirmed: true,
+            gw_ours: true,
+            ota_window: false,
+            sensor_type: 0x0E,
+            version_u32: v028,
+            board_id: lp_brd,
+            rssi: -40,
+            reported_at: now,
+        });
+    }
+
+    let art = c
+        .firmware
+        .register_local_artifact(
+            "launchpad-v0.2.9",
+            "sensor-launchpad",
+            None,
+            Some("LaunchPad test build".into()),
+            vec![
+                ("lp-slot-a.img".into(), slot_image(0, lp_brd, v029, 960)),
+                ("lp-slot-b.img".into(), slot_image(1, lp_brd, v029, 960)),
+            ],
+        )
+        .await
+        .unwrap();
+    assert_eq!(art.files[0].board.as_deref(), Some("launchxl_cc1310"));
+
+    c.firmware
+        .set_device_override(
+            S,
+            DeviceOverride {
+                local_artifact: Some("launchpad-v0.2.9".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    let plan = c.firmware.plan_for_sensor(S, Some(GW)).await.unwrap();
+    assert_eq!(plan.product, "sensor-launchpad");
+    assert_eq!(plan.status, PlanStatus::UpdateAvailable);
+    assert_eq!(plan.target_version.as_deref(), Some("v0.2.9"));
 }

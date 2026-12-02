@@ -563,6 +563,8 @@ fn sensor_info_to_json(s: &crate::protocol::sensor::WyzeSensor) -> serde_json::V
             "version": info.version_string(),
             "version_u32": info.version_u32,
             "board": info.board_name(),
+            "board_display": info.board_display_name(),
+            "product": info.product_name(),
             "board_id": format!("{:08X}", info.board_id),
             "slot": info.slot_label(),
             "confirmed": info.confirmed,
@@ -960,15 +962,21 @@ struct SensorUpdateRequest {
     board: Option<String>,
     #[serde(default)]
     expected_plans: Option<std::collections::HashMap<String, String>>,
-    #[serde(default)]
-    confirmed: bool,
+    #[serde(default, alias = "confirm")]
+    confirmed: Option<bool>,
 }
 
 // POST /api/firmware/sensors: enqueue confirmed sensor OTA updates into persistent pending queue
 async fn firmware_sensors(State(state): State<Arc<WebState>>, Json(req): Json<SensorUpdateRequest>) -> impl IntoResponse {
     let Some(f) = &state.firmware else { return firmware_unavailable() };
     let gw_up = req.gateway.as_deref().map(|g| g.to_ascii_uppercase());
-    if req.confirmed || req.board.is_none() {
+    if req.confirmed == Some(false) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "explicit user confirmation (confirmed: true) is required to start sensor OTA" })),
+        );
+    }
+    if req.confirmed == Some(true) {
         let expected = req.expected_plans.as_ref().map(|m| {
             m.iter()
                 .map(|(k, v)| (k.to_ascii_uppercase(), v.clone()))
@@ -978,13 +986,17 @@ async fn firmware_sensors(State(state): State<Arc<WebState>>, Json(req): Json<Se
             Ok(queued) => (StatusCode::OK, Json(json!({ "queued": queued, "sensor_job": f.sensor_job() }))),
             Err(e) => (StatusCode::CONFLICT, Json(json!({ "error": e }))),
         }
-    } else {
+    } else if let Some(board) = req.board {
         let gw = gw_up.unwrap_or_default();
-        let board = req.board.unwrap_or_default();
         match f.start_sensor_update(&gw, req.sensors, &board).await {
             Ok(job) => (StatusCode::OK, Json(json!({ "sensor_job": job }))),
             Err(e) => (StatusCode::CONFLICT, Json(json!({ "error": e }))),
         }
+    } else {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "explicit user confirmation (confirmed: true) is required to start sensor OTA" })),
+        )
     }
 }
 
@@ -1805,7 +1817,7 @@ const HTML_CONTENT: &str = concat!(r##"
                         s.ows_info
                             ? `${esc(s.sw_version)} <button onclick="fwRefreshSensorInfo('${emac}')" title="Request version check-in on next poll" class="ml-1 text-teal-400 hover:text-teal-300">↻</button>`
                             : esc(s.sw_version || "Unknown"),
-                        s.ows_info ? `Slot ${esc(s.ows_info.slot)} · ${s.ows_info.confirmed ? "confirmed" : "probation"}` : null
+                        s.ows_info ? `Slot ${esc(s.ows_info.slot)} · ${s.ows_info.confirmed ? "confirmed" : "probation"}${s.ows_info.board ? ` · ${esc(s.ows_info.board)}` : ""}` : null
                     )}
                     ${detailCell("MAC", `<span class="font-mono">${emac}</span>`)}
                     ${detailCell("Gateway", gatewayValue, gatewaySub)}
@@ -2719,6 +2731,7 @@ const HTML_CONTENT: &str = concat!(r##"
                             <select id="loc-product" onchange="toggleLocalUploadFields()" class="bg-slate-900 border border-slate-800 rounded-lg px-2.5 py-2">
                                 <option value="sensor-contact-v1">sensor-contact-v1 (Slot A + B)</option>
                                 <option value="sensor-motion-v1">sensor-motion-v1 (Slot A + B)</option>
+                                <option value="sensor-launchpad">sensor-launchpad (Slot A + B)</option>
                                 <option value="gateway-dongle">gateway-dongle (.bin)</option>
                                 <option value="relay-esp32s3-ota">relay-esp32s3-ota (.bin)</option>
                                 <option value="relay-esp32-ota">relay-esp32-ota (.bin)</option>
