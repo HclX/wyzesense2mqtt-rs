@@ -236,6 +236,24 @@ fn push_common_discovery_payloads(
     ));
 }
 
+const UNKNOWN_TIMEOUT_SEC: u64 = 1800;
+
+/// Returns a configured `timeout_sec` override unless it is a stale `Unknown`
+/// placeholder (`type: null, timeout_sec: 1800`) on a sensor whose concrete
+/// type is now known.
+fn configured_timeout_override(sensor_type: SensorType, metadata: &SensorMetadata) -> Option<u64> {
+    match metadata.timeout_sec {
+        Some(t)
+            if t == UNKNOWN_TIMEOUT_SEC
+                && metadata.r#type.is_none()
+                && !matches!(sensor_type, SensorType::Unknown(_)) =>
+        {
+            None
+        }
+        other => other,
+    }
+}
+
 impl WyzeSensor {
     pub fn new(mac: String, sensor_type: SensorType, friendly_name: String) -> Self {
         let (default_timeout, default_battery) = match sensor_type {
@@ -245,7 +263,7 @@ impl WyzeSensor {
             SensorType::Chime => (3600 * 24, None), // Mains-powered, no battery
             // 0–155 battery scale, reported per event; heartbeat interval unknown
             SensorType::Keypad => (3600 * 24, Some(100u8)),
-            SensorType::Unknown(_) => (1800, Some(100u8)),
+            SensorType::Unknown(_) => (UNKNOWN_TIMEOUT_SEC, Some(100u8)),
         };
         let state = Self::default_state_for_type(sensor_type).unwrap_or(SensorState::Unknown);
         Self {
@@ -852,9 +870,9 @@ impl SensorManager {
 
             match WyzeSensor::from_type_str(mac.clone(), &cached.sensor_type, friendly_name) {
                 Ok(mut sensor) => {
-                    // Load custom timeout if it exists
+                    // Load custom timeout if it exists (ignoring stale Unknown placeholders)
                     if let Some(m) = metadata {
-                        if let Some(t) = m.timeout_sec {
+                        if let Some(t) = configured_timeout_override(sensor.sensor_type, m) {
                             sensor.timeout_sec = t;
                         }
                         if let Some(ref v) = m.sw_version {
@@ -942,17 +960,24 @@ impl SensorManager {
                 Ok(mut sensor) => {
                     // Load custom timeout if it exists in user config
                     if let Some(m) = metadata {
-                        if let Some(t) = m.timeout_sec {
+                        if let Some(t) = configured_timeout_override(sensor.sensor_type, m) {
                             sensor.timeout_sec = t;
                         }
                     }
 
-                    // Auto-populate missing NVRAM sensors in sensors.yaml (name only, no type)
+                    // Auto-populate missing NVRAM sensors in sensors.yaml (name only, no type).
+                    // Leave timeout_sec unset while Unknown so upgrading to a concrete type uses
+                    // that type's default timeout instead of sticking at 1800s.
                     if !sensors_config.sensors.contains_key(mac) {
+                        let persisted_timeout = if matches!(sensor.sensor_type, SensorType::Unknown(_)) {
+                            None
+                        } else {
+                            Some(sensor.timeout_sec)
+                        };
                         sensors_config.sensors.insert(mac.clone(), SensorMetadata {
                             name: friendly_name.clone(),
                             r#type: None, // Type is managed in state.yaml, not config
-                            timeout_sec: Some(sensor.timeout_sec),
+                            timeout_sec: persisted_timeout,
                             sw_version: None,
                         });
                         config_changed = true;
@@ -1093,7 +1118,7 @@ impl SensorManager {
             };
             (
                 current_name,
-                existing.timeout_sec,
+                configured_timeout_override(sensor_type, existing),
             )
         } else {
             let suffix = &mac[mac.len() - 4..];
@@ -1726,6 +1751,59 @@ mod tests {
         assert_eq!(sensor.dongle_mac.as_deref(), Some("DONGLE_B"));
         assert_eq!(sensor.sensor_type, SensorType::ContactV2);
         assert_eq!(sensor.sw_version, "25");
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn upgrading_unknown_sensor_replaces_stale_unknown_timeout() {
+        let dir = std::env::temp_dir().join(format!("wyze-unknown-timeout-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let config_path = dir.join("sensors.yaml");
+        let state_path = dir.join("state.yaml");
+
+        // 1. NVRAM warm-up creates an Unknown sensor without locking timeout_sec to 1800s.
+        let mut manager = SensorManager::new(
+            config_path.to_string_lossy().to_string(),
+            state_path.to_string_lossy().to_string(),
+        );
+        manager.load_sensors(&["77BD514D".to_string()]).unwrap();
+        assert_eq!(manager.get_sensors()["77BD514D"].timeout_sec, 1800);
+
+        // First real ContactV2 event upgrades it to 4h (14400s) in memory and sensors.yaml.
+        let evt = DongleEvent {
+            mac: "77BD514D".to_string(),
+            timestamp: SystemTime::now(),
+            sensor_type: SensorType::ContactV2,
+            event_type: 0xA1,
+            data: TelemetryData::Heartbeat {
+                battery: 90,
+                rssi: -60,
+                die_temperature_c: 20,
+                event_sequence: 1,
+            },
+            dongle_mac: Some("DONGLE_A".to_string()),
+            overheard_short: None,
+        };
+        assert!(manager.dispatch_event(&evt));
+        assert_eq!(manager.get_sensors()["77BD514D"].timeout_sec, 14400);
+        let cfg = SensorsConfig::load_from_yaml(&config_path).unwrap();
+        assert_eq!(cfg.sensors["77BD514D"].timeout_sec, Some(14400));
+
+        // 2. Legacy sensors.yaml with (type: null, timeout_sec: 1800) + known state.yaml type
+        // also resolves to 14400s on reload.
+        std::fs::write(
+            &config_path,
+            "sensors:\n  77BD514D:\n    name: Wyze SWITCHV2 514D\n    type: null\n    timeout_sec: 1800\n    sw_version: null\n",
+        )
+        .unwrap();
+        let mut reloaded = SensorManager::new(
+            config_path.to_string_lossy().to_string(),
+            state_path.to_string_lossy().to_string(),
+        );
+        reloaded.load_all_from_state().unwrap();
+        assert_eq!(reloaded.get_sensors()["77BD514D"].timeout_sec, 14400);
 
         let _ = std::fs::remove_dir_all(dir);
     }
