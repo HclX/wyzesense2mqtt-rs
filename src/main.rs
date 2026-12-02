@@ -847,6 +847,7 @@ mod tests {
                 state: SensorState::Contact { is_open: false },
                 dongle_mac: Some("GWAAAAAA".to_string()),
                 heard: Default::default(),
+                ows_info: None,
             }],
         };
         let body = serde_json::to_value(resp).unwrap();

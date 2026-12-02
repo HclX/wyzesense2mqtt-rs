@@ -545,11 +545,26 @@ fn sensor_info_to_json(s: &crate::protocol::sensor::WyzeSensor) -> serde_json::V
     // Strongest first, so the dashboard can show the useful ones without sorting.
     heard.sort_by_key(|h| std::cmp::Reverse(h["rssi"].as_i64().unwrap_or(i64::MIN)));
 
+    let ows_info = s.ows_info.as_ref().map(|info| {
+        serde_json::json!({
+            "version": info.version_string(),
+            "version_u32": info.version_u32,
+            "board": info.board_name(),
+            "board_id": format!("{:08X}", info.board_id),
+            "slot": info.slot_label(),
+            "confirmed": info.confirmed,
+            "gw_ours": info.gw_ours,
+            "ota_window": info.ota_window,
+            "reported_at": info.reported_at,
+        })
+    });
+
     serde_json::json!({
         "mac": s.mac,
         "name": s.friendly_name,
         "sensor_type": s.sensor_type.as_str(),
         "sw_version": s.sw_version,
+        "ows_info": ows_info,
         "last_seen": s.last_seen,
         "battery": s.battery_pct,
         "battery_raw": s.battery_raw,
@@ -582,6 +597,7 @@ async fn list_sensors(
             state: sensor.state.clone(),
             dongle_mac: sensor.dongle_mac.clone(),
             heard: Default::default(),
+            ows_info: sensor.ows_info.clone(),
         })
         .collect();
     sensors.sort_by_key(|s| s.mac.clone());
@@ -606,6 +622,7 @@ async fn list_cached_sensors(
             state: sensor.state.clone(),
             dongle_mac: sensor.dongle_mac.clone(),
             heard: Default::default(),
+            ows_info: sensor.ows_info.clone(),
         }
     }).collect();
     sensors.sort_by_key(|s| s.mac.clone());

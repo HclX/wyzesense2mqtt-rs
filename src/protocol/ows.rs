@@ -18,6 +18,10 @@ pub const SUB_OTA_DATA: u8 = 0x12;
 pub const SUB_OTA_DONE: u8 = 0x13;
 pub const SUB_OVERHEARD: u8 = 0x20;
 pub const SUB_ADDR_RANGE: u8 = 0x23;
+pub const SUB_SENSOR_INFO: u8 = 0x24;
+pub const SUB_REQ_SENSOR_INFO: u8 = 0x25;
+pub const SUB_SENSOR_DEBUG: u8 = 0x26;
+pub const SUB_GW_BOOT: u8 = 0x27;
 
 pub const NV_ADD_SENSOR: u8 = 0x03;
 pub const NV_GET_SENSOR: u8 = 0x04;
@@ -227,6 +231,230 @@ pub fn pairing_range<'a>(shorts: impl IntoIterator<Item = &'a u16>) -> Option<(u
     (first <= ADDR_LAST).then_some((first, ADDR_LAST))
 }
 
+/// OpenWyzeSense slot image version (`major << 24 | minor << 16 | patch << 8 | commits`),
+/// matching `openwyzesense/firmware/image_version.cmake` and the sensor's unsigned `>` check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize)]
+pub struct OwsVersion(pub u32);
+
+impl OwsVersion {
+    pub const fn new(major: u8, minor: u8, patch: u8, commits: u8) -> Self {
+        Self(
+            ((major as u32) << 24)
+                | ((minor as u32) << 16)
+                | ((patch as u32) << 8)
+                | (commits as u32),
+        )
+    }
+
+    pub const fn major(self) -> u8 {
+        (self.0 >> 24) as u8
+    }
+
+    pub const fn minor(self) -> u8 {
+        (self.0 >> 16) as u8
+    }
+
+    pub const fn patch(self) -> u8 {
+        (self.0 >> 8) as u8
+    }
+
+    pub const fn commits(self) -> u8 {
+        self.0 as u8
+    }
+
+    /// Parses `"v0.2.8"`, `"0.2.8"`, `"v0.2.8+3"`, `"v0.2.8-3-gabcdef"`, `"0.0.0+21"`,
+    /// or `"v0.2.8-rc1"` (pre-release suffix is stripped to base `major.minor.patch.0`).
+    pub fn parse(raw: &str) -> Option<Self> {
+        let s = raw.trim().strip_prefix("OWS ").unwrap_or(raw.trim());
+        let s = s.strip_prefix("OpenWyzeSense ").unwrap_or(s);
+        let s = s.strip_prefix('v').unwrap_or(s);
+        // Strip trailing descriptive tokens (e.g. "v0.2.7 (ota_0)")
+        let token = s.split_whitespace().next()?;
+        let (base, commits) = if let Some((b, c)) = token.split_once('+') {
+            (b, c.parse::<u8>().ok()?)
+        } else if let Some((b, rest)) = token.split_once('-') {
+            // git describe: "0.2.8-3-gabcdef" -> commits = 3; pre-release "0.2.8-rc1" -> commits = 0
+            let first = rest.split('-').next().unwrap_or("");
+            let c = first.parse::<u8>().unwrap_or(0);
+            (b, c)
+        } else {
+            (token, 0)
+        };
+        let mut parts = base.split('.');
+        let major: u8 = parts.next()?.parse().ok()?;
+        let minor: u8 = parts.next()?.parse().ok()?;
+        let patch: u8 = parts.next()?.parse().ok()?;
+        if parts.next().is_some() {
+            return None;
+        }
+        Some(Self::new(major, minor, patch, commits))
+    }
+
+    /// Formats as `"v0.2.8"`, `"v0.2.8+3"`, or `"0.0.0+21"` for legacy commit-count builds.
+    pub fn format_short(self) -> String {
+        if self.major() == 0 && self.minor() == 0 && self.patch() == 0 {
+            format!("0.0.0+{}", self.commits())
+        } else if self.commits() == 0 {
+            format!("v{}.{}.{}", self.major(), self.minor(), self.patch())
+        } else {
+            format!("v{}.{}.{}+{}", self.major(), self.minor(), self.patch(), self.commits())
+        }
+    }
+}
+
+impl std::fmt::Display for OwsVersion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.format_short())
+    }
+}
+
+/// Standard IEEE CRC-32 used by OpenWyzeSense for board IDs (`CRC-32(board_name)`).
+pub fn board_id_of(board_name: &str) -> u32 {
+    let mut crc: u32 = 0xFFFF_FFFF;
+    for &b in board_name.as_bytes() {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+/// Maps a known OpenWyzeSense `board_id` (CRC-32 of board directory name) back to its name.
+pub fn board_name_of(board_id: u32) -> Option<&'static str> {
+    const KNOWN: &[&str] = &[
+        "wyze_contact_v1",
+        "wyze_motion_v1",
+        "wyze_dongle",
+        "launchxl_cc1310",
+        "host",
+    ];
+    KNOWN.iter().copied().find(|name| board_id_of(name) == board_id)
+}
+
+/// Maps an OpenWyzeSense board directory name to the short OTA board key used by `w2m`.
+pub fn short_board_name(board_name: &str) -> Option<&'static str> {
+    match board_name {
+        "wyze_contact_v1" | "contact-v1" => Some("contact-v1"),
+        "wyze_motion_v1" | "motion-v1" => Some("motion-v1"),
+        "launchxl_cc1310" | "launchpad" => Some("launchpad"),
+        _ => None,
+    }
+}
+
+/// Identity and firmware metadata reported by an OpenWyzeSense sensor (`APP_OWS_INFO` `0xC4`
+/// forwarded by the gateway as `0x53F1` sub `0x24` `OWS_SUB_SENSOR_INFO`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SensorInfo {
+    pub mac: String,
+    pub schema: u8,
+    /// Active OTA slot: `Some(0)` = Slot A, `Some(1)` = Slot B, `None` = single-image (not OTA-capable).
+    pub slot: Option<u8>,
+    /// Whether the running slot has confirmed itself (60 s + gateway ACK).
+    pub confirmed: bool,
+    pub gw_ours: bool,
+    pub ota_window: bool,
+    pub sensor_type: u8,
+    /// Unsigned 32-bit image version (`OwsVersion`).
+    pub version_u32: u32,
+    /// Board ID (CRC-32 of board name, e.g. `board_id_of("wyze_contact_v1")`).
+    pub board_id: u32,
+    #[serde(default)]
+    pub rssi: i8,
+    /// Host UNIX timestamp (seconds) when this info packet was received.
+    #[serde(default)]
+    pub reported_at: u64,
+}
+
+impl SensorInfo {
+    pub fn version(&self) -> OwsVersion {
+        OwsVersion(self.version_u32)
+    }
+
+    pub fn version_string(&self) -> String {
+        self.version().format_short()
+    }
+
+    pub fn board_name(&self) -> Option<&'static str> {
+        board_name_of(self.board_id)
+    }
+
+    pub fn slot_label(&self) -> &'static str {
+        match self.slot {
+            Some(0) => "A",
+            Some(1) => "B",
+            _ => "single",
+        }
+    }
+}
+
+/// Parses `OWS_SUB_SENSOR_INFO` (`0x53F1` payload, 32 bytes):
+/// `[0x24, time_be64(8), pt[0..22](22), rssi(1)]`
+/// where `pt = [0xC4, mac(8), schema(1), flags(1), sensor_type(1), version_be32(4), board_id_be32(4), 0, 0]`.
+pub fn parse_sensor_info(p: &[u8]) -> Result<SensorInfo, String> {
+    if p.len() < 32 || p[0] != SUB_SENSOR_INFO {
+        return Err(format!("bad sensor-info packet (len={}, sub={:?})", p.len(), p.first()));
+    }
+    let pt = &p[9..31];
+    if pt[0] != 0xC4 {
+        return Err(format!("unexpected sensor-info opcode 0x{:02X}", pt[0]));
+    }
+    let mac = String::from_utf8(pt[1..9].to_vec())
+        .map_err(|_| "non-ASCII MAC in sensor-info".to_string())?;
+    let schema = pt[9];
+    let flags = pt[10];
+    let slot = match flags & 0x03 {
+        1 => Some(0),
+        2 => Some(1),
+        _ => None,
+    };
+    let confirmed = (flags & (1 << 2)) != 0;
+    let gw_ours = (flags & (1 << 3)) != 0;
+    let ota_window = (flags & (1 << 4)) != 0;
+    let sensor_type = pt[11];
+    let version_u32 = u32::from_be_bytes([pt[12], pt[13], pt[14], pt[15]]);
+    let board_id = u32::from_be_bytes([pt[16], pt[17], pt[18], pt[19]]);
+    let rssi = p[31] as i8;
+    let reported_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    Ok(SensorInfo {
+        mac,
+        schema,
+        slot,
+        confirmed,
+        gw_ours,
+        ota_window,
+        sensor_type,
+        version_u32,
+        board_id,
+        rssi,
+        reported_at,
+    })
+}
+
+/// Request payload for `OWS_SUB_REQ_SENSOR_INFO`: `[0x25, mac(8)]`.
+/// Short addresses stay strictly inside the radio link layer and are never exposed to the host.
+pub fn build_req_sensor_info(mac: &str) -> Result<Vec<u8>, String> {
+    let up = mac.to_ascii_uppercase();
+    if up.len() != 8 {
+        return Err(format!("MAC {:?} is not 8 characters", mac));
+    }
+    let mut p = Vec::with_capacity(9);
+    p.push(SUB_REQ_SENSOR_INFO);
+    p.extend_from_slice(up.as_bytes());
+    Ok(p)
+}
+
+/// Reply to `OWS_SUB_REQ_SENSOR_INFO`: `[0x25, status]`.
+pub fn parse_req_sensor_info(p: &[u8]) -> Result<u8, String> {
+    if p.len() < 2 || p[0] != SUB_REQ_SENSOR_INFO {
+        return Err(format!("bad req-sensor-info reply: {:02x?}", p));
+    }
+    Ok(p[1])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -335,5 +563,55 @@ mod tests {
         assert!(is_zero_mac("\0\0\0\0\0\0\0\0"));
         assert!(is_zero_mac("00000000"));
         assert!(!is_zero_mac("77BD514D"));
+    }
+
+    #[test]
+    fn ows_version_parse_and_order() {
+        assert_eq!(OwsVersion::parse("v0.2.8"), Some(OwsVersion::new(0, 2, 8, 0)));
+        assert_eq!(OwsVersion::parse("OWS v0.2.8+3"), Some(OwsVersion::new(0, 2, 8, 3)));
+        assert_eq!(OwsVersion::parse("v0.2.7-4-gabcdef0"), Some(OwsVersion::new(0, 2, 7, 4)));
+        assert_eq!(OwsVersion::parse("v0.2.8 (ota_0)"), Some(OwsVersion::new(0, 2, 8, 0)));
+        assert_eq!(OwsVersion::new(0, 2, 8, 0).format_short(), "v0.2.8");
+        assert_eq!(OwsVersion::new(0, 2, 8, 3).format_short(), "v0.2.8+3");
+        assert_eq!(OwsVersion::new(0, 0, 0, 21).format_short(), "0.0.0+21");
+        assert!(OwsVersion::new(0, 2, 8, 0) > OwsVersion::new(0, 2, 7, 255));
+        assert!(OwsVersion::new(0, 2, 0, 0) > OwsVersion::new(0, 0, 0, 255));
+    }
+
+    #[test]
+    fn sensor_info_parse_and_request() {
+        let board_id = board_id_of("wyze_contact_v1");
+        assert_eq!(board_name_of(board_id), Some("wyze_contact_v1"));
+        let ver = OwsVersion::new(0, 2, 8, 0).0;
+        let mut pkt = vec![SUB_SENSOR_INFO];
+        pkt.extend_from_slice(&0u64.to_be_bytes());
+        pkt.push(0xC4);
+        pkt.extend_from_slice(b"777B42DF");
+        pkt.push(0x01); // schema
+        pkt.push(2 | (1 << 2) | (1 << 3)); // Slot B, confirmed, gw_ours
+        pkt.push(0x01); // ContactV1
+        pkt.extend_from_slice(&ver.to_be_bytes());
+        pkt.extend_from_slice(&board_id.to_be_bytes());
+        pkt.extend_from_slice(&[0, 0]);
+        pkt.push((-58i8) as u8);
+        assert_eq!(pkt.len(), 32);
+
+        let info = parse_sensor_info(&pkt).unwrap();
+        assert_eq!(info.mac, "777B42DF");
+        assert_eq!(info.slot, Some(1));
+        assert_eq!(info.slot_label(), "B");
+        assert!(info.confirmed);
+        assert!(info.gw_ours);
+        assert!(!info.ota_window);
+        assert_eq!(info.version_string(), "v0.2.8");
+        assert_eq!(info.board_name(), Some("wyze_contact_v1"));
+        assert_eq!(info.rssi, -58);
+
+        let req = build_req_sensor_info("777b42df").unwrap();
+        assert_eq!(req.len(), 9);
+        assert_eq!(req[0], SUB_REQ_SENSOR_INFO);
+        assert_eq!(&req[1..9], b"777B42DF");
+        assert!(build_req_sensor_info("short").is_err());
+        assert_eq!(parse_req_sensor_info(&[SUB_REQ_SENSOR_INFO, 0]).unwrap(), 0);
     }
 }

@@ -270,9 +270,12 @@ impl Engine {
             _ => pkt.cmd(),
         };
         // OpenWyzeSense replies all share 0x53F1 and are told apart by sub-ID.
-        // An overheard report (sub 0x20) is unsolicited and completes nothing.
+        // Unsolicited notifications (overheard, sensor info/debug, gateway boot) complete nothing.
         match (cmd, pkt.payload_bytes().and_then(|b| b.first())) {
-            (ows::CMD_OWS_RESPONSE, Some(&ows::SUB_OVERHEARD)) => None,
+            (
+                ows::CMD_OWS_RESPONSE,
+                Some(&(ows::SUB_OVERHEARD | ows::SUB_SENSOR_INFO | ows::SUB_SENSOR_DEBUG | ows::SUB_GW_BOOT)),
+            ) => None,
             (ows::CMD_OWS_RESPONSE, Some(&sub)) => Some(ows::response_key(sub)),
             _ => Some(cmd),
         }
@@ -405,17 +408,37 @@ impl Engine {
                 }
             }
             ows::CMD_OWS_RESPONSE => {
-                // A roaming gateway's report of another gateway's sensor.
-                if let Some(bytes) = pkt.payload_bytes().filter(|b| b.first() == Some(&ows::SUB_OVERHEARD)) {
-                    match ows::parse_overheard(bytes)
-                        .and_then(|(short, alarm)| Ok((short, DongleEvent::parse_alarm1(alarm).map_err(|e| e.to_string())?)))
-                    {
-                        Ok((short, mut evt)) => {
-                            evt.dongle_mac = shared_dongle_mac.lock().unwrap().clone();
-                            evt.overheard_short = Some(short);
-                            let _ = event_tx.send(evt).await;
+                if let Some(bytes) = pkt.payload_bytes() {
+                    match bytes.first().copied() {
+                        Some(ows::SUB_OVERHEARD) => {
+                            // A roaming gateway's report of another gateway's sensor.
+                            match ows::parse_overheard(bytes)
+                                .and_then(|(short, alarm)| Ok((short, DongleEvent::parse_alarm1(alarm).map_err(|e| e.to_string())?)))
+                            {
+                                Ok((short, mut evt)) => {
+                                    evt.dongle_mac = shared_dongle_mac.lock().unwrap().clone();
+                                    evt.overheard_short = Some(short);
+                                    let _ = event_tx.send(evt).await;
+                                }
+                                Err(e) => warn!("Failed to parse overheard report: {}", e),
+                            }
                         }
-                        Err(e) => warn!("Failed to parse overheard report: {}", e),
+                        Some(ows::SUB_SENSOR_INFO) => match ows::parse_sensor_info(bytes) {
+                            Ok(info) => {
+                                let evt = DongleEvent {
+                                    mac: info.mac.clone(),
+                                    timestamp: SystemTime::now(),
+                                    sensor_type: SensorType::from(info.sensor_type),
+                                    event_type: 0xC4,
+                                    data: TelemetryData::OwsInfo(info),
+                                    dongle_mac: shared_dongle_mac.lock().unwrap().clone(),
+                                    overheard_short: None,
+                                };
+                                let _ = event_tx.send(evt).await;
+                            }
+                            Err(e) => warn!("Failed to parse OWS sensor info: {}", e),
+                        },
+                        _ => {}
                     }
                 }
             }
@@ -795,6 +818,15 @@ impl Engine {
         payload.extend_from_slice(&flags.to_be_bytes());
         let p = self.ows_command(payload, OWS_TIMEOUT).await?;
         ows::parse_flags(&p).map_err(|e| Error::new(ErrorKind::InvalidData, e))
+    }
+
+    /// Asks the gateway to request an `APP_OWS_INFO` (`0xC4`) check-in from `mac`
+    /// (8 ASCII chars) on its next poll (`OWS_SUB_REQ_SENSOR_INFO`, `0x25`).
+    pub async fn ows_request_sensor_info(&mut self, mac: &str) -> Result<bool> {
+        let payload = ows::build_req_sensor_info(mac).map_err(|e| Error::new(ErrorKind::InvalidInput, e))?;
+        let p = self.ows_command(payload, OWS_TIMEOUT).await?;
+        let status = ows::parse_req_sensor_info(&p).map_err(|e| Error::new(ErrorKind::InvalidData, e))?;
+        Ok(status == ows::STATUS_OK)
     }
 
     /// Reads the network identity the gateway presents to sensors.

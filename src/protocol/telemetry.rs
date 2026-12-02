@@ -155,6 +155,8 @@ pub enum TelemetryData {
     /// Synthetic event emitted by the engine after a sensor has been successfully
     /// paired and committed to NVRAM. Triggers auto-discovery in SensorManager.
     Paired { version: u8 },
+    /// OpenWyzeSense sensor identity/version report (`0x53F1` sub `0x24`).
+    OwsInfo(crate::protocol::ows::SensorInfo),
     Offline,
 }
 

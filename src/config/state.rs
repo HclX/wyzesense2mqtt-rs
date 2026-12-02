@@ -27,6 +27,9 @@ pub struct PersistedSensorState {
     /// How strongly each gateway heard it last, and when (epoch seconds).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub heard: BTreeMap<String, HeardBy>,
+    /// OpenWyzeSense sensor firmware identity (version, board_id, active slot, confirmed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ows_info: Option<crate::protocol::ows::SensorInfo>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq)]

@@ -146,13 +146,16 @@ impl OwsFeatures {
         }
     }
 
-    /// As `0x53F0` flag bits.
+    /// As `0x53F0` flag bits. `announce` defaults to `true` on the `ows` branch
+    /// so gateways advertise OpenWyzeSense capabilities (such as sensor version
+    /// info `0xC4`) unless explicitly disabled.
     pub fn flags(&self) -> u32 {
         use crate::protocol::ows;
+        let announce = self.announce.or(Some(true));
         [
             (self.dedup, ows::FLAG_DEDUP),
             (self.fix_zero_mac, ows::FLAG_FIX_ZERO_MAC),
-            (self.announce, ows::FLAG_ANNOUNCE),
+            (announce, ows::FLAG_ANNOUNCE),
             (self.roam, ows::FLAG_ROAM),
         ]
         .iter()

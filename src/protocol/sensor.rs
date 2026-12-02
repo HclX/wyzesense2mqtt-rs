@@ -78,6 +78,8 @@ pub struct WyzeSensor {
     /// event (NOT per reboot). Wraps at 0xFFFF (§6.6 correction #3).
     pub event_sequence: Option<u16>,
     pub sw_version: String,
+    /// OpenWyzeSense sensor identity/version info reported via `0x53F1` sub `0x24`.
+    pub ows_info: Option<crate::protocol::ows::SensorInfo>,
     pub is_online: bool,
     pub last_seen: u64,
 
@@ -109,6 +111,7 @@ pub fn report_rssi(data: &TelemetryData) -> Option<i8> {
         | TelemetryData::Climate { rssi, .. }
         | TelemetryData::Leak { rssi, .. }
         | TelemetryData::Keypad { rssi, .. } => Some(*rssi),
+        TelemetryData::OwsInfo(info) => Some(info.rssi),
         _ => None,
     }
 }
@@ -243,6 +246,7 @@ impl WyzeSensor {
             die_temperature_c: None,
             event_sequence: None,
             sw_version: "unknown".to_string(),
+            ows_info: None,
             is_online: true,
             last_seen: SystemTime::now()
                 .duration_since(SystemTime::UNIX_EPOCH)
@@ -289,6 +293,10 @@ impl WyzeSensor {
         }
         self.rssi_dbm = cached.signal;
         self.heard = cached.heard.iter().map(|(g, h)| (g.clone(), (h.rssi, h.at))).collect();
+        if let Some(info) = &cached.ows_info {
+            self.sw_version = format!("OWS {}", info.version_string());
+            self.ows_info = Some(info.clone());
+        }
         self.last_seen = cached.last_seen;
         self.state = cached.state.clone();
         self.is_online = now.saturating_sub(self.last_seen) <= self.timeout_sec;
@@ -327,6 +335,12 @@ impl WyzeSensor {
             TelemetryData::Keypad { battery, rssi, sequence, .. } =>
                 (Some(*battery), Some(*rssi), None, Some(*sequence as u16)),
             TelemetryData::Scanned { .. } => (Some(100), Some(0), None, None),
+            TelemetryData::OwsInfo(info) => {
+                self.sw_version = format!("OWS {}", info.version_string());
+                self.ows_info = Some(info.clone());
+                self.rssi_dbm = info.rssi;
+                (None, None, None, None)
+            }
             _ => (None, None, None, None),
         };
 
@@ -401,6 +415,7 @@ impl WyzeSensor {
             // Common events handled by all sensor types (including Unknown that couldn't be upgraded)
             (_, TelemetryData::Heartbeat { .. } | TelemetryData::AlarmData { .. }
                | TelemetryData::Scanned { .. } | TelemetryData::Paired { .. }
+               | TelemetryData::OwsInfo(_)
                | TelemetryData::Offline | TelemetryData::UnknownEvent(_)) => Ok(()),
             (state, other) => {
                 warn!("Sensor (MAC={}) with state {:?} received unexpected telemetry event: {:?}",
@@ -1017,6 +1032,7 @@ impl SensorManager {
                     .iter()
                     .map(|(g, (rssi, at))| (g.clone(), crate::config::state::HeardBy { rssi: *rssi, at: *at }))
                     .collect(),
+                ows_info: sensor.ows_info.clone(),
             });
         }
         system_state.save_to_yaml_atomic(&self.state_path)?;
@@ -1529,6 +1545,7 @@ mod tests {
                 state: SensorState::Leak { is_wet: false, probe_is_wet: None },
                 dongle_mac: Some("778B5F63".to_string()),
                 heard: Default::default(),
+                ows_info: None,
             },
         );
         state.sensors.insert(
@@ -1545,6 +1562,7 @@ mod tests {
                 state: SensorState::Leak { is_wet: false, probe_is_wet: None },
                 dongle_mac: Some("778B5F63".to_string()),
                 heard: Default::default(),
+                ows_info: None,
             },
         );
         state.save_to_yaml_atomic(&state_path).unwrap();
