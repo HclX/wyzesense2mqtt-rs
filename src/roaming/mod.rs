@@ -478,6 +478,8 @@ struct State {
     last_handover: HashMap<String, Instant>,
     /// Sensors being handed over right now.
     busy: HashSet<String>,
+    /// Sensors currently transferring OTA blocks: roaming handovers are paused for them.
+    ota_pinned: HashSet<String>,
     /// The owner each sensor was last given (see `RoamingConfig::owners_path`).
     owners: HashMap<String, String>,
     /// Sensors a gateway answers without holding them in its table: on a
@@ -556,7 +558,7 @@ impl State {
 
     /// Checks whether `sensor` should move; if so marks it busy and says where.
     fn consider(&mut self, sensor: &str, identity: NetworkIdentity, now: Instant, cfg: &RoamingConfig) -> Option<Handover> {
-        if self.busy.contains(sensor) {
+        if self.busy.contains(sensor) || self.ota_pinned.contains(sensor) {
             return None;
         }
         let owner = self.owner_of(sensor, identity)?;
@@ -829,6 +831,7 @@ impl Roaming {
             st.tracker.remove(sensor);
             st.last_handover.remove(sensor);
             st.busy.remove(sensor);
+            st.ota_pinned.remove(&sensor.to_ascii_uppercase());
             st.conflicts.retain(|mac, ((_, held_by, _), _)| mac != sensor && held_by.as_deref() != Some(sensor));
             st.owners.remove(sensor).map(|_| st.owners.clone())
         };
@@ -843,6 +846,16 @@ impl Roaming {
             }
         }
         self.sensors.lock().unwrap().clear_roaming_owner(sensor);
+    }
+
+    /// Pauses roaming handovers for `sensor` while an OTA block transfer is active.
+    pub fn pin_for_ota(&self, sensor: &str) {
+        self.state.lock().unwrap().ota_pinned.insert(sensor.to_ascii_uppercase());
+    }
+
+    /// Releases the OTA handover lock for `sensor`.
+    pub fn unpin_for_ota(&self, sensor: &str) {
+        self.state.lock().unwrap().ota_pinned.remove(&sensor.to_ascii_uppercase());
     }
 
     /// Sets the configured flags on a gateway if it does not have them (the

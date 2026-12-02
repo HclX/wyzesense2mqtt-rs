@@ -311,8 +311,8 @@ async fn run_daemon(
         broadcast_tx.clone(),
     )
     .with_roaming(roaming.clone());
-    let firmware = Some(
-        Firmware::new(
+    let firmware = {
+        let fw = Firmware::new(
             local.clone(),
             Arc::clone(&engines),
             roaming.clone(),
@@ -320,8 +320,15 @@ async fn run_daemon(
             std::path::Path::new("state"),
             config.openwyzesense.firmware_source.clone(),
         )
-        .with_bridge_token(config.bridge.auth_token.clone()),
-    );
+        .with_ota_config(
+            &config.openwyzesense.ota,
+            config.openwyzesense.firmware_source.clone(),
+            std::path::Path::new("state"),
+        )
+        .with_bridge_token(config.bridge.auth_token.clone());
+        fw.spawn_background();
+        Some(fw)
+    };
     match dongle_source {
         None => {
             info!("No local USB dongle configured. Running in bridge-only mode.");

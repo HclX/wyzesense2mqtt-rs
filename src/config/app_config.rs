@@ -115,6 +115,51 @@ impl Default for BridgeConfig {
 }
 
 fn default_hysteresis_db() -> f32 { 10.0 }
+fn default_ota_channel() -> String { "stable".to_string() }
+fn default_ota_check_hours() -> u64 { 6 }
+fn default_ota_pending_hours() -> u64 { 48 }
+fn default_ota_overrides_file() -> String { "config/ota_overrides.yaml".to_string() }
+
+/// Automated OTA distribution, caching, and policy settings.
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct OtaConfig {
+    /// Enable background catalog sync (never auto-flashes; explicit user confirmation is always required).
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Release channel: `"stable"` (default) or `"prerelease"`.
+    #[serde(default = "default_ota_channel")]
+    pub channel: String,
+    /// Static `ota-catalog.json` URL (default: OpenWyzeSense `ota-catalog` branch).
+    /// Set to `""` to disable remote catalog and use local/fallback sources only.
+    #[serde(default)]
+    pub catalog_url: Option<String>,
+    /// How often to re-check upstream releases (hours, default: 6).
+    #[serde(default = "default_ota_check_hours")]
+    pub check_interval_hours: u64,
+    /// Pre-download & SHA-256 verify firmware assets needed by connected devices (never flashes).
+    #[serde(default = "default_true")]
+    pub auto_download: bool,
+    /// Path to operator-editable manual overrides YAML (default: `"config/ota_overrides.yaml"`).
+    #[serde(default = "default_ota_overrides_file")]
+    pub overrides_file: String,
+    /// Maximum hours a confirmed sensor OTA waits for check-in before expiring (default: 48).
+    #[serde(default = "default_ota_pending_hours")]
+    pub pending_timeout_hours: u64,
+}
+
+impl Default for OtaConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            channel: default_ota_channel(),
+            catalog_url: None,
+            check_interval_hours: default_ota_check_hours(),
+            auto_download: true,
+            overrides_file: default_ota_overrides_file(),
+            pending_timeout_hours: default_ota_pending_hours(),
+        }
+    }
+}
 
 /// OpenWyzeSense gateway features, each off unless turned on here. Gateways
 /// are detected on every connect (a stock dongle ignores the probe and never
@@ -177,14 +222,23 @@ pub struct OwsSettings {
     pub roam_hysteresis_db: f32,
     /// Where the firmware for USB dongles comes from: a release download URL
     /// (`{version}` is replaced) or a local directory holding the release's
-    /// manifest.json and image. Default: the OpenWyzeSense GitHub release.
+    /// manifest.json and image. Default: automatic catalog discovery.
     #[serde(default)]
     pub firmware_source: Option<String>,
+    /// Automated OTA catalog, pre-caching, and override settings.
+    #[serde(default)]
+    pub ota: OtaConfig,
 }
 
 impl Default for OwsSettings {
     fn default() -> Self {
-        Self { defaults: OwsFeatures::default(), gateways: Default::default(), roam_hysteresis_db: default_hysteresis_db(), firmware_source: None }
+        Self {
+            defaults: OwsFeatures::default(),
+            gateways: Default::default(),
+            roam_hysteresis_db: default_hysteresis_db(),
+            firmware_source: None,
+            ota: OtaConfig::default(),
+        }
     }
 }
 
@@ -287,6 +341,12 @@ impl AppConfig {
             if let Some(val) = std::env::var(var).ok().and_then(|v| v.parse().ok()) { *field = Some(val); }
         }
         if let Some(val) = std::env::var("OWS_FIRMWARE_SOURCE").ok().filter(|v| !v.is_empty()) { config.openwyzesense.firmware_source = Some(val); }
+        if let Ok(val) = std::env::var("OWS_OTA_ENABLED") { config.openwyzesense.ota.enabled = val.parse().unwrap_or(config.openwyzesense.ota.enabled); }
+        if let Some(val) = std::env::var("OWS_OTA_CHANNEL").ok().filter(|v| !v.is_empty()) { config.openwyzesense.ota.channel = val; }
+        if let Ok(val) = std::env::var("OWS_OTA_CATALOG_URL") { config.openwyzesense.ota.catalog_url = Some(val); }
+        if let Ok(val) = std::env::var("OWS_OTA_AUTO_DOWNLOAD") { config.openwyzesense.ota.auto_download = val.parse().unwrap_or(config.openwyzesense.ota.auto_download); }
+        if let Ok(val) = std::env::var("OWS_OTA_CHECK_INTERVAL_HOURS") { config.openwyzesense.ota.check_interval_hours = val.parse().unwrap_or(config.openwyzesense.ota.check_interval_hours); }
+        if let Some(val) = std::env::var("OWS_OTA_OVERRIDES_FILE").ok().filter(|v| !v.is_empty()) { config.openwyzesense.ota.overrides_file = val; }
         if let Some(val) = std::env::var("BRIDGE_AUTH_TOKEN").ok().filter(|v| !v.is_empty()) { config.bridge.auth_token = Some(val); }
         if let Ok(val) = std::env::var("KEYPAD_ENABLED") { config.keypad.enabled = val.parse().unwrap_or(config.keypad.enabled); }
         if let Some(val) = std::env::var("KEYPAD_ALARM_STATE_TOPIC").ok().filter(|v| !v.is_empty()) { config.keypad.alarm_state_topic = Some(val); }

@@ -125,7 +125,7 @@ async fn wait(f: &Firmware, what: &str, cond: impl Fn(&SensorJob) -> bool) -> Se
 async fn a_sensor_takes_its_update_block_by_block() {
     let c = ctx("ok", true).await;
     c.firmware.start_sensor_update(GW, vec![S.into()], "contact-v1").await.unwrap();
-    let staged = wait(&c.firmware, "the offer", |j| j.sensors[0].state == SensorState::PressButton).await;
+    let staged = wait(&c.firmware, "the offer", |j| j.sensors[0].state == SensorState::PendingCheckIn).await;
     assert_eq!(staged.target, "v0.2.4");
     assert_eq!(c.gw.ows().ota_offers, vec![S.to_string()]);
     assert_ne!(c.gw.ows().flags & ows::FLAG_OTA, 0, "the update flag is on while it runs");
@@ -167,7 +167,7 @@ async fn a_sensor_takes_its_update_block_by_block() {
 async fn a_sensor_that_turns_it_down_is_reported() {
     let c = ctx("refused", true).await;
     c.firmware.start_sensor_update(GW, vec![S.into()], "contact-v1").await.unwrap();
-    wait(&c.firmware, "the offer", |j| j.sensors[0].state == SensorState::PressButton).await;
+    wait(&c.firmware, "the offer", |j| j.sensors[0].state == SensorState::PendingCheckIn).await;
     c.gw.inject_ota_done(S, 2); // refused: e.g. already on this version
     let done = wait(&c.firmware, "the end", |j| !j.active()).await;
     assert_eq!(done.sensors[0].state, SensorState::Refused);
@@ -178,7 +178,7 @@ async fn a_sensor_that_turns_it_down_is_reported() {
 async fn stopping_withdraws_the_offers_and_restores_the_flag() {
     let c = ctx("stop", true).await;
     c.firmware.start_sensor_update(GW, vec![S.into()], "contact-v1").await.unwrap();
-    wait(&c.firmware, "the offer", |j| j.sensors[0].state == SensorState::PressButton).await;
+    wait(&c.firmware, "the offer", |j| j.sensors[0].state == SensorState::PendingCheckIn).await;
     c.firmware.cancel_sensor_update().unwrap();
     let j = wait(&c.firmware, "the stop", |j| !j.active()).await;
     assert_eq!(format!("{:?}", j.step), "Cancelled");
