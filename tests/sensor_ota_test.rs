@@ -216,3 +216,106 @@ async fn a_sensor_heard_far_better_elsewhere_goes_through_that_gateway() {
     assert_eq!(c.firmware.gateway_for(GW, S), GW);
     c.firmware.start_sensor_update(GW, vec![S.into()], "contact-v1").await.unwrap();
 }
+
+#[tokio::test]
+async fn per_sensor_local_artifact_override_and_plan_hash_confirmation() {
+    use std::collections::HashMap;
+    use wyzesense2mqtt_rs::firmware::{DeviceOverride, PlanStatus};
+    use wyzesense2mqtt_rs::protocol::ows::{board_id_of, OwsVersion, SensorInfo};
+
+    let c = ctx("override", true).await;
+    let board_id = board_id_of("wyze_contact_v1");
+    let v024 = OwsVersion::new(0, 2, 4, 0).0;
+    let v029 = OwsVersion::new(0, 2, 9, 0).0;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+
+    // Mark sensor as confirmed OWS running v0.2.4 in Slot A
+    {
+        let mut sm = c.sm.lock().unwrap();
+        let s = sm.get_sensors_mut().get_mut(S).unwrap();
+        s.sensor_type = wyzesense2mqtt_rs::protocol::telemetry::SensorType::ContactV1;
+        s.ows_info = Some(SensorInfo {
+            mac: S.into(),
+            schema: 1,
+            slot: Some(0),
+            confirmed: true,
+            gw_ours: true,
+            ota_window: false,
+            sensor_type: 0x01,
+            version_u32: v024,
+            board_id,
+            rssi: -52,
+            reported_at: now,
+        });
+    }
+
+    // Without override, sensor on v0.2.4 against v0.2.4 catalog is up to date
+    let plan0 = c.firmware.plan_for_sensor(S, Some(GW)).await.unwrap();
+    assert_eq!(plan0.status, PlanStatus::UpToDate);
+
+    // Register a custom local hotfix artifact (v0.2.9) and bind it to sensor S via MAC override
+    let hotfix_a = slot_image(0, board_id, v029, 960);
+    let hotfix_b = slot_image(1, board_id, v029, 960);
+    let art = c
+        .firmware
+        .register_local_artifact(
+            "contact-hotfix-v0.2.9",
+            "sensor-contact-v1",
+            None,
+            Some("Targeted hotfix for sensor S".into()),
+            vec![
+                ("hotfix-slot-a.img".into(), hotfix_a.clone()),
+                ("hotfix-slot-b.img".into(), hotfix_b.clone()),
+            ],
+        )
+        .await
+        .unwrap();
+    assert_eq!(art.version, "v0.2.9");
+    assert_eq!(art.version_u32, Some(v029));
+
+    c.firmware
+        .set_device_override(
+            S,
+            DeviceOverride {
+                local_artifact: Some("contact-hotfix-v0.2.9".into()),
+                note: Some("Test targeted hotfix".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    let plan = c.firmware.plan_for_sensor(S, Some(GW)).await.unwrap();
+    assert_eq!(plan.status, PlanStatus::UpdateAvailable);
+    assert_eq!(plan.target_version.as_deref(), Some("v0.2.9"));
+    assert!(plan.rule_source.contains("Device override"));
+
+    // Wrong plan_hash is rejected
+    let bad_hash = HashMap::from([(S.to_string(), "wronghash".to_string())]);
+    assert!(c.firmware.enqueue_sensor_updates(vec![S.into()], Some(GW), Some(&bad_hash)).await.is_err());
+
+    // Matching plan_hash enqueues and serves the custom hotfix image
+    let good_hash = HashMap::from([(S.to_string(), plan.plan_hash.clone())]);
+    c.firmware
+        .enqueue_sensor_updates(vec![S.into()], Some(GW), Some(&good_hash))
+        .await
+        .unwrap();
+    wait(&c.firmware, "custom hotfix offer", |j| j.sensors[0].state == SensorState::PendingCheckIn).await;
+
+    let mut off = 0u32;
+    while (off as usize) < hotfix_b.len() {
+        let before = c.gw.ows().ota_data.len();
+        c.gw.inject_ota_need(S, 1, off, 96);
+        for _ in 0..100 {
+            if c.gw.ows().ota_data.len() > before {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        off += 96;
+    }
+    c.gw.inject_ota_done(S, 0);
+    let done = wait(&c.firmware, "custom hotfix done", |j| !j.active()).await;
+    assert_eq!(done.sensors[0].state, SensorState::Done);
+    assert!(!c.firmware.history().is_empty());
+    assert_eq!(c.firmware.history()[0].target_version.as_deref(), Some("v0.2.9"));
+}
