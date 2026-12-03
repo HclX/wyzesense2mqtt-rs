@@ -155,10 +155,10 @@ pub enum TelemetryData {
     /// Synthetic event emitted by the engine after a sensor has been successfully
     /// paired and committed to NVRAM. Triggers auto-discovery in SensorManager.
     Paired { version: u8 },
-    /// OpenWyzeSense sensor identity/firmware report (`APP_OWS_INFO` / `0x53F1 0x24`).
-    OwsSensorInfo(crate::protocol::ows::OwsSensorInfo),
-    /// OpenWyzeSense arbitrary debug payload uplink (`APP_OWS_DEBUG` / `0x53F1 0x26`).
-    OwsSensorDebug(crate::protocol::ows::OwsSensorDebug),
+    /// OpenWyzeSense sensor identity/version report (`0x53F1` sub `0x24`).
+    OwsInfo(crate::protocol::ows::SensorInfo),
+    /// OpenWyzeSense sensor debug uplink (`0x53F1` sub `0x26`, e.g. `OWS_BAT_DEBUG=1`).
+    OwsDebug(crate::protocol::ows::SensorDebug),
     Offline,
 }
 
@@ -192,37 +192,6 @@ impl DongleEvent {
     pub const EVENT_TYPE_EXTENDED_STATUS: u8 = 0xE3;
     pub const EVENT_TYPE_OWS_INFO: u8 = 0xC4;
     pub const EVENT_TYPE_OWS_DEBUG: u8 = 0xC5;
-
-    /// Constructs a synthetic DongleEvent from an OpenWyzeSense `0x53F1 0x24` report.
-    pub fn from_ows_sensor_info(info: crate::protocol::ows::OwsSensorInfo) -> Self {
-        let mac = info.mac.clone();
-        let sensor_type = SensorType::from(info.cfg_type);
-        let timestamp = SystemTime::UNIX_EPOCH + Duration::from_millis(info.timestamp_ms);
-        Self {
-            mac,
-            timestamp,
-            sensor_type,
-            event_type: Self::EVENT_TYPE_OWS_INFO,
-            data: TelemetryData::OwsSensorInfo(info),
-            dongle_mac: None,
-            overheard_short: None,
-        }
-    }
-
-    /// Constructs a synthetic DongleEvent from an OpenWyzeSense `0x53F1 0x26` debug report.
-    pub fn from_ows_sensor_debug(dbg: crate::protocol::ows::OwsSensorDebug) -> Self {
-        let mac = dbg.mac.clone();
-        let timestamp = SystemTime::UNIX_EPOCH + Duration::from_millis(dbg.timestamp_ms);
-        Self {
-            mac,
-            timestamp,
-            sensor_type: SensorType::Unknown(0),
-            event_type: Self::EVENT_TYPE_OWS_DEBUG,
-            data: TelemetryData::OwsSensorDebug(dbg),
-            dongle_mac: None,
-            overheard_short: None,
-        }
-    }
 
     /// Parses a scan event from the payload of a NOTIFY_SENSOR_SCAN (0x5320) packet.
     pub fn parse_scan(payload: &[u8]) -> Result<Self, &'static str> {

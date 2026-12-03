@@ -153,15 +153,24 @@ mqtt:
   self_topic_root: "wyzesense2mqtt"      # State publish root
   hass_topic_root: "homeassistant"      # Auto-Discovery root
 
-# OpenWyzeSense gateway features: off unless turned on here, except roaming,
-# which is automatic. Stock dongles are detected and never touched.
-# Env: OWS_DEDUP, OWS_FIX_ZERO_MAC, OWS_ANNOUNCE, OWS_ROAM
+# OpenWyzeSense gateway & OTA settings (`announce` and roaming are automatic;
+# stock dongles are detected and never touched).
+# Env: OWS_DEDUP, OWS_FIX_ZERO_MAC, OWS_ANNOUNCE, OWS_ROAM,
+#      OWS_OTA_ENABLED, OWS_OTA_CHANNEL, OWS_OTA_CATALOG_URL, OWS_OTA_AUTO_DOWNLOAD
 openwyzesense:
   dedup: false                          # Forward each sensor resend once
   fix_zero_mac: false                   # Give v1 contacts' zero-MAC reports their real MAC
+  announce: true                        # Advertise OWS capabilities (enables sensor version info)
   # roam: true                          # Roaming between gateways sharing one network identity:
                                         # automatic when unset; false keeps a gateway out
   roam_hysteresis_db: 10                # How much stronger another gateway must hear a sensor to take it
+  ota:
+    enabled: true                       # Background catalog sync (never auto-flashes)
+    channel: "stable"                   # "stable" or "prerelease"
+    check_interval_hours: 6             # Periodic catalog check interval
+    auto_download: true                 # Pre-cache verified firmware for connected devices
+    overrides_file: "config/ota_overrides.yaml" # Per-MAC / per-version manual overrides
+    pending_timeout_hours: 48           # Max wait for sensor check-in before pending OTA expires
   # gateways:                           # Per-gateway overrides, keyed by gateway MAC
   #   "77E0000A": { roam: true, dedup: true }
 

@@ -360,9 +360,12 @@ impl Engine {
             _ => pkt.cmd(),
         };
         // OpenWyzeSense replies all share 0x53F1 and are told apart by sub-ID.
-        // An overheard report (sub 0x20) is unsolicited and completes nothing.
+        // Unsolicited notifications (overheard, sensor info/debug, gateway boot) complete nothing.
         match (cmd, pkt.payload_bytes().and_then(|b| b.first())) {
-            (ows::CMD_OWS_RESPONSE, Some(&ows::SUB_OVERHEARD | &ows::SUB_SENSOR_INFO | &ows::SUB_SENSOR_DEBUG | &ows::SUB_GW_BOOT)) => None,
+            (
+                ows::CMD_OWS_RESPONSE,
+                Some(&(ows::SUB_OVERHEARD | ows::SUB_SENSOR_INFO | ows::SUB_SENSOR_DEBUG | ows::SUB_GW_BOOT)),
+            ) => None,
             (ows::CMD_OWS_RESPONSE, Some(&sub)) => Some(ows::response_key(sub)),
             _ => Some(cmd),
         }
@@ -495,7 +498,7 @@ impl Engine {
                 }
             }
             ows::CMD_OWS_RESPONSE => {
-                // Unsolicited OpenWyzeSense gateway reports (overheard roaming traffic or sensor info).
+                // Unsolicited OpenWyzeSense gateway reports (overheard roaming traffic, sensor info/debug, gw boot).
                 if let Some(bytes) = pkt.payload_bytes() {
                     match bytes.first().copied() {
                         Some(ows::SUB_OVERHEARD) => {
@@ -510,41 +513,61 @@ impl Engine {
                                 Err(e) => warn!("Failed to parse overheard report: {}", e),
                             }
                         }
-                        Some(ows::SUB_SENSOR_INFO) => {
-                            match ows::parse_sensor_info(bytes) {
-                                Ok(info) => {
-                                    let mut evt = DongleEvent::from_ows_sensor_info(info);
-                                    evt.dongle_mac = shared_dongle_mac.lock().unwrap().clone();
-                                    let _ = event_tx.send(evt).await;
-                                }
-                                Err(e) => warn!("Failed to parse OWS sensor info: {}", e),
+                        Some(ows::SUB_SENSOR_INFO) => match ows::parse_sensor_info(bytes) {
+                            Ok(info) => {
+                                let gw_mac = shared_dongle_mac.lock().unwrap().clone();
+                                info!(
+                                    "OWS sensor info (0x24) from {} via {}: {} slot={} confirmed={} board={} ({:08X}) rssi={}dBm",
+                                    info.mac,
+                                    gw_mac.as_deref().unwrap_or("unknown"),
+                                    info.version_string(),
+                                    info.slot_label(),
+                                    info.confirmed,
+                                    info.board_name().unwrap_or("unknown"),
+                                    info.board_id,
+                                    info.rssi,
+                                );
+                                let evt = DongleEvent {
+                                    mac: info.mac.clone(),
+                                    timestamp: SystemTime::now(),
+                                    sensor_type: SensorType::from(info.sensor_type),
+                                    event_type: 0xC4,
+                                    data: TelemetryData::OwsInfo(info),
+                                    dongle_mac: gw_mac,
+                                    overheard_short: None,
+                                };
+                                let _ = event_tx.send(evt).await;
                             }
-                        }
-                        Some(ows::SUB_SENSOR_DEBUG) => {
-                            match ows::parse_sensor_debug(bytes) {
-                                Ok(dbg) => {
-                                    let mut evt = DongleEvent::from_ows_sensor_debug(dbg);
-                                    evt.dongle_mac = shared_dongle_mac.lock().unwrap().clone();
-                                    let _ = event_tx.send(evt).await;
-                                }
-                                Err(e) => warn!("Failed to parse OWS sensor debug: {}", e),
+                            Err(e) => warn!("Failed to parse OWS sensor info: {}", e),
+                        },
+                        Some(ows::SUB_SENSOR_DEBUG) => match ows::parse_sensor_debug(bytes) {
+                            Ok(dbg) => {
+                                let evt = DongleEvent {
+                                    mac: dbg.mac.clone(),
+                                    timestamp: SystemTime::now(),
+                                    sensor_type: SensorType::Unknown(0),
+                                    event_type: 0xC5,
+                                    data: TelemetryData::OwsDebug(dbg),
+                                    dongle_mac: shared_dongle_mac.lock().unwrap().clone(),
+                                    overheard_short: None,
+                                };
+                                let _ = event_tx.send(evt).await;
                             }
-                        }
-                        Some(ows::SUB_GW_BOOT) => {
-                            match ows::parse_gw_boot(bytes) {
-                                Ok((src, radio_ok)) => {
-                                    let mac = shared_dongle_mac.lock().unwrap().clone().unwrap_or_else(|| "?".into());
-                                    warn!(
-                                        "Gateway {} booted/reset: source={} ({}), radio_ok={}",
-                                        mac,
-                                        src,
-                                        ows::reset_source_name(src),
-                                        radio_ok
-                                    );
-                                }
-                                Err(e) => warn!("Failed to parse OWS gw boot: {}", e),
+                            Err(e) => warn!("Failed to parse OWS sensor debug: {}", e),
+                        },
+                        Some(ows::SUB_GW_BOOT) => match ows::parse_gw_boot(bytes) {
+                            Ok((src, radio_ok)) => {
+                                let gw_mac = shared_dongle_mac.lock().unwrap().clone();
+                                warn!(
+                                    "Gateway {} booted/reset: source={} ({}), radio_ok={}",
+                                    gw_mac.as_deref().unwrap_or("unknown"),
+                                    src,
+                                    ows::reset_source_name(src),
+                                    radio_ok
+                                );
                             }
-                        }
+                            Err(e) => warn!("Failed to parse OWS gw boot: {}", e),
+                        },
                         _ => {}
                     }
                 }
@@ -934,6 +957,22 @@ impl Engine {
         payload.extend_from_slice(&flags.to_be_bytes());
         let p = self.ows_command(payload, OWS_TIMEOUT).await?;
         ows::parse_flags(&p).map_err(|e| Error::new(ErrorKind::InvalidData, e))
+    }
+
+    /// Asks the gateway to request an `APP_OWS_INFO` (`0xC4`) check-in from `mac`
+    /// (8 ASCII chars) on its next poll (`OWS_SUB_REQ_SENSOR_INFO`, `0x25`).
+    pub async fn ows_request_sensor_info(&mut self, mac: &str) -> Result<bool> {
+        let payload = ows::build_req_sensor_info(mac).map_err(|e| Error::new(ErrorKind::InvalidInput, e))?;
+        let p = self.ows_command(payload, OWS_TIMEOUT).await?;
+        let status = ows::parse_req_sensor_info(&p).map_err(|e| Error::new(ErrorKind::InvalidData, e))?;
+        info!(
+            "OWS request sensor info (0x25) for {} via {}: status=0x{:02X} ({})",
+            mac.to_ascii_uppercase(),
+            self.dongle_mac.as_deref().unwrap_or("unknown"),
+            status,
+            if status == ows::STATUS_OK { "queued" } else { "refused" }
+        );
+        Ok(status == ows::STATUS_OK)
     }
 
     /// Reads the network identity the gateway presents to sensors.

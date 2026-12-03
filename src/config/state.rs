@@ -6,16 +6,6 @@ use std::io::{Write, Read};
 
 use crate::protocol::sensor::SensorState;
 
-#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
-pub struct OwsPersistedInfo {
-    pub board_id: u32,
-    pub fw_version: u32,
-    pub slot: i8,
-    pub confirmed: bool,
-    pub cfg_type: u8,
-    pub last_seen: u64,
-}
-
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
 pub struct PersistedSensorState {
     pub mac: String,
@@ -37,10 +27,9 @@ pub struct PersistedSensorState {
     /// How strongly each gateway heard it last, and when (epoch seconds).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub heard: BTreeMap<String, HeardBy>,
-    /// OpenWyzeSense firmware & board identity reported by the sensor (`APP_OWS_INFO`).
-    /// `None` means stock sensor or not yet reported.
+    /// OpenWyzeSense sensor firmware identity (version, board_id, active slot, confirmed).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ows: Option<OwsPersistedInfo>,
+    pub ows_info: Option<crate::protocol::ows::SensorInfo>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq)]

@@ -76,7 +76,7 @@ fn test_system_state_persistence() {
             state: wyzesense2mqtt_rs::protocol::sensor::SensorState::Unknown,
             dongle_mac: None,
             heard: Default::default(),
-            ows: None,
+            ows_info: None,
         },
     );
 

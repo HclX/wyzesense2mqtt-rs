@@ -1,14 +1,11 @@
 //! Updating a bridged OpenWyzeSense relay (an ESP32, ESP32-S3 or ESP8266
 //! next to a contact board) with its own firmware, over Wi-Fi.
 //!
-//! The relay's web server is at the address its WebSocket connects from. Its
-//! `/api/status` names its chip and build and says whether it has a
-//! password; `/ota` takes the image (a multipart field `image`), writes it to
-//! the unused slot, and restarts. A new build that doesn't rejoin Wi-Fi rolls
-//! back. On start-up the relay brings its contact board's radio up to the
-//! gateway firmware it carries, then reconnects to the bridge.
+//! Releases come from `HclX/wyzesenserelay` (via [`super::catalog`]) or an
+//! operator override / local artifact. The relay's web server is at the
+//! address its WebSocket connects from.
 
-use super::{Firmware, Job, JobKind, Step};
+use super::{unix_now, ArtifactSource, DeviceKind, Firmware, Job, JobKind, OtaHistoryEntry, Step};
 use serde::Serialize;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -25,7 +22,7 @@ pub struct RelayInfo {
     pub name: String,
     /// "ESP32", "ESP32-S3" or "ESP8266".
     pub chip: String,
-    /// Its build, e.g. "v0.2.0 (ota_0)".
+    /// Its build, e.g. "v0.1.0 (ota_0)".
     pub build: String,
     /// Whether it asks for a password.
     pub auth: bool,
@@ -39,7 +36,7 @@ pub struct RelayInfo {
 }
 
 impl RelayInfo {
-    /// The firmware slot it runs from, e.g. "ota_0" in "v0.2.0 (ota_0)".
+    /// The firmware slot it runs from, e.g. "ota_0" in "v0.1.0 (ota_0)".
     pub fn slot(&self) -> Option<&str> {
         let start = self.build.rfind('(')?;
         self.build[start + 1..].strip_suffix(')')
@@ -61,7 +58,10 @@ pub fn relay_product(chip: &str) -> Option<&'static str> {
 pub fn relay_image_version(image: &[u8]) -> Option<String> {
     const MARK: &[u8] = b"OWS-RELAY-VERSION:";
     let at = image.windows(MARK.len()).position(|w| w == MARK)? + MARK.len();
-    let end = image[at..].iter().position(|&b| b == 0 || b.is_ascii_whitespace()).map_or(image.len(), |n| at + n);
+    let end = image[at..]
+        .iter()
+        .position(|&b| b == 0 || b.is_ascii_whitespace())
+        .map_or(image.len(), |n| at + n);
     Some(String::from_utf8_lossy(&image[at..end.min(at + 64)]).to_string())
 }
 
@@ -77,7 +77,11 @@ impl Firmware {
     fn relay_url(&self, addr: &str) -> String {
         let host = host_of(addr);
         let host = if host.contains(':') { format!("[{}]", host) } else { host.to_string() };
-        if self.relay_port == 80 { format!("http://{}", host) } else { format!("http://{}:{}", host, self.relay_port) }
+        if self.relay_port == 80 {
+            format!("http://{}", host)
+        } else {
+            format!("http://{}:{}", host, self.relay_port)
+        }
     }
 
     /// The relay behind a bridge connection from `addr`, if it is one of ours.
@@ -89,11 +93,14 @@ impl Firmware {
             }
         }
         let info = self.fetch_relay_info(addr).await;
-        self.relay_cache.lock().unwrap().insert(addr.to_string(), (Instant::now(), info.clone()));
+        self.relay_cache
+            .lock()
+            .unwrap()
+            .insert(addr.to_string(), (Instant::now(), info.clone()));
         info
     }
 
-    async fn fetch_relay_info(&self, addr: &str) -> Option<RelayInfo> {
+    pub(super) async fn fetch_relay_info(&self, addr: &str) -> Option<RelayInfo> {
         let url = self.relay_url(addr);
         let status: serde_json::Value = reqwest::Client::new()
             .get(format!("{}/api/status", url))
@@ -116,38 +123,74 @@ impl Firmware {
         })
     }
 
-    /// Updates a bridged relay to [`RELEASE_VERSION`]. `password` is its admin
-    /// password, when it has one (the bridge token is tried otherwise).
+    /// Updates a bridged relay using its resolved upgrade plan.
     pub async fn start_relay_update(self: &Arc<Self>, mac: &str, password: Option<String>) -> Result<Job, String> {
+        self.start_relay_update_confirmed(mac, password, None).await
+    }
+
+    /// Same as [`Firmware::start_relay_update`], verifying `expected_plan_hash` when supplied.
+    pub async fn start_relay_update_confirmed(
+        self: &Arc<Self>,
+        mac: &str,
+        password: Option<String>,
+        expected_plan_hash: Option<&str>,
+    ) -> Result<Job, String> {
+        let mac = mac.to_ascii_uppercase();
         let addr = {
             let map = self.engines.lock().await;
-            let engine = map.get(mac).ok_or_else(|| format!("dongle {} is not connected", mac))?;
+            let engine = map.get(&mac).ok_or_else(|| format!("dongle {} is not connected", mac))?;
             engine.remote_addr.clone().ok_or("only a bridged relay updates over Wi-Fi")?
         };
-        let info = self.fetch_relay_info(&addr).await.ok_or("the gateway's address doesn't answer as an OpenWyzeSense relay")?;
-        let product = info.product.clone().ok_or_else(|| format!("no relay firmware for a {}", info.chip))?;
+        let info = self
+            .fetch_relay_info(&addr)
+            .await
+            .ok_or("the gateway's address doesn't answer as an OpenWyzeSense relay")?;
+        let product = info
+            .product
+            .clone()
+            .ok_or_else(|| format!("no relay firmware for a {}", info.chip))?;
+        let plan = self.plan_for_relay(&mac).await?;
+        if let Some(want) = expected_plan_hash {
+            if plan.plan_hash != want {
+                return Err("the relay firmware plan changed since preview; review and confirm again".into());
+            }
+        }
+        let source = plan
+            .artifact_source
+            .clone()
+            .ok_or_else(|| plan.blockers.join("; "))?;
         let secret = password.filter(|p| !p.is_empty()).or_else(|| self.bridge_token.clone());
         if info.auth && secret.is_none() {
             return Err("this relay has a password: enter its admin password".into());
         }
-        let job = self.begin(mac, JobKind::Relay).await?;
-        self.update(|j| j.current = Some(format!("{} {}", info.chip, info.build)));
+        let job = self.begin(&mac, JobKind::Relay).await?;
+        self.update(|j| {
+            j.current = Some(format!("{} {}", info.chip, info.build));
+            j.target = plan.target_version.clone();
+            j.rule_source = Some(plan.rule_source.clone());
+        });
         let me = Arc::clone(self);
-        let task = job.clone();
+        let task = self.job().unwrap_or(job);
         tokio::spawn(async move {
-            if let Err(e) = me.run_relay_update(&task, &info, &product, secret).await {
+            if let Err(e) = me.run_relay_update(&task, &info, &product, &source, secret).await {
                 me.fail(e);
             }
         });
-        Ok(self.job().unwrap_or(job))
+        Ok(self.job().unwrap())
     }
 
-    async fn run_relay_update(&self, job: &Job, info: &RelayInfo, product: &str, secret: Option<String>) -> Result<(), String> {
-        let (version, file, image) = self.fetch_file(product).await?;
+    async fn run_relay_update(
+        &self,
+        job: &Job,
+        info: &RelayInfo,
+        product: &str,
+        source: &ArtifactSource,
+        secret: Option<String>,
+    ) -> Result<(), String> {
+        let (version, file, image) = self.fetch_single_for_source(source, product).await?;
         let built_as = relay_image_version(&image)
             .ok_or_else(|| format!("{} is not an OpenWyzeSense relay image (no version marker)", file))?;
         if built_as != version {
-            // v0.2.0's ESP32 images were built without their version ("unknown").
             warn!("{} says it was built as {:?}, not {}", file, built_as, version);
         }
         info!("Updating relay {} ({}, {}) to {}: {}", job.dongle, info.chip, info.build, version, file);
@@ -159,7 +202,6 @@ impl Firmware {
             j.total = image.len();
         });
 
-        // The upload, chunked so the dashboard can follow it.
         let total = image.len();
         let job_slot = Arc::clone(&self.job);
         let tx = self.broadcast_tx.clone();
@@ -200,7 +242,6 @@ impl Firmware {
         }
         info!("Relay {} took the firmware: {}", job.dongle, body.trim());
 
-        // It restarts, syncs its radio, and reconnects.
         self.update(|j| {
             j.step = Step::Restart;
             j.phase = None;
@@ -213,9 +254,6 @@ impl Firmware {
         tokio::time::sleep(Duration::from_secs(5)).await;
         while Instant::now() < deadline {
             if let Some(now) = self.fetch_relay_info(&addr).await {
-                // Restarted since the upload, and on the new build: its version
-                // says so, or (a build that doesn't know its version) it runs
-                // from the other slot.
                 let restarted = now.uptime.is_none_or(|u| u <= uploaded.elapsed().as_secs() + 2);
                 let new_build = now.build.starts_with(&version)
                     || (now.build != info.build && now.slot().is_some() && now.slot() != info.slot());
@@ -223,10 +261,22 @@ impl Firmware {
                     if self.engines.lock().await.contains_key(&job.dongle) {
                         self.relay_cache.lock().unwrap().remove(&addr);
                         info!("Relay {} is back on {}", job.dongle, now.build);
+                        let new_cur = format!("{} {}", now.chip, now.build);
                         self.update(|j| {
                             j.step = Step::Done;
                             j.message = None;
-                            j.current = Some(format!("{} {}", now.chip, now.build));
+                            j.current = Some(new_cur.clone());
+                        });
+                        self.record_history(OtaHistoryEntry {
+                            time: unix_now(),
+                            kind: DeviceKind::Relay,
+                            mac: job.dongle.clone(),
+                            product: product.to_string(),
+                            from_version: job.current.clone(),
+                            target_version: Some(version),
+                            rule_source: job.rule_source.clone().unwrap_or_else(|| "manual".into()),
+                            outcome: "verified".into(),
+                            message: None,
                         });
                         return Ok(());
                     }

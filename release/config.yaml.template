@@ -25,6 +25,20 @@ mqtt:
   self_topic_root: "wyzesense2mqtt"
   hass_topic_root: "homeassistant"
 
+# OpenWyzeSense gateway & OTA settings
+openwyzesense:
+  dedup: false
+  fix_zero_mac: false
+  announce: true
+  roam_hysteresis_db: 10
+  ota:
+    enabled: true
+    channel: "stable"
+    check_interval_hours: 6
+    auto_download: true
+    overrides_file: "config/ota_overrides.yaml"
+    pending_timeout_hours: 48
+
 # Keypad Settings
 # The gateway answers keypad requests with the Home Assistant alarm state and
 # forwards arm/disarm requests (with the PIN) to Home Assistant over MQTT.

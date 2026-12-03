@@ -102,18 +102,6 @@ async fn ctx(tag: &str, ours: bool) -> Ctx {
     {
         let mut mgr = sm.lock().unwrap();
         mgr.assign_dongle(GW, &list);
-        if ours {
-            if let Some(s) = mgr.get_sensors_mut().get_mut(S) {
-                s.ows = Some(wyzesense2mqtt_rs::config::state::OwsPersistedInfo {
-                    board_id: 0x8489_2881,
-                    fw_version: 0x0002_0300,
-                    slot: 0,
-                    confirmed: true,
-                    cfg_type: 0x01,
-                    last_seen: 0,
-                });
-            }
-        }
     }
     engines.lock().await.insert(GW.into(), engine);
     roaming.gateway_connected(GW).await;
@@ -140,7 +128,7 @@ async fn wait(f: &Firmware, what: &str, cond: impl Fn(&SensorJob) -> bool) -> Se
 async fn a_sensor_takes_its_update_block_by_block() {
     let c = ctx("ok", true).await;
     c.firmware.start_sensor_update(GW, vec![S.into()], "contact-v1").await.unwrap();
-    let staged = wait(&c.firmware, "the offer", |j| j.sensors[0].state == SensorState::PressButton).await;
+    let staged = wait(&c.firmware, "the offer", |j| j.sensors[0].state == SensorState::PendingCheckIn).await;
     assert_eq!(staged.target, "v0.2.4");
     assert_eq!(c.gw.ows().ota_offers, vec![S.to_string()]);
     assert_ne!(c.gw.ows().flags & ows::FLAG_OTA, 0, "the update flag is on while it runs");
@@ -182,7 +170,7 @@ async fn a_sensor_takes_its_update_block_by_block() {
 async fn a_sensor_that_turns_it_down_is_reported() {
     let c = ctx("refused", true).await;
     c.firmware.start_sensor_update(GW, vec![S.into()], "contact-v1").await.unwrap();
-    wait(&c.firmware, "the offer", |j| j.sensors[0].state == SensorState::PressButton).await;
+    wait(&c.firmware, "the offer", |j| j.sensors[0].state == SensorState::PendingCheckIn).await;
     c.gw.inject_ota_done(S, 2); // refused: e.g. already on this version
     let done = wait(&c.firmware, "the end", |j| !j.active()).await;
     assert_eq!(done.sensors[0].state, SensorState::Refused);
@@ -193,7 +181,7 @@ async fn a_sensor_that_turns_it_down_is_reported() {
 async fn stopping_withdraws_the_offers_and_restores_the_flag() {
     let c = ctx("stop", true).await;
     c.firmware.start_sensor_update(GW, vec![S.into()], "contact-v1").await.unwrap();
-    wait(&c.firmware, "the offer", |j| j.sensors[0].state == SensorState::PressButton).await;
+    wait(&c.firmware, "the offer", |j| j.sensors[0].state == SensorState::PendingCheckIn).await;
     c.firmware.cancel_sensor_update().unwrap();
     let j = wait(&c.firmware, "the stop", |j| !j.active()).await;
     assert_eq!(format!("{:?}", j.step), "Cancelled");
@@ -230,4 +218,191 @@ async fn a_sensor_heard_far_better_elsewhere_goes_through_that_gateway() {
     c.sm.lock().unwrap().get_sensors_mut().get_mut(S).unwrap().heard.insert(GW.into(), (-52, now));
     assert_eq!(c.firmware.gateway_for(GW, S), GW);
     c.firmware.start_sensor_update(GW, vec![S.into()], "contact-v1").await.unwrap();
+}
+
+#[tokio::test]
+async fn per_sensor_local_artifact_override_and_plan_hash_confirmation() {
+    use std::collections::HashMap;
+    use wyzesense2mqtt_rs::firmware::{DeviceOverride, PlanStatus};
+    use wyzesense2mqtt_rs::protocol::ows::{board_id_of, OwsVersion, SensorInfo};
+
+    let c = ctx("override", true).await;
+    let board_id = board_id_of("wyze_contact_v1");
+    let v024 = OwsVersion::new(0, 2, 4, 0).0;
+    let v029 = OwsVersion::new(0, 2, 9, 0).0;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+
+    // Mark sensor as confirmed OWS running v0.2.4 in Slot A
+    {
+        let mut sm = c.sm.lock().unwrap();
+        let s = sm.get_sensors_mut().get_mut(S).unwrap();
+        s.sensor_type = wyzesense2mqtt_rs::protocol::telemetry::SensorType::ContactV1;
+        s.ows_info = Some(SensorInfo {
+            mac: S.into(),
+            schema: 1,
+            slot: Some(0),
+            confirmed: true,
+            gw_ours: true,
+            ota_window: false,
+            sensor_type: 0x01,
+            version_u32: v024,
+            board_id,
+            rssi: -52,
+            reported_at: now,
+        });
+    }
+
+    // Without override, sensor on v0.2.4 against v0.2.4 catalog is up to date
+    let plan0 = c.firmware.plan_for_sensor(S, Some(GW)).await.unwrap();
+    assert_eq!(plan0.status, PlanStatus::UpToDate);
+
+    // Register a custom local hotfix artifact (v0.2.9) and bind it to sensor S via MAC override
+    let hotfix_a = slot_image(0, board_id, v029, 960);
+    let hotfix_b = slot_image(1, board_id, v029, 960);
+    let art = c
+        .firmware
+        .register_local_artifact(
+            "contact-hotfix-v0.2.9",
+            "sensor-contact-v1",
+            None,
+            Some("Targeted hotfix for sensor S".into()),
+            vec![
+                ("hotfix-slot-a.img".into(), hotfix_a.clone()),
+                ("hotfix-slot-b.img".into(), hotfix_b.clone()),
+            ],
+        )
+        .await
+        .unwrap();
+    assert_eq!(art.version, "v0.2.9");
+    assert_eq!(art.version_u32, Some(v029));
+
+    c.firmware
+        .set_device_override(
+            S,
+            DeviceOverride {
+                local_artifact: Some("contact-hotfix-v0.2.9".into()),
+                note: Some("Test targeted hotfix".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    let plan = c.firmware.plan_for_sensor(S, Some(GW)).await.unwrap();
+    assert_eq!(plan.status, PlanStatus::UpdateAvailable);
+    assert_eq!(plan.target_version.as_deref(), Some("v0.2.9"));
+    assert!(plan.rule_source.contains("Device override"));
+
+    // Wrong plan_hash or missing MAC in expected_plans is rejected
+    let bad_hash = HashMap::from([(S.to_string(), "wronghash".to_string())]);
+    assert!(c.firmware.enqueue_sensor_updates(vec![S.into()], Some(GW), Some(&bad_hash)).await.is_err());
+    let empty_hashes = HashMap::new();
+    assert!(c.firmware.enqueue_sensor_updates(vec![S.into()], Some(GW), Some(&empty_hashes)).await.is_err());
+
+    // Uploading a motion-v1 image under sensor-contact-v1 is rejected by board_id check
+    let motion_brd = board_id_of("wyze_motion_v1");
+    let wrong_a = slot_image(0, motion_brd, v029, 960);
+    let wrong_b = slot_image(1, motion_brd, v029, 960);
+    let err = c
+        .firmware
+        .register_local_artifact(
+            "wrong-board-test",
+            "sensor-contact-v1",
+            None,
+            None,
+            vec![("a.img".into(), wrong_a), ("b.img".into(), wrong_b)],
+        )
+        .await
+        .unwrap_err();
+    assert!(err.contains("board ID mismatch"), "unexpected error: {}", err);
+
+    // Matching plan_hash enqueues and serves the custom hotfix image
+    let good_hash = HashMap::from([(S.to_string(), plan.plan_hash.clone())]);
+    let queued = c.firmware
+        .enqueue_sensor_updates(vec![S.into()], Some(GW), Some(&good_hash))
+        .await
+        .unwrap();
+    assert_eq!(queued[0].from_version_u32, Some(v024));
+    wait(&c.firmware, "custom hotfix offer", |j| j.sensors[0].state == SensorState::PendingCheckIn).await;
+
+    let mut off = 0u32;
+    while (off as usize) < hotfix_b.len() {
+        let before = c.gw.ows().ota_data.len();
+        c.gw.inject_ota_need(S, 1, off, 96);
+        for _ in 0..100 {
+            if c.gw.ows().ota_data.len() > before {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        off += 96;
+    }
+    c.gw.inject_ota_done(S, 0);
+    let done = wait(&c.firmware, "custom hotfix done", |j| !j.active()).await;
+    assert_eq!(done.sensors[0].state, SensorState::Done);
+    assert!(!c.firmware.history().is_empty());
+    assert_eq!(c.firmware.history()[0].target_version.as_deref(), Some("v0.2.9"));
+}
+
+#[tokio::test]
+async fn launchpad_sensor_identified_by_board_id_and_updated_via_local_artifact() {
+    use wyzesense2mqtt_rs::firmware::{DeviceOverride, PlanStatus};
+    use wyzesense2mqtt_rs::protocol::ows::{board_id_of, OwsVersion, SensorInfo};
+
+    let c = ctx("launchpad", true).await;
+    let lp_brd = board_id_of("LAUNCHXL-CC1310");
+    assert_eq!(lp_brd, 0x8A28_DA17);
+    let v028 = OwsVersion::new(0, 2, 8, 0).0;
+    let v029 = OwsVersion::new(0, 2, 9, 0).0;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+
+    {
+        let mut sm = c.sm.lock().unwrap();
+        let s = sm.get_sensors_mut().get_mut(S).unwrap();
+        // LaunchPad defaults to sensor type 0x0E (v2 contact); must still resolve via board_id!
+        s.sensor_type = wyzesense2mqtt_rs::protocol::telemetry::SensorType::from(0x0E);
+        s.ows_info = Some(SensorInfo {
+            mac: S.into(),
+            schema: 1,
+            slot: Some(0),
+            confirmed: true,
+            gw_ours: true,
+            ota_window: false,
+            sensor_type: 0x0E,
+            version_u32: v028,
+            board_id: lp_brd,
+            rssi: -40,
+            reported_at: now,
+        });
+    }
+
+    let art = c
+        .firmware
+        .register_local_artifact(
+            "launchpad-v0.2.9",
+            "sensor-launchpad",
+            None,
+            Some("LaunchPad test build".into()),
+            vec![
+                ("lp-slot-a.img".into(), slot_image(0, lp_brd, v029, 960)),
+                ("lp-slot-b.img".into(), slot_image(1, lp_brd, v029, 960)),
+            ],
+        )
+        .await
+        .unwrap();
+    assert_eq!(art.files[0].board.as_deref(), Some("launchxl_cc1310"));
+
+    c.firmware
+        .set_device_override(
+            S,
+            DeviceOverride {
+                local_artifact: Some("launchpad-v0.2.9".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    let plan = c.firmware.plan_for_sensor(S, Some(GW)).await.unwrap();
+    assert_eq!(plan.product, "sensor-launchpad");
+    assert_eq!(plan.status, PlanStatus::UpdateAvailable);
+    assert_eq!(plan.target_version.as_deref(), Some("v0.2.9"));
 }
