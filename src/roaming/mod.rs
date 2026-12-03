@@ -89,6 +89,9 @@ pub struct RoamingConfig {
     /// (sensor MAC → gateway MAC), so that when two gateways both hold a
     /// sensor the rightful one keeps it. `None`: in memory only.
     pub owners_path: Option<std::path::PathBuf>,
+    /// Optional 16-byte secured-link network key (`K_net`) pushed to every
+    /// OpenWyzeSense gateway's RAM on connect (`OWS_SUB_NET_KEY`, `0x07`).
+    pub network_key: Option<[u8; 16]>,
 }
 
 impl RoamingConfig {
@@ -138,6 +141,7 @@ impl Default for RoamingConfig {
             roam_default: None,
             roam_gateways: HashMap::new(),
             owners_path: None,
+            network_key: None,
         }
     }
 }
@@ -459,6 +463,7 @@ struct Gateway {
     /// The flags configured for it (within what it supports).
     wanted: u32,
     table: Vec<NvSensor>,
+    net_key_loaded: bool,
     online: bool,
     offline_since: Option<Instant>,
     last_flag_check: Instant,
@@ -709,6 +714,21 @@ impl Roaming {
                 return;
             }
         };
+        let mut net_key_loaded = false;
+        if let Some(key) = self.cfg.network_key {
+            match engine.ows_net_key(Some(key)).await {
+                Ok(true) => {
+                    info!("Gateway {}: secured-link network key loaded (RAM)", gateway);
+                    net_key_loaded = true;
+                }
+                Ok(false) => {
+                    warn!("Gateway {}: OWS_SUB_NET_KEY returned has_key=false", gateway);
+                }
+                Err(e) => {
+                    warn!("Gateway {}: pushing OWS_SUB_NET_KEY failed (older firmware?): {}", gateway, e);
+                }
+            }
+        }
         let wanted = self.cfg.wanted_flags(gateway, flags.supported);
         info!(
             "Gateway {}: OpenWyzeSense {} on {} (flags supported {:08X}, enabled {:08X}, configured {:08X}; {} sensors)",
@@ -745,6 +765,7 @@ impl Roaming {
                     enabled: flags.enabled,
                     wanted,
                     table: table.clone(),
+                    net_key_loaded,
                     online: true,
                     offline_since: None,
                     last_flag_check: Instant::now(),
@@ -1225,6 +1246,17 @@ impl Roaming {
                 self.refresh_table(gateway).await;
             }
         }
+        if let Some(key) = self.cfg.network_key {
+            if let Ok(false) = engine.ows_net_key(None).await {
+                warn!("Gateway {} lost its secured-link network key (restarted?); pushing again", gateway);
+                if let Ok(true) = engine.ows_net_key(Some(key)).await {
+                    if let Some(g) = self.state.lock().unwrap().gateways.get_mut(gateway) {
+                        g.net_key_loaded = true;
+                    }
+                    let _ = self.broadcast_tx.send(());
+                }
+            }
+        }
     }
 
     /// What is known about one gateway's OpenWyzeSense firmware, for the
@@ -1238,6 +1270,7 @@ impl Roaming {
             "flags_supported": format!("{:08X}", g.supported),
             "flags_enabled": format!("{:08X}", g.enabled),
             "flags_configured": format!("{:08X}", g.wanted),
+            "net_key_loaded": g.net_key_loaded,
             "roaming": g.can_roam() && st.is_roaming(g.identity),
             "network": g.identity.to_string(),
         }))

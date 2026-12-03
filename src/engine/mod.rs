@@ -959,6 +959,13 @@ impl Engine {
         ows::parse_flags(&p).map_err(|e| Error::new(ErrorKind::InvalidData, e))
     }
 
+    /// Pushes (if `Some`) or queries (if `None`) the gateway's RAM-only secured-link
+    /// network key (`OWS_SUB_NET_KEY`, `0x07`). Returns whether the gateway holds a key.
+    pub async fn ows_net_key(&mut self, key: Option<[u8; 16]>) -> Result<bool> {
+        let p = self.ows_command(ows::build_net_key(key), OWS_TIMEOUT).await?;
+        ows::parse_net_key(&p).map_err(|e| Error::new(ErrorKind::InvalidData, e))
+    }
+
     /// Asks the gateway to request an `APP_OWS_INFO` (`0xC4`) check-in from `mac`
     /// (8 ASCII chars) on its next poll (`OWS_SUB_REQ_SENSOR_INFO`, `0x25`).
     pub async fn ows_request_sensor_info(&mut self, mac: &str) -> Result<bool> {
