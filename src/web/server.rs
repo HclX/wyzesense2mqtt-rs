@@ -267,6 +267,7 @@ async fn handle_bridge_connection(
     engine.device_path = device_path;
     engine.remote_addr = Some(remote_addr.clone());
     engine.inquiry_timeout = state.bridge.inquiry_timeout;
+    engine.attach_peer_context(&state.engines, &state.sensor_manager);
     // Held for the life of the connection; dropping it stops the engine worker.
     let exit_tx = engine.start();
 
@@ -292,7 +293,15 @@ async fn handle_bridge_connection(
     // Warm up sensor cache from dongle NVRAM
     info!("Warming up sensors cache for bridge dongle {}...", mac);
     match engine.get_sensor_list().await {
-        Ok(sensors_list) => {
+        Ok(mut sensors_list) => {
+            crate::engine::purge_sensors_claimed_by_online_dongles(
+                &state.engines,
+                &state.sensor_manager,
+                &mac,
+                &mut engine,
+                &mut sensors_list,
+            )
+            .await;
             let mut manager = state.sensor_manager.lock().unwrap();
             // Assign NVRAM sensors to this dongle in the single source of truth
             manager.assign_dongle(&mac, &sensors_list);
@@ -589,6 +598,9 @@ fn sensor_info_to_json(s: &crate::protocol::sensor::WyzeSensor) -> serde_json::V
         "state": s.state,
         "dongle_mac": s.dongle_mac,
         "heard": heard,
+        // Offline = not heard from within its timeout (see WyzeSensor::is_online).
+        // Matches `online` in the MQTT state payload; derived live, not persisted.
+        "online": s.is_online,
     })
 }
 
@@ -615,7 +627,10 @@ async fn list_sensors(
             ows_info: sensor.ows_info.clone(),
         })
         .collect();
-    sensors.sort_by_key(|s| s.mac.clone());
+    sensors.sort_by(|a, b| {
+        // Newest first; MAC breaks ties so the order is deterministic.
+        b.last_seen.cmp(&a.last_seen).then_with(|| a.mac.cmp(&b.mac))
+    });
     (StatusCode::OK, Json(SensorsListResponse { sensors })).into_response()
 }
 
@@ -640,7 +655,10 @@ async fn list_cached_sensors(
             ows_info: sensor.ows_info.clone(),
         }
     }).collect();
-    sensors.sort_by_key(|s| s.mac.clone());
+    sensors.sort_by(|a, b| {
+        // Newest first; MAC breaks ties so the order is deterministic.
+        b.last_seen.cmp(&a.last_seen).then_with(|| a.mac.cmp(&b.mac))
+    });
     (StatusCode::OK, Json(SensorsListResponse { sensors })).into_response()
 }
 
@@ -1195,6 +1213,16 @@ async fn verify_scanned_sensor(
     // 3. Commit sensor verification to NVRAM and emit Paired event
     match engine.verify_sensor(&payload.mac, sensor_type).await {
         Ok(_) => {
+            // If the sensor was paired with another dongle, remove it there
+            // first, so it is not left paired in two places. Best-effort:
+            // a failure here must not fail this pairing.
+            let _ = crate::engine::detach_sensor_from_previous_dongle(
+                &state.engines,
+                &state.sensor_manager,
+                &payload.mac,
+                &payload.dongle_mac,
+            )
+            .await;
             let paired_evt = crate::protocol::telemetry::DongleEvent {
                 mac: payload.mac.clone(),
                 timestamp: std::time::SystemTime::now(),
@@ -1385,7 +1413,10 @@ const HTML_CONTENT: &str = concat!(r##"
         .dongle-detail-inner { overflow: hidden; min-height: 0; }
         .sensor-row { transition: background-color .15s ease; }
         .sensor-row:hover, .sensor-row.open { background: rgba(30, 41, 59, .35); }
+        .sensor-row.offline { background: rgba(127, 29, 29, .22); }
+        .sensor-row.offline:hover, .sensor-row.offline.open { background: rgba(127, 29, 29, .32); }
         .sensor-card { transition: border-color .2s ease; }
+        .sensor-card.offline { background: rgba(127, 29, 29, .12); }
         .sensor-card.open { border-color: rgba(45, 212, 191, .35); }
         .tag { display: inline-flex; align-items: center; gap: 4px; font-size: .65rem; padding: 2px 8px; border-radius: 9999px; font-weight: 600; white-space: nowrap; }
         .modal-backdrop { position: fixed; inset: 0; background: rgba(0, 0, 0, .6); backdrop-filter: blur(4px); z-index: 100; display: none; align-items: center; justify-content: center; }
@@ -1480,6 +1511,20 @@ const HTML_CONTENT: &str = concat!(r##"
         </div>
     </div>
 
+    <div id="pair-confirm-modal" class="modal-backdrop" onclick="if(event.target===this)closePairConfirm()">
+        <div class="modal-panel p-5">
+            <div class="flex items-center justify-between mb-1">
+                <h3 id="pair-confirm-title" class="font-bold text-base text-teal-400">✅ Sensor paired</h3>
+                <button onclick="closePairConfirm()" class="text-slate-500 hover:text-slate-300 text-xl leading-none px-2">✕</button>
+            </div>
+            <p id="pair-confirm-subtitle" class="text-xs text-slate-500 mb-4">The following sensor was just paired. Check the details before you put it to use.</p>
+            <div id="pair-confirm-list" class="flex flex-col gap-2"></div>
+            <div class="flex justify-end gap-2 mt-5">
+                <button onclick="closePairConfirm()" class="py-2 px-4 bg-teal-600 hover:bg-teal-500 text-white text-sm font-semibold rounded-xl">Done</button>
+            </div>
+        </div>
+    </div>
+
     <script>
         const API = "";
         let donglesData = { dongles: [], unassociated_sensors: [] };
@@ -1499,7 +1544,9 @@ const HTML_CONTENT: &str = concat!(r##"
         let hexLogs = {};
         let renameTarget = null;
         let pendingRender = false;
-        let sensorSort = { key: "name", dir: "asc" };
+        // Default sort: last seen, newest first. `seen` is the age in
+        // seconds, so ascending age puts the most recently seen sensor first.
+        let sensorSort = { key: "seen", dir: "asc" };
         const SORT_COLS = [
             { key: "name", label: "Sensor" },
             { key: "gateway", label: "Gateway" },
@@ -1565,6 +1612,25 @@ const HTML_CONTENT: &str = concat!(r##"
             if (t.includes("leak")) return `<span class="tag border border-blue-900 bg-blue-950/20 text-blue-400">💧 Leak</span>`;
             if (t.includes("keypad")) return `<span class="tag border border-fuchsia-900 bg-fuchsia-950/20 text-fuchsia-400">⌨️ Keypad</span>`;
             return `<span class="tag border border-slate-800 bg-slate-900 text-slate-300">${esc(s.sensor_type || "unknown")}</span>`;
+        }
+        // Offline = the gateway has not heard from this sensor within its timeout
+        // (online === false in /api/dongles). Missing data does not mark it offline.
+        function isOffline(s) { return s.online === false; }
+        function offlineReason(s) {
+            const d = seenAge(s.last_seen);
+            const span = d == null ? null
+                : d < 60 ? `${d}s`
+                : d < 3600 ? `${Math.floor(d / 60)}m`
+                : d < 86400 ? `${Math.floor(d / 3600)}h`
+                : `${Math.floor(d / 86400)}d`;
+            return span
+                ? `No report in ${span}; check its battery or whether it's in range`
+                : "Never heard from; check its battery or whether it's in range";
+        }
+        function offlineTag(s) {
+            return isOffline(s)
+                ? `<span class="tag border border-rose-900 bg-rose-950/40 text-rose-400" title="${esc(offlineReason(s))}">Offline</span>`
+                : "";
         }
         function stateTag(s) {
             const st = s.state;
@@ -1808,7 +1874,10 @@ const HTML_CONTENT: &str = concat!(r##"
                         <div class="font-semibold text-sm text-slate-200 truncate">${esc(s.name || s.mac)}</div>
                         <div class="font-mono text-[11px] text-teal-500/80">${emac}</div>
                     </div>
-                    <button onclick="openRename('${emac}')" class="shrink-0 inline-flex items-center gap-1.5 py-1.5 px-3 bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold rounded-lg border border-slate-700 transition">✏️ Rename</button>
+                    <div class="shrink-0 flex items-center gap-1.5">
+                        <button onclick="openRename('${emac}')" class="inline-flex items-center gap-1.5 py-1.5 px-3 bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold rounded-lg border border-slate-700 transition">✏️ Rename</button>
+                        <button onclick="deleteSensor('${emac}')" class="inline-flex items-center gap-1.5 py-1.5 px-3 bg-rose-950/40 hover:bg-rose-900/60 text-rose-300 text-xs font-semibold rounded-lg border border-rose-900/50 transition">🗑️ Delete</button>
+                    </div>
                 </div>
                 <div class="grid grid-cols-2 sm:grid-cols-4 gap-x-4 gap-y-3">
                     ${detailCell("Sensor type", esc(typeLabel(s.sensor_type)))}
@@ -1821,6 +1890,7 @@ const HTML_CONTENT: &str = concat!(r##"
                     )}
                     ${detailCell("MAC", `<span class="font-mono">${emac}</span>`)}
                     ${detailCell("Gateway", gatewayValue, gatewaySub)}
+                    ${detailCell("Status", isOffline(s) ? `<span class="text-rose-400 font-bold text-xs" title="${esc(offlineReason(s))}">● Offline</span>` : `<span class="text-emerald-400 font-bold text-xs">● Online</span>`)}
                     ${detailCell("Last seen", esc(absSeen(s.last_seen)), esc(relSeen(s.last_seen)))}
                     ${detailCell("Signal", signalInline(s.signal), sigText(s.signal).label)}
                     ${detailCell("Battery", s.battery == null ? `${batteryIcon(null)} External power` : batteryTag(s.battery), volts)}
@@ -1948,6 +2018,8 @@ const HTML_CONTENT: &str = concat!(r##"
         }
         function changeSensorSortKey(key) {
             sensorSort.key = key;
+            // "Seen" only makes sense newest-first (ascending age).
+            if (key === "seen") sensorSort.dir = "asc";
             render();
         }
         function toggleSensorSortDir() {
@@ -1959,11 +2031,12 @@ const HTML_CONTENT: &str = concat!(r##"
         function desktopRow(s, d) {
             const open = openSensors.has(s.mac);
             const emac = esc(s.mac);
-            return `<tr data-sensor-row="${emac}" class="sensor-row cursor-pointer text-xs border-t border-slate-800/40${open ? ' open' : ''}" onclick="toggleSensor('${emac}')" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();toggleSensor('${emac}')}" tabindex="0">
+            return `<tr data-sensor-row="${emac}" class="sensor-row cursor-pointer text-xs border-t border-slate-800/40${open ? ' open' : ''}${isOffline(s) ? ' offline' : ''}" onclick="toggleSensor('${emac}')" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();toggleSensor('${emac}')}" tabindex="0">
                     <td class="py-2.5 pl-3 pr-1 w-6"><span data-sensor-chev="${emac}" class="chevron text-slate-500 text-[10px]${open ? ' open' : ''}">▶</span></td>
                     <td class="py-2.5 px-2">
                         <div class="font-semibold text-slate-200 truncate max-w-[11rem]">${esc(s.name || s.mac)}</div>
                         <div class="font-mono text-[11px] text-teal-500/80">${emac}</div>
+                        ${isOffline(s) ? `<div class="mt-1">${offlineTag(s)}</div>` : ""}
                     </td>
                     <td class="py-2.5 px-2">${gatewayTag(s, d)}</td>
                     <td class="py-2.5 px-2">${typeTag(s)}${updateBadge(s, d)}${conflictBadge(s)}</td>
@@ -1982,7 +2055,7 @@ const HTML_CONTENT: &str = concat!(r##"
         function mobileCard(s, d) {
             const open = openSensors.has(s.mac);
             const emac = esc(s.mac);
-            return `<div data-sensor-row="${emac}" class="sensor-card border-b border-slate-800/50 last:border-b-0${open ? ' open' : ''}">
+            return `<div data-sensor-row="${emac}" class="sensor-card border-b border-slate-800/50 last:border-b-0${open ? ' open' : ''}${isOffline(s) ? ' offline' : ''}">
                 <button class="w-full text-left px-4 py-3 flex items-start gap-3" onclick="toggleSensor('${emac}')">
                     <span data-sensor-chev="${emac}" class="chevron ${open ? 'open ' : ''}mt-1 text-slate-500 text-[10px]">▶</span>
                     <div class="min-w-0 flex-1">
@@ -1993,7 +2066,7 @@ const HTML_CONTENT: &str = concat!(r##"
                             </div>
                             <div class="shrink-0">${stateTag(s)}</div>
                         </div>
-                        <div class="mt-2 flex flex-wrap items-center gap-1.5">${typeTag(s)}${gatewayTag(s, d)}${updateBadge(s, d)}${conflictBadge(s)}${batteryTag(s.battery)}</div>
+                        <div class="mt-2 flex flex-wrap items-center gap-1.5">${typeTag(s)}${gatewayTag(s, d)}${updateBadge(s, d)}${conflictBadge(s)}${batteryTag(s.battery)}${offlineTag(s)}</div>
                         <div class="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-slate-500">
                             ${signalInline(s.signal)}
                             <span>Seen ${relSeen(s.last_seen)}</span>
@@ -2021,6 +2094,7 @@ const HTML_CONTENT: &str = concat!(r##"
                 </select>
                 <button onclick="toggleSensorSortDir()" class="py-1 px-2.5 bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold rounded-lg border border-slate-700 transition" title="Toggle sort direction">${sensorSort.dir === "asc" ? "▲ Asc" : "▼ Desc"}</button>
             </div>`;
+            const offlineCount = items.filter(({s}) => isOffline(s)).length;
             const body = !items.length
                 ? `<div class="text-center text-xs text-slate-500 py-6 italic">No sensors</div>`
                 : `<table class="hidden sm:table w-full text-left text-slate-300">
@@ -2039,6 +2113,7 @@ const HTML_CONTENT: &str = concat!(r##"
                         <span id="sensors-folder-chev" class="chevron text-slate-500 text-[10px] shrink-0${sensorsFolderOpen ? ' open' : ''}">▶</span>
                         <span class="font-bold text-sm text-slate-200">📡 Sensors</span>
                         <span class="tag border border-slate-800 text-slate-400">${items.length}</span>
+                        ${offlineCount ? `<span class="tag border border-rose-900 bg-rose-950/40 text-rose-400">${offlineCount} offline</span>` : ""}
                     </div>
                     ${sortControls}
                 </div>
@@ -2339,8 +2414,7 @@ const HTML_CONTENT: &str = concat!(r##"
                 if (!ok) { toast(data.error || "Scan toggle failed", "error"); return; }
                 if (data.scan_active) {
                     clearScanTimers(mac);
-                    const beforeMacs = new Set(((dongleByMac(mac)?.sensors) || []).map(s => s.mac));
-                    scanState[mac] = {active: true, secondsLeft: 60, beforeMacs};
+                    scanState[mac] = {active: true, secondsLeft: 60, beforeSensors: snapshotSensors()};
                     scanState[mac].timer = setInterval(() => {
                         const s = scanState[mac];
                         if (!s) return;
@@ -2981,20 +3055,19 @@ const HTML_CONTENT: &str = concat!(r##"
                 donglesData = await r.json();
                 fwData = await fr.json().catch(() => fwData);
                 roamingData = await rr.json().catch(() => roamingData);
-                // Reflect a scan started or stopped; clean up timers and toast only when a new sensor paired.
+                // Reflect a scan started or stopped; clean up timers and confirm new or re-paired sensors.
                 (donglesData.dongles || []).forEach(d => {
                     const ss = scanState[d.mac];
                     if (d.scanning && !ss?.active) {
-                        const beforeMacs = new Set((d.sensors || []).map(s => s.mac));
-                        scanState[d.mac] = {active: true, secondsLeft: null, beforeMacs};
+                        scanState[d.mac] = {active: true, secondsLeft: null, beforeSensors: snapshotSensors()};
                         gatewaysFolderOpen = true;
                         openDongles.add(d.mac);
                     }
                     if (!d.scanning && ss?.active) {
-                        const paired = ss.beforeMacs && (d.sensors || []).some(s => !ss.beforeMacs.has(s.mac));
+                        const pairedItems = ss.beforeSensors ? findPairedSensors(d, ss.beforeSensors) : [];
                         clearScanTimers(d.mac);
                         scanState[d.mac] = {active: false};
-                        if (paired) toast("Sensor paired", "ok");
+                        if (pairedItems.length) showPairConfirm(pairedItems, d);
                     }
                 });
                 Object.keys(scanState).forEach(mac => {
@@ -3011,6 +3084,99 @@ const HTML_CONTENT: &str = concat!(r##"
             } catch (e) {
                 document.getElementById("dongles-container").innerHTML = `<div class="text-center text-sm text-rose-500 py-12">Failed to load</div>`;
             }
+        }
+
+        // ===== Pairing confirmation =====
+        // Snapshot each sensor's gateway before a scan so we can distinguish
+        // brand-new pairings from existing sensors re-paired from another gateway.
+        function snapshotSensors() {
+            const snap = new Map();
+            (donglesData.dongles || []).forEach(d => {
+                (d.sensors || []).forEach(s => {
+                    snap.set(s.mac, { dongleMac: d.mac, dongleLabel: d.name || dongleName(d.mac) });
+                });
+            });
+            (donglesData.unassociated_sensors || []).forEach(s => {
+                const prevMac = s.dongle_mac || null;
+                snap.set(s.mac, { dongleMac: prevMac, dongleLabel: prevMac ? dongleName(prevMac) : "Unassociated" });
+            });
+            return snap;
+        }
+        function findPairedSensors(dongle, beforeSensors) {
+            return (dongle.sensors || []).reduce((acc, s) => {
+                const prev = beforeSensors.get(s.mac);
+                if (!prev) {
+                    acc.push({ sensor: s, repaired: false, fromMac: null, fromLabel: null });
+                } else if (prev.dongleMac !== dongle.mac) {
+                    acc.push({ sensor: s, repaired: true, fromMac: prev.dongleMac, fromLabel: prev.dongleLabel });
+                }
+                return acc;
+            }, []);
+        }
+        // Shown when a scan finishes and new or re-paired sensor(s) appeared.
+        function showPairConfirm(pairedItems, dongle) {
+            const list = document.getElementById("pair-confirm-list");
+            if (!list) return;
+            const allRepaired = pairedItems.every(item => item.repaired);
+            const titleEl = document.getElementById("pair-confirm-title");
+            const subEl = document.getElementById("pair-confirm-subtitle");
+            if (titleEl) titleEl.textContent = allRepaired ? "🔁 Sensor re-paired" : "✅ Sensor paired";
+            if (subEl) subEl.textContent = allRepaired
+                ? "The following existing sensor was re-paired to this gateway."
+                : "The following sensor was just paired. Check the details before you put it to use.";
+            const newGwLabel = dongle.name || dongleName(dongle.mac);
+            list.innerHTML = pairedItems.map(item => {
+                const s = item.sensor;
+                const emac = esc(s.mac);
+                const repairedTag = item.repaired
+                    ? `<span class="tag border border-amber-900 bg-amber-950/20 text-amber-400">🔁 Re-paired</span>`
+                    : "";
+                const moveInfo = item.repaired
+                    ? `<div class="mt-1.5 text-[11px] text-amber-300/90">From <span class="font-semibold">${esc(item.fromLabel || "Unassociated")}</span> → <span class="font-semibold">${esc(newGwLabel)}</span></div>`
+                    : "";
+                return `<div class="rounded-xl border border-slate-800 bg-slate-950/70 p-3">
+                    <div class="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-2">
+                        <div class="min-w-0">
+                            <div class="font-semibold text-sm text-slate-200 break-words">${esc(s.name || s.mac)}</div>
+                            <div class="font-mono text-[11px] text-teal-500/80">${emac}</div>
+                        </div>
+                        <div class="shrink-0 flex items-center gap-1.5">
+                            <button onclick="renamePairedSensor('${emac}')" class="py-1.5 px-2.5 bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold rounded-lg border border-slate-700 transition">✏️ Rename</button>
+                            <button onclick="viewPairedSensor('${emac}')" class="py-1.5 px-2.5 bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold rounded-lg border border-slate-700 transition">View</button>
+                        </div>
+                    </div>
+                    <div class="mt-2 flex flex-wrap items-center gap-1.5">${repairedTag}${typeTag(s)}${gatewayTag(s, dongle)}</div>
+                    ${moveInfo}
+                    <div class="mt-1.5 text-[11px] text-slate-500">Seen ${relSeen(s.last_seen)}</div>
+                </div>`;
+            }).join("");
+            document.getElementById("pair-confirm-modal").classList.add("open");
+        }
+        function closePairConfirm() {
+            document.getElementById("pair-confirm-modal")?.classList.remove("open");
+        }
+        function renamePairedSensor(mac) {
+            closePairConfirm();
+            openRename(mac);
+        }
+        function viewPairedSensor(mac) {
+            closePairConfirm();
+            if (!sensorsFolderOpen) toggleSensorsFolder();
+            render();
+            if (!openSensors.has(mac)) toggleSensor(mac);
+            document.querySelector(`[data-sensor-row="${CSS.escape(mac)}"]`)?.scrollIntoView({block: "nearest"});
+        }
+
+        async function deleteSensor(mac) {
+            if (!confirm(`Delete ${sensorName(mac)} (${mac})? This removes it from the dashboard and any connected dongle.`)) return;
+            try {
+                const r = await fetch(`${API}/api/sensors/${encodeURIComponent(mac)}`, { method: "DELETE" });
+                const data = await r.json().catch(() => ({}));
+                if (!r.ok) { toast(data.error || "Delete failed", "error"); return; }
+                openSensors.delete(mac);
+                toast(`Deleted ${mac}`, "ok");
+                await loadDongles();
+            } catch (e) { toast("Delete failed", "error"); }
         }
 
         // ===== Toast =====
@@ -3466,5 +3632,626 @@ mod tests {
         assert_eq!(orphans[0]["mac"], "77000001");
         assert_eq!(orphans[0]["dongle_mac"], "OFFLINE01");
         assert_eq!(body["dongle_names"]["OFFLINE01"], "Garage Relay");
+    }
+
+    #[tokio::test]
+    async fn dongles_api_exposes_online_status_and_dashboard_highlights_offline() {
+        use crate::protocol::sensor::WyzeSensor;
+
+        let (event_tx, _) = mpsc::channel(128);
+        let (dongle_status_tx, _) = mpsc::channel(8);
+        let d1 = VirtualDongle::new("DONGLE01", "V1.0");
+        let mut e1 = Engine::new(d1.transport(), event_tx.clone());
+        let _exit1 = e1.start();
+        e1.initialize_handshake().await.unwrap();
+
+        let mut manager = SensorManager::new(
+            "/nonexistent/sensors.yaml".to_string(),
+            "/nonexistent/state.yaml".to_string(),
+        );
+        let mut live = WyzeSensor::new(
+            "77000001".to_string(),
+            SensorType::ContactV2,
+            "Live Sensor".to_string(),
+        );
+        live.is_online = true;
+        live.dongle_mac = Some("DONGLE01".to_string());
+        manager
+            .get_sensors_mut()
+            .insert("77000001".to_string(), live);
+        let mut offline = WyzeSensor::new(
+            "77000002".to_string(),
+            SensorType::MotionV2,
+            "Offline Sensor".to_string(),
+        );
+        offline.is_online = false;
+        offline.last_seen = 1_000;
+        manager
+            .get_sensors_mut()
+            .insert("77000002".to_string(), offline);
+
+        let mut engines_map = std::collections::HashMap::new();
+        engines_map.insert("DONGLE01".to_string(), e1);
+        let state = Arc::new(WebState {
+            engines: Arc::new(tokio::sync::Mutex::new(engines_map)),
+            sensor_manager: Arc::new(std::sync::Mutex::new(manager)),
+            dongle_names: Arc::new(std::sync::Mutex::new(DonglesConfig::default())),
+            dongle_config_path: "/nonexistent/dongles.yaml".to_string(),
+            broadcast_tx: tokio::sync::broadcast::channel(16).0,
+            event_tx,
+            dongle_status_tx,
+            bridge_auth_token: None,
+            bridge: fast_settings(),
+            firmware: None,
+            roaming: None,
+        });
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = router(Arc::clone(&state)).into_make_service_with_connect_info::<SocketAddr>();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+
+        let http = reqwest::Client::new();
+        let body: serde_json::Value = http
+            .get(format!("http://{}/api/dongles", addr))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let dongle_sensors = body["dongles"][0]["sensors"].as_array().unwrap();
+        assert_eq!(dongle_sensors.len(), 1);
+        assert_eq!(dongle_sensors[0]["mac"], "77000001");
+        assert_eq!(dongle_sensors[0]["online"], true);
+        assert!(
+            dongle_sensors[0].get("is_online").is_none(),
+            "/api/dongles should use `online` like the MQTT state payload"
+        );
+
+        let orphans = body["unassociated_sensors"].as_array().unwrap();
+        assert_eq!(orphans.len(), 1);
+        assert_eq!(orphans[0]["mac"], "77000002");
+        assert_eq!(orphans[0]["online"], false);
+
+        let html = http
+            .get(format!("http://{}/", addr))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(
+            html.contains("sensor-row.offline") && html.contains("sensor-card.offline"),
+            "dashboard should style offline sensor rows and cards"
+        );
+
+        // Execute the served dashboard script against the real /api/dongles
+        // payload when Node is available (always present on ubuntu-latest CI).
+        let node_available = std::process::Command::new("node")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if !node_available {
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "node must be available in CI to run dashboard behavioural assertions"
+            );
+            return;
+        }
+
+        let script_start = html
+            .find("<script>\n")
+            .expect("inline dashboard <script> should exist")
+            + "<script>\n".len();
+        let script_end = html[script_start..]
+            .find("</script>")
+            .expect("closing </script> should exist")
+            + script_start;
+        let dashboard_js = &html[script_start..script_end];
+
+        let harness = r#"
+const vm = require("vm");
+const assert = require("assert");
+const payload = JSON.parse(process.env.DONGLES_JSON);
+const scriptCode = process.env.DASHBOARD_JS;
+const els = new Map();
+const mk = () => ({
+  innerHTML: "", innerText: "", textContent: "", className: "", value: "",
+  classList: { s: new Set(), add(...c){c.forEach(x=>this.s.add(x));}, remove(...c){c.forEach(x=>this.s.delete(x));}, toggle(c,f){if(f===undefined){this.s.has(c)?this.s.delete(c):this.s.add(c);}else if(f)this.s.add(c);else this.s.delete(c);}, contains(c){return this.s.has(c);} },
+  contains: () => false,
+});
+const ctx = {
+  console, Date, Math, Number, String, Object, Array, Set, Map, Promise,
+  encodeURIComponent, parseInt, isNaN, isFinite,
+  setTimeout: () => 1, clearTimeout: () => {}, setInterval: () => 1, clearInterval: () => {},
+  CSS: { escape: s => s },
+  EventSource: function() {},
+  fetch: async () => ({ ok: true, status: 200, json: async () => payload }),
+  document: {
+    activeElement: null,
+    body: { appendChild() {} },
+    getElementById: id => { if (!els.has(id)) els.set(id, mk()); return els.get(id); },
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    addEventListener: () => {},
+    createElement: () => mk(),
+  },
+};
+vm.createContext(ctx);
+vm.runInContext(scriptCode, ctx);
+(async () => {
+  await ctx.loadDongles();
+  const out = els.get("dongles-container").innerHTML;
+  assert(out.includes("1 offline"), "Sensors header should show '1 offline'");
+  assert(out.includes(">Offline</span>"), "Offline sensor should render an Offline badge");
+  assert(out.includes("check its battery or whether it&#39;s in range"), "Tooltip should suggest next steps");
+  assert(!out.includes("Dead") && !out.includes("💀"), "Dashboard should use Offline wording rather than Dead");
+  const offlineRow = out.match(/<tr data-sensor-row="77000002"[^>]*>/);
+  const liveRow = out.match(/<tr data-sensor-row="77000001"[^>]*>/);
+  assert(offlineRow && offlineRow[0].includes("offline"), "Offline sensor row should carry .offline class");
+  assert(liveRow && !liveRow[0].includes("offline"), "Online sensor row must not carry .offline class");
+})().catch(e => { console.error(e); process.exit(1); });
+"#;
+        let out = std::process::Command::new("node")
+            .arg("-e")
+            .arg(harness)
+            .env("DONGLES_JSON", serde_json::to_string(&body).unwrap())
+            .env("DASHBOARD_JS", dashboard_js)
+            .output()
+            .expect("failed to execute node");
+        assert!(
+            out.status.success(),
+            "dashboard JS assertion failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[tokio::test]
+    async fn dashboard_pairing_confirmation_names_the_paired_device() {
+        use crate::protocol::sensor::WyzeSensor;
+
+        let dir = std::env::temp_dir().join(format!("w2m_pair_confirm_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let sensors_path = dir.join("sensors.yaml").to_string_lossy().to_string();
+        let state_path = dir.join("state.yaml").to_string_lossy().to_string();
+        let dongles_path = dir.join("dongles.yaml").to_string_lossy().to_string();
+
+        let (event_tx, _) = mpsc::channel(128);
+        let (dongle_status_tx, _) = mpsc::channel(8);
+
+        let d_a = VirtualDongle::new("DONGLE0A", "V1.0");
+        let mut e_a = Engine::new(d_a.transport(), event_tx.clone());
+        let _exit_a = e_a.start();
+        e_a.initialize_handshake().await.unwrap();
+
+        let d_b = VirtualDongle::new("DONGLE0B", "V1.0");
+        d_b.register_extra_scan_responses(2, 2);
+        let mut e_b = Engine::new(d_b.transport(), event_tx.clone());
+        let _exit_b = e_b.start();
+        e_b.initialize_handshake().await.unwrap();
+
+        let mut dongle_names = DonglesConfig::default();
+        dongle_names.set_name("DONGLE0B", "Living Room");
+
+        let mut manager = SensorManager::new(sensors_path, state_path);
+        let mut existing = WyzeSensor::new(
+            "77000001".to_string(),
+            SensorType::ContactV2,
+            "Front Door".to_string(),
+        );
+        existing.dongle_mac = Some("DONGLE0A".to_string());
+        manager
+            .get_sensors_mut()
+            .insert("77000001".to_string(), existing);
+
+        let mut engines = std::collections::HashMap::new();
+        engines.insert("DONGLE0A".to_string(), e_a);
+        engines.insert("DONGLE0B".to_string(), e_b.clone());
+
+        let state = Arc::new(WebState {
+            engines: Arc::new(tokio::sync::Mutex::new(engines)),
+            sensor_manager: Arc::new(std::sync::Mutex::new(manager)),
+            dongle_names: Arc::new(std::sync::Mutex::new(dongle_names)),
+            dongle_config_path: dongles_path,
+            broadcast_tx: tokio::sync::broadcast::channel(16).0,
+            event_tx,
+            dongle_status_tx,
+            bridge_auth_token: None,
+            bridge: fast_settings(),
+            firmware: None,
+            roaming: None,
+        });
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = router(Arc::clone(&state)).into_make_service_with_connect_info::<SocketAddr>();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+
+        let base_url = format!("http://{}", addr);
+        let html = reqwest::Client::new()
+            .get(format!("{}/", base_url))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(
+            html.contains("id=\"pair-confirm-modal\""),
+            "dashboard should render the pairing confirmation modal element"
+        );
+
+        let node_available = std::process::Command::new("node")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if !node_available {
+            let _ = std::fs::remove_dir_all(&dir);
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "node must be available in CI to run dashboard behavioural assertions"
+            );
+            return;
+        }
+
+        let script_start = html
+            .find("<script>\n")
+            .expect("inline dashboard <script> should exist")
+            + "<script>\n".len();
+        let script_end = html[script_start..]
+            .find("</script>")
+            .expect("closing </script> should exist")
+            + script_start;
+        let dashboard_js = html[script_start..script_end].to_string();
+
+        // Spawn a Node runner that drives the real dashboard script against our
+        // live Axum server in two phases:
+        //   Phase 1: scan already running on DONGLE0B, existing sensor 77000001
+        //            moves from DONGLE0A to DONGLE0B -> must NOT open dialog.
+        //   Phase 2: scan started via toggleScan("DONGLE0B"), brand-new sensor
+        //            77AB1234 pairs -> opens dialog with Rename + View actions.
+        e_b.set_scan(true).await.unwrap();
+
+        let state_for_node = Arc::clone(&state);
+        let e_b_for_node = e_b.clone();
+        let ctrl_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ctrl_addr = ctrl_listener.local_addr().unwrap();
+        let ctrl_app = Router::new()
+            .route(
+                "/relink-existing",
+                post({
+                    let st = Arc::clone(&state_for_node);
+                    let eb = e_b_for_node.clone();
+                    move || {
+                        let st = Arc::clone(&st);
+                        let mut eb = eb.clone();
+                        async move {
+                            st.sensor_manager
+                                .lock()
+                                .unwrap()
+                                .get_sensors_mut()
+                                .get_mut("77000001")
+                                .unwrap()
+                                .dongle_mac = Some("DONGLE0B".to_string());
+                            eb.set_scan(false).await.unwrap();
+                            StatusCode::OK
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/pair-new",
+                post(move || {
+                    let st = Arc::clone(&state_for_node);
+                    let mut eb = e_b_for_node.clone();
+                    async move {
+                        let mut s = WyzeSensor::new(
+                            "77AB1234".to_string(),
+                            SensorType::ContactV2,
+                            "Wyze SWITCHV2 1234".to_string(),
+                        );
+                        s.dongle_mac = Some("DONGLE0B".to_string());
+                        s.last_seen = 1_700_000_000;
+                        st.sensor_manager
+                            .lock()
+                            .unwrap()
+                            .get_sensors_mut()
+                            .insert("77AB1234".to_string(), s);
+                        eb.set_scan(false).await.unwrap();
+                        StatusCode::OK
+                    }
+                }),
+            );
+        tokio::spawn(async move { axum::serve(ctrl_listener, ctrl_app).await });
+
+        let harness = r#"
+const vm = require("vm");
+const assert = require("assert");
+const base = process.env.BASE_URL;
+const ctrl = process.env.CTRL_URL;
+const scriptCode = process.env.DASHBOARD_JS.replace('const API = "";', `const API = ${JSON.stringify(base)};`);
+
+const els = new Map();
+const toasts = [];
+const mk = () => ({
+  innerHTML: "", innerText: "", textContent: "", className: "", value: "",
+  focus() {}, select() {}, remove() {}, scrollIntoView() {},
+  classList: { s: new Set(), add(...c){c.forEach(x=>this.s.add(x));}, remove(...c){c.forEach(x=>this.s.delete(x));}, toggle(c,f){if(f===undefined){this.s.has(c)?this.s.delete(c):this.s.add(c);}else if(f)this.s.add(c);else this.s.delete(c);}, contains(c){return this.s.has(c);} },
+  contains: () => false,
+});
+const ctx = {
+  console, Date, Math, Number, String, Object, Array, Set, Map, Promise,
+  encodeURIComponent, parseInt, isNaN, isFinite, fetch,
+  confirm: () => true,
+  setTimeout: (fn, ms) => { if (ms === 0) fn(); return 1; },
+  clearTimeout: () => {},
+  setInterval: () => 1,
+  clearInterval: () => {},
+  CSS: { escape: s => s },
+  EventSource: function() {},
+  document: {
+    activeElement: null,
+    body: { appendChild(el) { toasts.push(el.textContent); } },
+    getElementById: id => { if (!els.has(id)) els.set(id, mk()); return els.get(id); },
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    addEventListener: () => {},
+    createElement: () => mk(),
+  },
+};
+vm.createContext(ctx);
+vm.runInContext(scriptCode, ctx);
+
+(async () => {
+  // Initial load while DONGLE0B is already scanning (simulates another open tab).
+  await ctx.loadDongles();
+  assert(!els.get("pair-confirm-modal")?.classList.contains("open"));
+
+  // Existing sensor 77000001 moves from DONGLE0A to DONGLE0B while scanning, then scan stops.
+  await fetch(`${ctrl}/relink-existing`, { method: "POST" });
+  await ctx.loadDongles();
+  assert(
+    els.get("pair-confirm-modal")?.classList.contains("open"),
+    "re-pairing an existing sensor from another gateway should open the confirmation modal"
+  );
+  assert.strictEqual(els.get("pair-confirm-title").textContent, "🔁 Sensor re-paired");
+  const repairedHtml = els.get("pair-confirm-list").innerHTML;
+  assert(repairedHtml.includes("77000001"), "re-pair dialog should show sensor MAC");
+  assert(repairedHtml.includes("Re-paired"), "re-pair dialog should show Re-paired badge");
+  assert(repairedHtml.includes("DONGLE0A") && repairedHtml.includes("Living Room"), "re-pair dialog should show source and destination gateways");
+  assert(!toasts.some(t => t.includes("Sensor paired")), "generic 'Sensor paired' toast must not appear");
+  ctx.closePairConfirm();
+
+  // Start a new scan on DONGLE0B from the dashboard, then pair a brand-new sensor.
+  await ctx.toggleScan("DONGLE0B");
+  await fetch(`${ctrl}/pair-new`, { method: "POST" });
+  await ctx.loadDongles();
+
+  assert(
+    els.get("pair-confirm-modal").classList.contains("open"),
+    "newly paired sensor should open the confirmation modal"
+  );
+  assert.strictEqual(els.get("pair-confirm-title").textContent, "✅ Sensor paired");
+  const cardHtml = els.get("pair-confirm-list").innerHTML;
+  assert(!cardHtml.includes("Re-paired"), "new sensor should not be labeled Re-paired");
+  assert(cardHtml.includes("Wyze SWITCHV2 1234"), "dialog should show sensor default name");
+  assert(cardHtml.includes("77AB1234"), "dialog should show sensor MAC");
+  assert(cardHtml.includes("Contact"), "dialog should show sensor type tag");
+  assert(cardHtml.includes("Living Room"), "dialog should show gateway name tag");
+  assert(!cardHtml.includes("Gateway:"), "gateway must not be repeated on a second 'Gateway:' line");
+
+  // View button expands the sensor in the list and closes the modal.
+  ctx.viewPairedSensor("77AB1234");
+  assert(!els.get("pair-confirm-modal").classList.contains("open"), "View should close confirmation modal");
+  assert(els.get("dongles-container").innerHTML.includes("77AB1234"), "sensor should render in list");
+
+  // Re-open and exercise the Rename shortcut end-to-end against POST /api/sensors/:mac/rename.
+  els.get("pair-confirm-modal").classList.add("open");
+  ctx.renamePairedSensor("77AB1234");
+  assert(!els.get("pair-confirm-modal").classList.contains("open"), "Rename should close confirmation modal");
+  assert(els.get("rename-modal").classList.contains("open"), "Rename should open rename modal");
+  assert.strictEqual(els.get("rename-input").value, "Wyze SWITCHV2 1234");
+  els.get("rename-input").value = "Back Patio";
+  await ctx.saveRename();
+  assert(!els.get("rename-modal").classList.contains("open"), "saveRename should close rename modal");
+  assert(els.get("dongles-container").innerHTML.includes("Back Patio"), "renamed sensor should render with new name");
+
+  // Delete button removes the sensor via DELETE /api/sensors/:mac.
+  assert(els.get("dongles-container").innerHTML.includes("deleteSensor('77AB1234')"), "sensor detail should render Delete button");
+  await ctx.deleteSensor("77AB1234");
+  assert(!els.get("dongles-container").innerHTML.includes("77AB1234"), "deleted sensor should no longer render in list");
+})().catch(e => { console.error(e); process.exit(1); });
+"#;
+
+        let out = tokio::task::spawn_blocking(move || {
+            std::process::Command::new("node")
+                .arg("-e")
+                .arg(harness)
+                .env("BASE_URL", &base_url)
+                .env("CTRL_URL", format!("http://{}", ctrl_addr))
+                .env("DASHBOARD_JS", &dashboard_js)
+                .output()
+                .expect("failed to execute node")
+        })
+        .await
+        .unwrap();
+
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            out.status.success(),
+            "dashboard pairing confirmation JS test failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            !state.sensor_manager.lock().unwrap().get_sensors().contains_key("77AB1234"),
+            "Delete button should remove the sensor from SensorManager"
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_sensor_handles_unassociated_associated_and_multi_dongle_nvram() {
+        let (_client, state, _status_rx) = start_server(fast_settings()).await;
+
+        let d1 = VirtualDongle::new("DONGLE01", "V1.0")
+            .with_sensors(vec!["77ASSOC1".into(), "77MULTI1".into()]);
+        let d2 = VirtualDongle::new("DONGLE02", "V1.0")
+            .with_sensors(vec!["77MULTI1".into()]);
+
+        let (tx1, _) = mpsc::channel(16);
+        let mut e1 = Engine::new(d1.transport(), tx1);
+        let _exit1 = e1.start();
+        e1.initialize_handshake().await.unwrap();
+        assert_eq!(e1.get_sensor_list().await.unwrap(), vec!["77ASSOC1", "77MULTI1"]);
+
+        let (tx2, _) = mpsc::channel(16);
+        let mut e2 = Engine::new(d2.transport(), tx2);
+        let _exit2 = e2.start();
+        e2.initialize_handshake().await.unwrap();
+        assert_eq!(e2.get_sensor_list().await.unwrap(), vec!["77MULTI1"]);
+
+        // Queue a delete response for each of the 3 DELETE calls on both dongles.
+        let del_ack = crate::protocol::packet::Packet::new_async(0x26, vec![0x01]).to_bytes();
+        for _ in 0..2 {
+            d1.replay_transport().register_response(crate::protocol::packet::commands::CMD_DELETE_SENSOR, del_ack.clone());
+            d2.replay_transport().register_response(crate::protocol::packet::commands::CMD_DELETE_SENSOR, del_ack.clone());
+        }
+
+        {
+            let mut mgr = state.sensor_manager.lock().unwrap();
+            let _ = mgr.load_sensors(&["77UNASS1".into()]);
+            mgr.assign_dongle("DONGLE01", &["77ASSOC1".into(), "77MULTI1".into()]);
+        }
+        {
+            let mut engines = state.engines.lock().await;
+            engines.insert("DONGLE01".into(), e1);
+            engines.insert("DONGLE02".into(), e2);
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = router(Arc::clone(&state)).into_make_service_with_connect_info::<SocketAddr>();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+
+        let http = reqwest::Client::new();
+
+        // 1. Unassociated sensor: not in any dongle NVRAM, removed from SensorManager.
+        let r1 = http.delete(format!("http://{}/api/sensors/77UNASS1", addr)).send().await.unwrap();
+        assert_eq!(r1.status(), StatusCode::OK);
+        assert!(!state.sensor_manager.lock().unwrap().get_sensors().contains_key("77UNASS1"));
+
+        // 2. Associated sensor: removed from DONGLE01 paired_sensors (via CMD_DELETE_SENSOR) and SensorManager.
+        d1.replay_transport().clear_written();
+        let r2 = http.delete(format!("http://{}/api/sensors/77ASSOC1", addr)).send().await.unwrap();
+        assert_eq!(r2.status(), StatusCode::OK);
+        assert!(!state.sensor_manager.lock().unwrap().get_sensors().contains_key("77ASSOC1"));
+        {
+            let engines = state.engines.lock().await;
+            assert!(!engines["DONGLE01"].has_paired_sensor("77ASSOC1"));
+            assert!(engines["DONGLE01"].has_paired_sensor("77MULTI1"));
+        }
+        assert!(parse_written_commands(&d1.replay_transport().get_written())
+            .contains(&crate::protocol::packet::commands::CMD_DELETE_SENSOR));
+
+        // 3. Sensor present in multiple dongles' NVRAMs: CMD_DELETE_SENSOR sent to both dongles and removed from both + SensorManager.
+        d1.replay_transport().clear_written();
+        d2.replay_transport().clear_written();
+        let r3 = http.delete(format!("http://{}/api/sensors/77MULTI1", addr)).send().await.unwrap();
+        assert_eq!(r3.status(), StatusCode::OK);
+        assert!(!state.sensor_manager.lock().unwrap().get_sensors().contains_key("77MULTI1"));
+        {
+            let engines = state.engines.lock().await;
+            assert!(!engines["DONGLE01"].has_paired_sensor("77MULTI1"));
+            assert!(!engines["DONGLE02"].has_paired_sensor("77MULTI1"));
+        }
+        assert!(parse_written_commands(&d1.replay_transport().get_written())
+            .contains(&crate::protocol::packet::commands::CMD_DELETE_SENSOR));
+        assert!(parse_written_commands(&d2.replay_transport().get_written())
+            .contains(&crate::protocol::packet::commands::CMD_DELETE_SENSOR));
+    }
+
+    #[tokio::test]
+    async fn sensor_lists_default_to_last_seen_newest_first() {
+        use crate::protocol::sensor::WyzeSensor;
+
+        let (event_tx, _) = mpsc::channel(128);
+        let (dongle_status_tx, _) = mpsc::channel(8);
+        let mut manager = SensorManager::new(
+            "/nonexistent/sensors.yaml".to_string(),
+            "/nonexistent/state.yaml".to_string(),
+        );
+        // Deliberately inserted out of order (and out of MAC order) so the
+        // test only passes if the endpoints sort by last_seen, newest first.
+        for (mac, last_seen) in [
+            ("77000001", 1_000u64),
+            ("77000003", 3_000u64),
+            ("77000002", 2_000u64),
+        ] {
+            let mut sensor = WyzeSensor::new(
+                mac.to_string(),
+                SensorType::ContactV2,
+                format!("Sensor {}", mac),
+            );
+            sensor.last_seen = last_seen;
+            manager.get_sensors_mut().insert(mac.to_string(), sensor);
+        }
+
+        let state = Arc::new(WebState {
+            engines: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
+            sensor_manager: Arc::new(std::sync::Mutex::new(manager)),
+            dongle_names: Arc::new(std::sync::Mutex::new(DonglesConfig::default())),
+            dongle_config_path: "/nonexistent/dongles.yaml".to_string(),
+            broadcast_tx: tokio::sync::broadcast::channel(16).0,
+            event_tx,
+            dongle_status_tx,
+            bridge_auth_token: None,
+            bridge: fast_settings(),
+            firmware: None,
+            roaming: None,
+        });
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = router(Arc::clone(&state)).into_make_service_with_connect_info::<SocketAddr>();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+
+        let http = reqwest::Client::new();
+        for path in ["/api/sensors", "/api/sensors/cached"] {
+            let body: serde_json::Value = http
+                .get(format!("http://{}{}", addr, path))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let macs: Vec<&str> = body["sensors"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|s| s["mac"].as_str().unwrap())
+                .collect();
+            assert_eq!(
+                macs,
+                vec!["77000003", "77000002", "77000001"],
+                "{} should list sensors newest-first by last_seen",
+                path
+            );
+        }
+
+        // The dashboard's default sort must match: last seen, newest first.
+        let html = http
+            .get(format!("http://{}/", addr))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(
+            html.contains("let sensorSort = { key: \"seen\", dir: \"asc\" }"),
+            "dashboard should default to sorting by last seen, newest first"
+        );
     }
 }

@@ -150,16 +150,16 @@ impl SensorJob {
     }
 }
 
-/// The boards our sensor firmware runs on, by the sensor type they report.
-pub fn board_of(sensor_type: crate::protocol::telemetry::SensorType) -> Option<&'static str> {
-    use crate::protocol::telemetry::SensorType;
-    match sensor_type {
-        SensorType::ContactV1 => Some("contact-v1"),
-        SensorType::MotionV1 => Some("motion-v1"),
+/// Which sensor board (as the release manifest names it) a sensor type maps to.
+pub fn board_of(t: crate::protocol::telemetry::SensorType) -> Option<&'static str> {
+    match t {
+        crate::protocol::telemetry::SensorType::ContactV1 => Some("contact-v1"),
+        crate::protocol::telemetry::SensorType::MotionV1 => Some("motion-v1"),
         _ => None,
     }
 }
 
+/// How long a gateway's reading of a sensor counts.
 const HEARD_FOR: Duration = Duration::from_secs(3600);
 const BETTER_DB: i16 = 10;
 

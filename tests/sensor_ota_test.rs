@@ -99,7 +99,10 @@ async fn ctx(tag: &str, ours: bool) -> Ctx {
     let exit = engine.start();
     engine.initialize_handshake().await.unwrap();
     let list = engine.get_sensor_list().await.unwrap();
-    sm.lock().unwrap().assign_dongle(GW, &list);
+    {
+        let mut mgr = sm.lock().unwrap();
+        mgr.assign_dongle(GW, &list);
+    }
     engines.lock().await.insert(GW.into(), engine);
     roaming.gateway_connected(GW).await;
 

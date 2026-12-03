@@ -14,7 +14,7 @@ A high-performance, lightweight, asynchronous USB-to-MQTT gateway for **Wyze Sen
 *   **🚀 Unified Daemon Architecture**: Runs a background MQTT bridge event loop, an Axum-powered REST web server, and an availability monitor concurrently in a single process with a negligible RAM footprint.
 *   **🔌 Multi-Dongle Support**: Connect multiple USB dongles — locally or via remote WebSocket bridges — for whole-home RF coverage from a single gateway process.
 *   **📡 Remote Dongle Bridges**: Deploy lightweight `dongle_bridge` binaries on remote machines to relay USB traffic over WebSocket back to the central gateway.
-*   **🔄 Auto-Pairing & Disconnect Detection**: Sensors are automatically associated with their dongle. Disconnected dongles are detected instantly and sensors become unassociated until the dongle reconnects.
+*   **🔄 Auto-Pairing & Disconnect Detection**: Sensors are automatically associated with their dongle, and re-pairing a sensor onto another dongle removes its stale entry from the old one (immediately if online, or when it next reconnects). Disconnected dongles are detected instantly and sensors become unassociated until the dongle reconnects.
 *   **🏠 Home Assistant Auto-Discovery**: Automatically registers sensors with Home Assistant showing battery states, signal strength (RSSI), and active/inactive telemetry states.
 *   **🎨 Premium Embedded Web UI Dashboard**: An elegant, dark-mode control panel with per-dongle sensor cards, per-dongle scan/pair actions, and real-time disconnect indicators.
 *   **🤝 Trait-Based Sensor Polymorphism**: Safe, type-secure modelling for Contact (V1/V2), Motion (V1/V2), Leak (V2), and Climate (V2) sensors.
@@ -335,6 +335,8 @@ wyzesense2mqtt-rs [SUBCOMMAND] [OPTIONS]
 With `usb.dongle: "auto"`, the gateway auto-discovers **all** matching Wyze Sense dongles via sysfs and creates an engine for each. If you want to restrict to a specific dongle, set `dongle: "/dev/hidrawX"` explicitly. To disable local USB entirely (WebSocket bridges only), set `dongle: "none"`.
 
 Local dongles can be plugged in and out while the daemon runs. It checks for them every 2 seconds: a dongle plugged in (or back in) is attached, and an unplugged one is detached and its sensors are marked as having no dongle until it returns. The daemon also starts with no dongle plugged in and waits for one. A dongle that doesn't answer the handshake is retried when it is replugged, or after 60 seconds.
+
+An OpenWyzeSense dongle can also hang while still plugged in: its radio chip stops answering, while its USB chip keeps the device attached (seen with v0.2.4, which has no watchdog yet). When such a dongle has sent nothing for 30 seconds, the daemon asks it for its version. If it stays silent for a minute, the daemon marks it offline (dashboard and MQTT) and resets it through its bootloader, which restarts its firmware without writing anything, then attaches it again. A dongle that keeps hanging is reset at most every 2 minutes at first, then less often, up to every 30 minutes. A dongle in a firmware job or a sensor update is never probed or reset, and stock dongles aren't watched: stock firmware hasn't shown this hang, and it blinks its LED on every version request.
 
 ### 3. Capturing raw data for debugging
 To capture raw USB packet logs, increase log verbosity in `config.yaml`:

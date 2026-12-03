@@ -190,6 +190,8 @@ impl DongleEvent {
     pub const EVENT_TYPE_EXTENDED_DATA: u8 = 0xD1;
     pub const EVENT_TYPE_EXTENDED_EVENT: u8 = 0xE1;
     pub const EVENT_TYPE_EXTENDED_STATUS: u8 = 0xE3;
+    pub const EVENT_TYPE_OWS_INFO: u8 = 0xC4;
+    pub const EVENT_TYPE_OWS_DEBUG: u8 = 0xC5;
 
     /// Parses a scan event from the payload of a NOTIFY_SENSOR_SCAN (0x5320) packet.
     pub fn parse_scan(payload: &[u8]) -> Result<Self, &'static str> {
