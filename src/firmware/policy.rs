@@ -592,6 +592,9 @@ pub fn resolve_plan(
                 match (dev.current_version_u32, target.version_u32) {
                     (Some(cur), Some(tgt)) if tgt > cur => PlanStatus::UpdateAvailable,
                     (Some(cur), Some(tgt)) if tgt == cur => PlanStatus::UpToDate,
+                    // Running a newer build than the automatic catalog latest (e.g. dev/hotfix) is up to date,
+                    // not a blocked downgrade; only explicit overrides/local rules targeting an older version block.
+                    (Some(_cur), Some(_tgt)) if !target.explicit_override => PlanStatus::UpToDate,
                     (Some(cur), Some(tgt)) => {
                         blockers.push(format!(
                             "Target {} ({}) is not newer than current {} ({}): CC1310 sensor bootloader rejects downgrades or same-version OTA",
@@ -610,6 +613,8 @@ pub fn resolve_plan(
                 PlanStatus::UpdateAvailable
             } else if cur_str == target.version
                 || (dev.current_version_u32.is_some() && dev.current_version_u32 == target.version_u32)
+                || (!target.explicit_override
+                    && matches!((dev.current_version_u32, target.version_u32), (Some(cur), Some(tgt)) if cur > tgt))
             {
                 PlanStatus::UpToDate
             } else {
@@ -620,6 +625,8 @@ pub fn resolve_plan(
             let cur_str = dev.current_version.as_deref().unwrap_or("");
             if cur_str.starts_with(&target.version)
                 || (dev.current_version_u32.is_some() && dev.current_version_u32 == target.version_u32)
+                || (!target.explicit_override
+                    && matches!((dev.current_version_u32, target.version_u32), (Some(cur), Some(tgt)) if cur > tgt))
             {
                 PlanStatus::UpToDate
             } else {
@@ -918,5 +925,80 @@ mod tests {
         let plan = resolve_plan(&relay, &cat, &HashMap::new(), &OtaOverrides::default(), "stable");
         assert_eq!(plan.status, PlanStatus::UpdateAvailable);
         assert_eq!(plan.target_version.as_deref(), Some("v0.1.0"));
+    }
+
+    #[test]
+    fn newer_than_catalog_auto_is_up_to_date_not_blocked() {
+        let mut cat = Catalog::default();
+        cat.releases.insert(
+            REPO_OWS.into(),
+            vec![
+                dummy_sensor_release("v0.2.9", "stable"),
+                dummy_sensor_release("v0.2.8", "stable"),
+            ],
+        );
+
+        // Sensor running dev/hotfix v0.2.11 under Auto (latest stable) -> UpToDate, zero blockers
+        let s_newer = base_sensor("v0.2.11");
+        let p_auto = resolve_plan(&s_newer, &cat, &HashMap::new(), &OtaOverrides::default(), "stable");
+        assert_eq!(p_auto.status, PlanStatus::UpToDate);
+        assert!(p_auto.blockers.is_empty(), "unexpected blockers: {:?}", p_auto.blockers);
+
+        // Explicit device override targeting older v0.2.8 -> still Blocked by bootloader rule
+        let mut ov = OtaOverrides::default();
+        ov.devices.insert(
+            "777B42DF".into(),
+            DeviceOverride {
+                target_version: Some("v0.2.8".into()),
+                ..Default::default()
+            },
+        );
+        let p_downgrade = resolve_plan(&s_newer, &cat, &HashMap::new(), &ov, "stable");
+        assert_eq!(p_downgrade.status, PlanStatus::Blocked);
+        assert!(p_downgrade.blockers.iter().any(|b| b.contains("rejects downgrades")));
+
+        // Dongle running newer build than catalog under Auto -> UpToDate (no auto-downgrade)
+        let mut dongle_cat = Catalog::default();
+        dongle_cat.releases.insert(
+            REPO_OWS.into(),
+            vec![ReleaseEntry {
+                version: "v0.2.9".into(),
+                version_u32: OwsVersion::parse("v0.2.9").map(|v| v.0),
+                channel: "stable".into(),
+                published_at: String::new(),
+                release_url: String::new(),
+                summary: String::new(),
+                base_url: "https://example.invalid/v0.2.9".into(),
+                manifest_url: String::new(),
+                files: vec![ManifestFile {
+                    file: "ows-gateway-dongle-v0.2.9.bin".into(),
+                    device: "Dongle".into(),
+                    what: "gateway".into(),
+                    board: None,
+                    product: Some("gateway-dongle".into()),
+                    size: 40000,
+                    sha256: "0".repeat(64),
+                }],
+            }],
+        );
+        let dongle = DeviceSnapshot {
+            mac: "77A85A36".into(),
+            kind: DeviceKind::Dongle,
+            product: "gateway-dongle".into(),
+            board_id: None,
+            current_version: Some("v0.2.11".into()),
+            current_version_u32: OwsVersion::parse("v0.2.11").map(|v| v.0),
+            confirmed_ows: true,
+            slot: None,
+            probation: false,
+            battery_mv: None,
+            rssi: None,
+            gateway_mac: None,
+            gateway_version: None,
+            gateway_ota_supported: false,
+            link_authenticated: false,
+        };
+        let p_dongle = resolve_plan(&dongle, &dongle_cat, &HashMap::new(), &OtaOverrides::default(), "stable");
+        assert_eq!(p_dongle.status, PlanStatus::UpToDate);
     }
 }

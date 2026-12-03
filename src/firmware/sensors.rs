@@ -752,6 +752,41 @@ impl Firmware {
             for gw in gateways_to_wake {
                 self.ensure_gateway_worker(gw);
             }
+
+            // Self-heal leaked FLAG_OTA on idle connected gateways (e.g. after gateway disconnect mid-wave).
+            if let Some(roaming) = &self.roaming {
+                let busy_gws: HashSet<String> = {
+                    let workers = self.gateway_workers.lock().unwrap();
+                    let q = self.pending_queue.lock().unwrap();
+                    workers
+                        .keys()
+                        .cloned()
+                        .chain(q.iter().filter(|i| i.active()).map(|i| i.gateway.clone()))
+                        .collect()
+                };
+                for gw in &connected {
+                    if busy_gws.contains(gw) {
+                        continue;
+                    }
+                    if let Some(enabled) = roaming.gateway_flags_enabled(gw) {
+                        if enabled & host::FLAG_OTA != 0 {
+                            let engine = { self.engines.lock().await.get(gw).cloned() };
+                            if let Some(mut engine) = engine {
+                                let _ = engine.write_raw(&Ota::cancel()).await;
+                                let cleared = enabled & !host::FLAG_OTA;
+                                match engine.ows_set_flags(cleared).await {
+                                    Ok(f) => {
+                                        info!("Cleared stale FLAG_OTA on idle gateway {} (flags now {:08X})", gw, f.enabled);
+                                        roaming.update_gateway_flags(gw, f.enabled);
+                                        let _ = self.broadcast_tx.send(());
+                                    }
+                                    Err(e) => warn!("Clearing stale FLAG_OTA on gateway {} failed: {}", gw, e),
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -859,10 +894,13 @@ impl Firmware {
         let mut wave_finished_normally = false;
 
         let res = async {
-            engine
+            let enabled_flags = engine
                 .ows_set_flags(before.enabled | host::FLAG_OTA)
                 .await
                 .map_err(|e| format!("turning the gateway's update flag on: {}", e))?;
+            if let Some(r) = &self.roaming {
+                r.update_gateway_flags(gateway, enabled_flags.enabled);
+            }
             if let Some(j) = self.sensor_job.lock().unwrap().as_mut() {
                 if j.gateway == gateway {
                     j.target = version.clone();
@@ -1016,15 +1054,22 @@ impl Firmware {
             }
         }
 
-        // Withdraw offers & restore FLAG_OTA
+        // Withdraw offers & always clear FLAG_OTA when leaving a wave
         engine.unsubscribe_ota();
         let _ = engine.write_raw(&Ota::cancel()).await;
         if let Ok(Some(now_flags)) = engine.ows_probe(OWS_TIMEOUT).await {
-            let restored = (now_flags.enabled & !host::FLAG_OTA) | (before.enabled & host::FLAG_OTA);
+            let restored = now_flags.enabled & !host::FLAG_OTA;
             if restored != now_flags.enabled {
-                if let Err(e) = engine.ows_set_flags(restored).await {
-                    warn!("Putting the gateway's flags back failed: {}", e);
+                match engine.ows_set_flags(restored).await {
+                    Ok(f) => {
+                        if let Some(r) = &self.roaming {
+                            r.update_gateway_flags(gateway, f.enabled);
+                        }
+                    }
+                    Err(e) => warn!("Putting the gateway's flags back failed: {}", e),
                 }
+            } else if let Some(r) = &self.roaming {
+                r.update_gateway_flags(gateway, now_flags.enabled);
             }
         }
 

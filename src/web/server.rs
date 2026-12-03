@@ -1840,7 +1840,7 @@ const HTML_CONTENT: &str = concat!(r##"
             const q = sensorQueueItem(s.mac);
             if (q && ["queued", "pending_check_in", "updating", "verifying"].includes(q.state)) {
                 const pct = q.total ? ` ${Math.floor(q.done * 100 / q.total)}%` : "";
-                const txt = q.state === "updating" ? `📶 ${pct.trim() || "OTA"}` : q.state === "verifying" ? "🔍 verifying" : "⏳ OTA pending";
+                const txt = q.state === "updating" ? `🔄 ${pct.trim() ? `OTA ${pct.trim()}` : "OTA"}` : q.state === "verifying" ? "🔍 verifying" : "⏳ OTA pending";
                 return `<span class="tag border border-sky-900 bg-sky-950/30 text-sky-300">${txt}</span>`;
             }
             const plan = sensorPlan(s.mac);

@@ -858,6 +858,24 @@ impl Roaming {
         self.state.lock().unwrap().ota_pinned.remove(&sensor.to_ascii_uppercase());
     }
 
+    /// Updates the cached enabled-flags bitmask for `gateway` after an external caller
+    /// (such as the sensor OTA supervisor) toggles unmanaged flags like `FLAG_OTA`.
+    pub fn update_gateway_flags(&self, gateway: &str, enabled: u32) {
+        if let Some(g) = self.state.lock().unwrap().gateways.get_mut(&gateway.to_ascii_uppercase()) {
+            g.enabled = enabled;
+        }
+    }
+
+    /// Returns the cached enabled-flags bitmask for `gateway`, if known.
+    pub fn gateway_flags_enabled(&self, gateway: &str) -> Option<u32> {
+        self.state
+            .lock()
+            .unwrap()
+            .gateways
+            .get(&gateway.to_ascii_uppercase())
+            .map(|g| g.enabled)
+    }
+
     /// Sets the configured flags on a gateway if it does not have them (the
     /// flags this host does not manage are left as they are).
     async fn ensure_flags(&self, gateway: &str) {
