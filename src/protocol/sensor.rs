@@ -112,6 +112,7 @@ pub fn report_rssi(data: &TelemetryData) -> Option<i8> {
         | TelemetryData::Leak { rssi, .. }
         | TelemetryData::Keypad { rssi, .. } => Some(*rssi),
         TelemetryData::OwsInfo(info) => Some(info.rssi),
+        TelemetryData::OwsDebug(dbg) => Some(dbg.rssi),
         _ => None,
     }
 }
@@ -341,6 +342,13 @@ impl WyzeSensor {
                 self.rssi_dbm = info.rssi;
                 (None, None, None, None)
             }
+            TelemetryData::OwsDebug(dbg) => {
+                self.rssi_dbm = dbg.rssi;
+                if dbg.data.first() == Some(&0x01) && dbg.data.len() >= 13 {
+                    self.die_temperature_c = Some(dbg.data[11] as i8);
+                }
+                (None, None, None, None)
+            }
             _ => (None, None, None, None),
         };
 
@@ -415,7 +423,7 @@ impl WyzeSensor {
             // Common events handled by all sensor types (including Unknown that couldn't be upgraded)
             (_, TelemetryData::Heartbeat { .. } | TelemetryData::AlarmData { .. }
                | TelemetryData::Scanned { .. } | TelemetryData::Paired { .. }
-               | TelemetryData::OwsInfo(_)
+               | TelemetryData::OwsInfo(_) | TelemetryData::OwsDebug(_)
                | TelemetryData::Offline | TelemetryData::UnknownEvent(_)) => Ok(()),
             (state, other) => {
                 warn!("Sensor (MAC={}) with state {:?} received unexpected telemetry event: {:?}",
@@ -1247,6 +1255,36 @@ impl SensorManager {
             }
         }
         if success {
+            if let TelemetryData::OwsDebug(ref dbg) = event.data {
+                if dbg.data.first() == Some(&0x01) && dbg.data.len() >= 13 {
+                    let idle_mv = u16::from_be_bytes([dbg.data[1], dbg.data[2]]);
+                    let tx_min_mv = u16::from_be_bytes([dbg.data[3], dbg.data[4]]);
+                    let tx_post_mv = u16::from_be_bytes([dbg.data[5], dbg.data[6]]);
+                    let flash_min_mv = u16::from_be_bytes([dbg.data[7], dbg.data[8]]);
+                    let tx_count = u16::from_be_bytes([dbg.data[9], dbg.data[10]]);
+                    let temp_c = dbg.data[11] as i8;
+                    let flags = dbg.data[12];
+                    let delta_mv = idle_mv as i32 - tx_min_mv as i32;
+                    let ts_s = event.timestamp.duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_secs();
+                    info!(
+                        "Battery debug {}: idle={}mV tx_min={}mV tx_post={}mV delta={}mV flash_min={}mV tx_count={} temp={}C flags=0x{:02x} rssi={}",
+                        dbg.mac, idle_mv, tx_min_mv, tx_post_mv, delta_mv, flash_min_mv, tx_count, temp_c, flags, dbg.rssi
+                    );
+                    let csv_path = std::path::Path::new(&self.state_path).with_file_name("bat-debug.csv");
+                    let needs_header = !csv_path.exists();
+                    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&csv_path) {
+                        use std::io::Write;
+                        if needs_header {
+                            let _ = writeln!(f, "ts_s,mac,idle_mv,tx_min_mv,tx_post_mv,delta_mv,flash_min_mv,tx_count,temp_c,flags,rssi");
+                        }
+                        let _ = writeln!(
+                            f,
+                            "{},{},{},{},{},{},{},{},{},0x{:02x},{}",
+                            ts_s, dbg.mac, idle_mv, tx_min_mv, tx_post_mv, delta_mv, flash_min_mv, tx_count, temp_c, flags, dbg.rssi
+                        );
+                    }
+                }
+            }
             let _ = self.save_state_to_disk();
         }
         success

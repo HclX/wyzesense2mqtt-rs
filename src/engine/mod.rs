@@ -450,6 +450,34 @@ impl Engine {
                             }
                             Err(e) => warn!("Failed to parse OWS sensor info: {}", e),
                         },
+                        Some(ows::SUB_SENSOR_DEBUG) => match ows::parse_sensor_debug(bytes) {
+                            Ok(dbg) => {
+                                let evt = DongleEvent {
+                                    mac: dbg.mac.clone(),
+                                    timestamp: SystemTime::now(),
+                                    sensor_type: SensorType::Unknown(0),
+                                    event_type: 0xC5,
+                                    data: TelemetryData::OwsDebug(dbg),
+                                    dongle_mac: shared_dongle_mac.lock().unwrap().clone(),
+                                    overheard_short: None,
+                                };
+                                let _ = event_tx.send(evt).await;
+                            }
+                            Err(e) => warn!("Failed to parse OWS sensor debug: {}", e),
+                        },
+                        Some(ows::SUB_GW_BOOT) => match ows::parse_gw_boot(bytes) {
+                            Ok((src, radio_ok)) => {
+                                let gw_mac = shared_dongle_mac.lock().unwrap().clone();
+                                warn!(
+                                    "Gateway {} booted/reset: source={} ({}), radio_ok={}",
+                                    gw_mac.as_deref().unwrap_or("unknown"),
+                                    src,
+                                    ows::reset_source_name(src),
+                                    radio_ok
+                                );
+                            }
+                            Err(e) => warn!("Failed to parse OWS gw boot: {}", e),
+                        },
                         _ => {}
                     }
                 }

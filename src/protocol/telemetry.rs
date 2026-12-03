@@ -157,6 +157,8 @@ pub enum TelemetryData {
     Paired { version: u8 },
     /// OpenWyzeSense sensor identity/version report (`0x53F1` sub `0x24`).
     OwsInfo(crate::protocol::ows::SensorInfo),
+    /// OpenWyzeSense sensor debug uplink (`0x53F1` sub `0x26`, e.g. `OWS_BAT_DEBUG=1`).
+    OwsDebug(crate::protocol::ows::SensorDebug),
     Offline,
 }
 

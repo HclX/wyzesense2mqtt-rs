@@ -543,6 +543,61 @@ pub fn parse_req_sensor_info(p: &[u8]) -> Result<u8, String> {
     Ok(p[1])
 }
 
+/// Arbitrary debug payload uplink reported by an OpenWyzeSense sensor
+/// (`APP_OWS_DEBUG` `0xC5`, forwarded by the gateway as `0x53F1` sub `0x26`).
+/// Only emitted by sensors compiled with `OWS_BAT_DEBUG=1` (off by default).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SensorDebug {
+    pub timestamp_ms: u64,
+    pub mac: String,
+    pub data: Vec<u8>,
+    pub rssi: i8,
+}
+
+/// Parses `OWS_SUB_SENSOR_DEBUG` (`0x53F1` payload):
+/// `[0x26, time_be64(8), mac(8), len(1), data(len), rssi(1)]`.
+pub fn parse_sensor_debug(p: &[u8]) -> Result<SensorDebug, String> {
+    if p.len() < 19 || p[0] != SUB_SENSOR_DEBUG {
+        return Err(format!("bad sensor-debug packet (len={}, sub={:?})", p.len(), p.first()));
+    }
+    let len = p[17] as usize;
+    if len > 18 || p.len() < 19 + len {
+        return Err(format!("bad sensor-debug length {} in {} bytes", len, p.len()));
+    }
+    let timestamp_ms = u64::from_be_bytes(p[1..9].try_into().unwrap());
+    let mac = String::from_utf8(p[9..17].to_vec())
+        .map_err(|_| "non-ASCII MAC in sensor-debug".to_string())?;
+    Ok(SensorDebug {
+        timestamp_ms,
+        mac,
+        data: p[18..18 + len].to_vec(),
+        rssi: p[18 + len] as i8,
+    })
+}
+
+/// Parses `OWS_SUB_GW_BOOT`: `[0x27, reset_source(1), radio_ok(1)]`.
+pub fn parse_gw_boot(p: &[u8]) -> Result<(u8, bool), String> {
+    if p.len() < 3 || p[0] != SUB_GW_BOOT {
+        return Err(format!("bad gw-boot packet: {:02x?}", p));
+    }
+    Ok((p[1], p[2] != 0))
+}
+
+/// Human-readable CC1310 reset source name for `OWS_SUB_GW_BOOT`.
+pub fn reset_source_name(src: u8) -> &'static str {
+    match src {
+        0 => "PWR_ON",
+        1 => "PIN_RESET",
+        2 => "VDDS_LOSS",
+        3 => "VDD_LOSS",
+        4 => "VDDR_LOSS",
+        5 => "CLK_LOSS",
+        6 => "SYSRESET",
+        7 => "WARMRESET_WDT",
+        _ => "UNKNOWN",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -727,5 +782,24 @@ mod tests {
         assert_eq!(&req[1..9], b"777B42DF");
         assert!(build_req_sensor_info("short").is_err());
         assert_eq!(parse_req_sensor_info(&[SUB_REQ_SENSOR_INFO, 0]).unwrap(), 0);
+    }
+
+    #[test]
+    fn sensor_debug_and_gw_boot_parse() {
+        let mut p = vec![SUB_SENSOR_DEBUG];
+        p.extend_from_slice(&1_700_000_000_123u64.to_be_bytes());
+        p.extend_from_slice(b"778C2962");
+        let payload = [0x01u8, 0x0B, 0x0C, 0x09, 0xFE, 0x0A, 0x2D, 0x0B, 0x0C, 0x02, 0xAA, 16, 0x03];
+        p.push(payload.len() as u8);
+        p.extend_from_slice(&payload);
+        p.push((-70i8) as u8);
+        let dbg = parse_sensor_debug(&p).unwrap();
+        assert_eq!(dbg.mac, "778C2962");
+        assert_eq!(dbg.timestamp_ms, 1_700_000_000_123);
+        assert_eq!(dbg.data, payload);
+        assert_eq!(dbg.rssi, -70);
+
+        assert_eq!(parse_gw_boot(&[SUB_GW_BOOT, 7, 1]).unwrap(), (7, true));
+        assert_eq!(reset_source_name(7), "WARMRESET_WDT");
     }
 }
