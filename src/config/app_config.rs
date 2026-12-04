@@ -228,6 +228,10 @@ pub struct OwsSettings {
     /// Automated OTA catalog, pre-caching, and override settings.
     #[serde(default)]
     pub ota: OtaConfig,
+    /// Optional 16-byte (32 hex chars) secured-link network key (`K_net`) pushed
+    /// to every OpenWyzeSense gateway's RAM on connect (`OWS_SUB_NET_KEY`, `0x07`).
+    #[serde(default)]
+    pub network_key: Option<String>,
 }
 
 impl Default for OwsSettings {
@@ -238,6 +242,7 @@ impl Default for OwsSettings {
             roam_hysteresis_db: default_hysteresis_db(),
             firmware_source: None,
             ota: OtaConfig::default(),
+            network_key: None,
         }
     }
 }
@@ -247,6 +252,27 @@ impl OwsSettings {
     pub fn flags_for(&self, gateway_mac: &str) -> u32 {
         let over = self.gateways.iter().find(|(k, _)| k.eq_ignore_ascii_case(gateway_mac)).map(|(_, v)| v);
         over.map_or_else(|| self.defaults.flags(), |o| self.defaults.merged(o).flags())
+    }
+
+    /// Parses `network_key` (32 hex chars, optional `0x` prefix / whitespace) into 16 bytes.
+    pub fn parsed_network_key(&self) -> Option<[u8; 16]> {
+        let raw = self.network_key.as_deref()?.trim();
+        let hex = raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X")).unwrap_or(raw);
+        if hex.len() != 32 {
+            eprintln!("ERROR: openwyzesense.network_key must be 32 hex chars (got {}); ignoring", hex.len());
+            return None;
+        }
+        let mut out = [0u8; 16];
+        for i in 0..16 {
+            match u8::from_str_radix(&hex[2 * i..2 * i + 2], 16) {
+                Ok(b) => out[i] = b,
+                Err(_) => {
+                    eprintln!("ERROR: openwyzesense.network_key contains non-hex characters; ignoring");
+                    return None;
+                }
+            }
+        }
+        Some(out)
     }
 }
 
@@ -352,6 +378,7 @@ impl AppConfig {
             if let Some(val) = std::env::var(var).ok().and_then(|v| v.parse().ok()) { *field = Some(val); }
         }
         if let Some(val) = std::env::var("OWS_FIRMWARE_SOURCE").ok().filter(|v| !v.is_empty()) { config.openwyzesense.firmware_source = Some(val); }
+        if let Some(val) = std::env::var("OWS_NETWORK_KEY").ok().filter(|v| !v.is_empty()) { config.openwyzesense.network_key = Some(val); }
         if let Ok(val) = std::env::var("OWS_OTA_ENABLED") { config.openwyzesense.ota.enabled = val.parse().unwrap_or(config.openwyzesense.ota.enabled); }
         if let Some(val) = std::env::var("OWS_OTA_CHANNEL").ok().filter(|v| !v.is_empty()) { config.openwyzesense.ota.channel = val; }
         if let Ok(val) = std::env::var("OWS_OTA_CATALOG_URL") { config.openwyzesense.ota.catalog_url = Some(val); }

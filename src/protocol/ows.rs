@@ -12,11 +12,13 @@ pub const SUB_FLAGS: u8 = 0x01;
 pub const SUB_BUILD_INFO: u8 = 0x02;
 pub const SUB_NETWORK: u8 = 0x04;
 pub const SUB_NV: u8 = 0x06;
+pub const SUB_NET_KEY: u8 = 0x07;
 pub const SUB_OTA_OFFER: u8 = 0x10;
 pub const SUB_OTA_NEED: u8 = 0x11;
 pub const SUB_OTA_DATA: u8 = 0x12;
 pub const SUB_OTA_DONE: u8 = 0x13;
 pub const SUB_OVERHEARD: u8 = 0x20;
+pub const SUB_OVERHEARD_SEALED: u8 = 0x21;
 pub const SUB_ADDR_RANGE: u8 = 0x23;
 pub const SUB_SENSOR_INFO: u8 = 0x24;
 pub const SUB_REQ_SENSOR_INFO: u8 = 0x25;
@@ -67,6 +69,24 @@ pub fn parse_flags(p: &[u8]) -> Result<Flags, String> {
         enabled: u32::from_be_bytes([p[1], p[2], p[3], p[4]]),
         supported: u32::from_be_bytes([p[5], p[6], p[7], p[8]]),
     })
+}
+
+/// Request payload for `OWS_SUB_NET_KEY` (`0x07`): `[]` to query, or `[key(16)]` to push into RAM.
+pub fn build_net_key(key: Option<[u8; 16]>) -> Vec<u8> {
+    let mut p = Vec::with_capacity(17);
+    p.push(SUB_NET_KEY);
+    if let Some(k) = key {
+        p.extend_from_slice(&k);
+    }
+    p
+}
+
+/// Reply to `OWS_SUB_NET_KEY` (`0x07`): `[0x07, has_key(1)]`.
+pub fn parse_net_key(p: &[u8]) -> Result<bool, String> {
+    if p.len() < 2 || p[0] != SUB_NET_KEY {
+        return Err(format!("bad net_key reply: {:02x?}", p));
+    }
+    Ok(p[1] != 0)
 }
 
 /// The coordinator identity a gateway presents to sensors. Gateways sharing
