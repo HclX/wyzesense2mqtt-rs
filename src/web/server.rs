@@ -1033,9 +1033,8 @@ const HTML_CONTENT: &str = concat!(r##"
         let hexLogs = {};
         let renameTarget = null;
         let pendingRender = false;
-        // Default sort: last seen, newest first. `seen` is the age in
-        // seconds, so ascending age puts the most recently seen sensor first.
-        let sensorSort = { key: "seen", dir: "asc" };
+        // Default sort: sensor name, ascending (A-Z).
+        let sensorSort = { key: "name", dir: "asc" };
         const SORT_COLS = [
             { key: "name", label: "Sensor" },
             { key: "gateway", label: "Gateway" },
@@ -2896,7 +2895,7 @@ vm.runInContext(scriptCode, ctx);
             );
         }
 
-        // The dashboard's default sort must match: last seen, newest first.
+        // The dashboard defaults to sorting by sensor name (A-Z).
         let html = http
             .get(format!("http://{}/", addr))
             .send()
@@ -2906,8 +2905,8 @@ vm.runInContext(scriptCode, ctx);
             .await
             .unwrap();
         assert!(
-            html.contains("let sensorSort = { key: \"seen\", dir: \"asc\" }"),
-            "dashboard should default to sorting by last seen, newest first"
+            html.contains("let sensorSort = { key: \"name\", dir: \"asc\" }"),
+            "dashboard should default to sorting by name, ascending"
         );
     }
 }
