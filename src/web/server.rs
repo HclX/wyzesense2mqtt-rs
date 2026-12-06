@@ -1483,7 +1483,7 @@ const HTML_CONTENT: &str = concat!(r##"
         </div>
     </div>
 
-    <div id="ota-confirm-modal" class="modal-backdrop" onclick="if(event.target===this)closeOtaConfirm()">
+    <div id="ota-confirm-modal" class="modal-backdrop" style="z-index:60" onclick="if(event.target===this)closeOtaConfirm()">
         <div class="modal-panel wide p-5">
             <div class="flex items-center justify-between mb-2">
                 <h3 id="ota-confirm-title" class="font-bold text-base text-emerald-400">⬆️ Confirm Firmware Update</h3>
@@ -2177,16 +2177,21 @@ const HTML_CONTENT: &str = concat!(r##"
             const emac = esc(d.mac);
             const plan = fwData.plans?.relays?.[d.mac];
             const target = plan?.target_version || fwData.catalog?.relay_latest || "";
+            const gwPlan = fwData.plans?.dongles?.[d.mac];
+            const gwTarget = gwPlan?.target_version;
+            const gwUpToDate = gwPlan?.status === "up_to_date";
+            const gwBtn = gwTarget
+                ? `<div class="flex gap-2 mb-2"><button ${busy ? 'disabled' : ''} onclick="openOtaConfirm('dongle', {mac:'${emac}'})" class="flex-1 py-2.5 bg-teal-700 hover:bg-teal-600 disabled:opacity-40 text-white text-xs font-semibold rounded-lg transition">${gwUpToDate ? `Reinstall CC1310 ${esc(gwTarget)}…` : `Update CC1310 to ${esc(gwTarget)}…`}</button></div>`
+                : "";
             const upToDate = plan?.status === "up_to_date";
             const label = target ? (upToDate ? `Reinstall relay ${esc(target)}…` : `Update relay to ${esc(target)}…`) : "Update relay…";
             return `<div class="mt-4 border-t border-slate-800/60 pt-3">
                 <div class="flex items-center justify-between gap-2 mb-1.5 flex-wrap">
-                    <div class="text-[10px] uppercase tracking-wide text-slate-600">🔧 Relay firmware</div>
+                    <div class="text-[10px] uppercase tracking-wide text-slate-600">🔧 Relay &amp; CC1310 firmware</div>
                     ${plan ? `<span class="text-[11px] text-slate-500">${esc(plan.rule_source)}</span>` : ""}
                 </div>
-                <p class="text-xs text-slate-500 mb-2 break-words">${esc(r.name || "")}: <span class="text-slate-300">${esc(r.chip || "")} · ${esc(r.build || "")}</span>.
-                    The relay restarts into the new firmware and updates its contact board's radio, then reconnects (about a minute).
-                    A build that can't rejoin Wi-Fi rolls back by itself.</p>
+                <p class="text-xs text-slate-500 mb-2 break-words">${esc(r.name || "")}: <span class="text-slate-300">${esc(r.chip || "")} · ${esc(r.build || "")}</span>${d.openwyzesense?.version ? ` · CC1310 <span class="text-slate-300">${esc(d.openwyzesense.version)}</span>` : ""}.</p>
+                ${gwBtn}
                 ${r.product ? `<div class="flex gap-2"><button ${busy || !target ? 'disabled' : ''} onclick="openOtaConfirm('relay', {mac:'${emac}', auth:${r.auth ? 'true' : 'false'}})" class="flex-1 py-2.5 bg-emerald-700 hover:bg-emerald-600 disabled:opacity-40 text-white text-xs font-semibold rounded-lg transition">${label}</button><button onclick="openOtaManager('overrides', '${emac}')" class="py-2.5 px-3 bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold rounded-lg border border-slate-700 transition">Override</button></div>`
                     : `<p class="text-xs text-amber-400">No relay firmware for a ${esc(r.chip || "unknown")}.</p>`}
             </div>`;
@@ -2534,6 +2539,7 @@ const HTML_CONTENT: &str = concat!(r##"
                 return;
             }
             otaConfirmCtx = {kind, opts: opts || {}, plans};
+            closeOtaManager();
             const titleEl = document.getElementById("ota-confirm-title");
             const bodyEl = document.getElementById("ota-confirm-body");
             const actEl = document.getElementById("ota-confirm-actions");
@@ -2594,8 +2600,12 @@ const HTML_CONTENT: &str = concat!(r##"
                     ? `<div class="rounded-xl border border-slate-800 bg-slate-900/50 px-3 py-2 text-[11px] text-slate-400">
                         The relay uploads the image, reboots (~1 min), syncs its contact-board radio, and automatically rolls back if it cannot rejoin Wi-Fi.
                     </div>${opts?.auth ? `<div><label class="block text-[10px] uppercase tracking-wide text-slate-500 mb-1">Relay admin password (not stored)</label><input id="ota-confirm-relay-pw" type="password" placeholder="Leave blank to try bridge auth token" class="w-full bg-slate-950 border border-slate-800 text-sm rounded-xl px-3 py-2 focus:outline-none focus:border-teal-500"></div>` : ""}`
+                    : (plans[0]?.product === "gateway-contact-v1")
+                    ? `<div class="rounded-xl border border-slate-800 bg-slate-900/50 px-3 py-2 text-[11px] text-slate-400">
+                        Streams the new CC1310 gateway firmware through the relay (with <code class="text-slate-300">keep=1</code> so startup auto-sync will not overwrite it), preserving paired sensors and MAC.
+                    </div>`
                     : `<div class="rounded-xl border border-slate-800 bg-slate-900/50 px-3 py-2 text-[11px] text-slate-400">
-                        Step 1 backs up the full dongle flash and previews which sensors carry over before writing anything to the chip.
+                        Automatically backs up the full dongle flash, flashes the new firmware, and restores your paired sensors with no further confirmation needed.
                     </div>`;
 
             bodyEl.innerHTML = `<div class="space-y-2 max-h-[42vh] overflow-y-auto pr-0.5">${rowsHtml}</div>${warnHtml}${howHtml}`;

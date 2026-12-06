@@ -605,6 +605,14 @@ impl Firmware {
             let plan = policy::resolve_plan(&snap, &catalog, &local_artifacts, &overrides, &channel);
             dongles.insert(mac.clone(), plan);
         }
+        // Also resolve gateway-contact-v1 CC1310 updates for bridged OWS relays (flashed via POST /contact/flash?keep=1)
+        for (mac, _) in &bridged {
+            let snap = self.dongle_snapshot(mac);
+            if snap.confirmed_ows {
+                let plan = policy::resolve_plan(&snap, &catalog, &local_artifacts, &overrides, &channel);
+                dongles.insert(mac.clone(), plan);
+            }
+        }
 
         let mut relays = HashMap::new();
         for (mac, info) in &relay_infos {
@@ -673,11 +681,22 @@ impl Firmware {
         let gw = self.roaming.as_ref().and_then(|r| r.gateway_json(mac));
         let cur_ver = gw.as_ref().and_then(|g| g["version"].as_str().map(str::to_string));
         let cur_u32 = cur_ver.as_deref().and_then(OwsVersion::parse).map(|v| v.0);
+        let product = gw
+            .as_ref()
+            .and_then(|g| g["build"]["product"].as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(PRODUCT)
+            .to_string();
+        let board_id = if product == "gateway-contact-v1" {
+            crate::protocol::ows::board_id_of("wyze_contact_v1")
+        } else {
+            crate::protocol::ows::board_id_of("wyze_dongle")
+        };
         DeviceSnapshot {
             mac: mac.to_string(),
             kind: DeviceKind::Dongle,
-            product: PRODUCT.to_string(),
-            board_id: Some(crate::protocol::ows::board_id_of("wyze_dongle")),
+            product,
+            board_id: Some(board_id),
             current_version: cur_ver.or_else(|| Some("stock".into())),
             current_version_u32: cur_u32,
             confirmed_ows: gw.is_some(),
@@ -1037,15 +1056,14 @@ impl Firmware {
             let map = self.engines.lock().await;
             let engine = map.get(mac).ok_or_else(|| format!("dongle {} is not connected", mac))?;
             match (kind, engine.transport_label.as_str()) {
-                (JobKind::Relay, "bridge") => {
+                (JobKind::Relay | JobKind::Install, "bridge") => {
                     engine.remote_addr.clone().ok_or("the relay's address is unknown")?
                 }
                 (JobKind::Relay, _) => return Err("only a bridged relay updates over Wi-Fi".into()),
                 (_, "local") => engine.device_path.clone().ok_or("the dongle has no device path")?,
                 _ => {
                     return Err(
-                        "only local USB dongles can be flashed here; a relay is updated with its own firmware"
-                            .into(),
+                        "only local USB dongles can be restored here".into(),
                     )
                 }
             }
@@ -1094,22 +1112,22 @@ impl Firmware {
     }
 
     /// Same as [`Firmware::start_install`], validating `expected_plan_hash` when provided.
+    /// When `expected_plan_hash` is provided (from the UI confirmation dialog), automatically proceeds
+    /// from backup straight into flashing without pausing for a redundant third confirmation.
     pub async fn start_install_confirmed(
         self: &Arc<Self>,
         mac: &str,
         expected_plan_hash: Option<&str>,
     ) -> Result<Job, String> {
         let mac = mac.to_ascii_uppercase();
-        // Validate dongle connection & transport before resolving the release plan.
-        {
+        let is_bridge = {
             let map = self.engines.lock().await;
             let engine = map.get(&mac).ok_or_else(|| format!("dongle {} is not connected", mac))?;
-            if engine.transport_label != "local" {
-                return Err(
-                    "only local USB dongles can be flashed here; a relay is updated with its own firmware".into(),
-                );
+            if engine.transport_label != "local" && engine.transport_label != "bridge" {
+                return Err(format!("unsupported gateway transport {:?}", engine.transport_label));
             }
-        }
+            engine.transport_label == "bridge"
+        };
         let plan = self.plan_for_dongle(&mac).await?;
         if let Some(want) = expected_plan_hash {
             if plan.plan_hash != want {
@@ -1124,20 +1142,28 @@ impl Firmware {
             j.target = plan.target_version.clone();
             j.rule_source = Some(plan.rule_source.clone());
         });
+        let auto_confirm = expected_plan_hash.is_some();
         let me = Arc::clone(self);
         let task = job.clone();
         tokio::spawn(async move {
-            if let Err(e) = me.prepare(&task, &plan).await {
+            let res = if is_bridge {
+                me.run_bridged_contact_update(&task, &plan).await
+            } else {
+                me.prepare(&task, &plan, auto_confirm).await
+            };
+            if let Err(e) = res {
                 me.fail(e);
             }
         });
         Ok(self.job().unwrap_or(job))
     }
 
-    async fn prepare(&self, job: &Job, plan: &UpgradePlan) -> Result<(), String> {
+    async fn prepare(&self, job: &Job, plan: &UpgradePlan, auto_confirm: bool) -> Result<(), String> {
         let release = self.fetch_dongle_release(plan).await?;
         self.update(|j| j.target = Some(release.version.clone()));
-        *self.release.lock().unwrap() = Some(release);
+        if !auto_confirm {
+            *self.release.lock().unwrap() = Some(release.clone());
+        }
 
         self.update(|j| j.step = Step::Backup);
         let reservation = self.local.reserve(&job.device_path, RESERVE_TIMEOUT).await?;
@@ -1169,10 +1195,10 @@ impl Firmware {
 
         let doc = nv::export(backup.nv_page());
         self.update(|j| {
-            j.step = Step::Review;
+            j.step = if auto_confirm { Step::Flash } else { Step::Review };
             j.phase = None;
             j.current = Some(current);
-            j.backup = Some(dir_name);
+            j.backup = Some(dir_name.clone());
             j.carried = Some(Carried {
                 sensors: doc.sensors.iter().map(|s| s.mac.clone()).collect(),
                 network: doc.network.is_some(),
@@ -1180,6 +1206,10 @@ impl Firmware {
             });
             j.dropped = doc.dropped.clone();
         });
+        if auto_confirm {
+            let updated_job = self.job().unwrap_or_else(|| job.clone());
+            return self.write(&updated_job, Some(release)).await;
+        }
         Ok(())
     }
 
