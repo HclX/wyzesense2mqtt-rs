@@ -364,7 +364,11 @@ impl Engine {
         match (cmd, pkt.payload_bytes().and_then(|b| b.first())) {
             (
                 ows::CMD_OWS_RESPONSE,
-                Some(&(ows::SUB_OVERHEARD | ows::SUB_SENSOR_INFO | ows::SUB_SENSOR_DEBUG | ows::SUB_GW_BOOT)),
+                Some(&(ows::SUB_OVERHEARD
+                    | ows::SUB_SENSOR_INFO
+                    | ows::SUB_SENSOR_DEBUG
+                    | ows::SUB_GW_BOOT
+                    | ows::SUB_SENSOR_CMD_RSP)),
             ) => None,
             (ows::CMD_OWS_RESPONSE, Some(&sub)) => Some(ows::response_key(sub)),
             _ => Some(cmd),
@@ -576,6 +580,32 @@ impl Engine {
                                 );
                             }
                             Err(e) => warn!("Failed to parse OWS gw boot: {}", e),
+                        },
+                        Some(ows::SUB_SENSOR_CMD_RSP) => match ows::parse_sensor_cmd_rsp(bytes) {
+                            Ok(rsp) => {
+                                let gw_mac = shared_dongle_mac.lock().unwrap().clone();
+                                info!(
+                                    "OWS sensor cmd rsp (0x29) from {} via {}: seq={} op=0x{:02X} status={} len={} rssi={}dBm",
+                                    rsp.mac,
+                                    gw_mac.as_deref().unwrap_or("unknown"),
+                                    rsp.seq,
+                                    rsp.op,
+                                    rsp.status,
+                                    rsp.data.len(),
+                                    rsp.rssi,
+                                );
+                                let evt = DongleEvent {
+                                    mac: rsp.mac.clone(),
+                                    timestamp: SystemTime::now(),
+                                    sensor_type: SensorType::Unknown(0),
+                                    event_type: DongleEvent::EVENT_TYPE_OWS_CMD_ACK,
+                                    data: TelemetryData::OwsCmdRsp(rsp),
+                                    dongle_mac: gw_mac,
+                                    overheard_short: None,
+                                };
+                                let _ = event_tx.send(evt).await;
+                            }
+                            Err(e) => warn!("Failed to parse OWS sensor cmd rsp: {}", e),
                         },
                         _ => {}
                     }
@@ -985,6 +1015,32 @@ impl Engine {
             "OWS request sensor info (0x25) for {} via {}: status=0x{:02X} ({})",
             mac.to_ascii_uppercase(),
             self.dongle_mac.as_deref().unwrap_or("unknown"),
+            status,
+            if status == ows::STATUS_OK { "queued" } else { "refused" }
+        );
+        Ok(status == ows::STATUS_OK)
+    }
+
+    /// Queues a generic `APP_OWS_CMD` (`0xC6`) downlink for `mac` via `OWS_SUB_SENSOR_CMD` (`0x28`).
+    pub async fn ows_send_sensor_cmd(
+        &mut self,
+        mac: &str,
+        seq: u8,
+        op: u8,
+        flags: u8,
+        data: &[u8],
+    ) -> Result<bool> {
+        let payload = ows::build_sensor_cmd(mac, seq, op, flags, data)
+            .map_err(|e| Error::new(ErrorKind::InvalidInput, e))?;
+        let p = self.ows_command(payload, OWS_TIMEOUT).await?;
+        let status = ows::parse_sensor_cmd_ack(&p).map_err(|e| Error::new(ErrorKind::InvalidData, e))?;
+        info!(
+            "OWS sensor cmd (0x28) for {} via {}: seq={} op=0x{:02X} len={} status=0x{:02X} ({})",
+            mac.to_ascii_uppercase(),
+            self.dongle_mac.as_deref().unwrap_or("unknown"),
+            seq,
+            op,
+            data.len(),
             status,
             if status == ows::STATUS_OK { "queued" } else { "refused" }
         );
