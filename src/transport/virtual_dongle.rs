@@ -295,6 +295,16 @@ impl VirtualDongle {
         self.transport.enqueue_read(&Packet::new_async((ows::CMD_OWS_RESPONSE & 0xFF) as u8, p).to_bytes());
     }
 
+    /// A sensor reports how its update ended with optional 2-byte big-endian detail (e.g. battery_mv for status 5).
+    pub fn inject_ota_done_detail(&self, mac: &str, status: u8, detail: u16) {
+        let mut p = vec![ows::SUB_OTA_DONE];
+        p.extend_from_slice(mac.as_bytes());
+        p.push(status);
+        p.extend_from_slice(&[0; 4]);
+        p.extend_from_slice(&detail.to_be_bytes());
+        self.transport.enqueue_read(&Packet::new_async((ows::CMD_OWS_RESPONSE & 0xFF) as u8, p).to_bytes());
+    }
+
     /// Inject the gateway's own report (`0x5319`) with an event counter.
     pub fn inject_report(&self, mac: &str, sensor_type: SensorType, state: u8, seq: u16, rssi: u8) {
         let payload = self.report_payload(mac, sensor_type, state, seq, rssi);

@@ -184,6 +184,11 @@ pub struct Firmware {
     ota_enabled: bool,
     check_interval: Duration,
     pending_timeout: Duration,
+    transfer_stall_timeout: Duration,
+    retry_cooldown_battery_secs: u64,
+    retry_cooldown_rf_secs: u64,
+    retry_cooldown_crc_secs: u64,
+    supervisor_tick: Duration,
     /// Whether sensor OTA runs the asynchronous post-reboot `0x25` verification step.
     verify_after_ota: bool,
     opener: Opener,
@@ -283,6 +288,11 @@ impl Firmware {
             ota_enabled: true,
             check_interval: Duration::from_secs(6 * 3600),
             pending_timeout: Duration::from_secs(48 * 3600),
+            transfer_stall_timeout: Duration::from_secs(60),
+            retry_cooldown_battery_secs: 900,
+            retry_cooldown_rf_secs: 300,
+            retry_cooldown_crc_secs: 60,
+            supervisor_tick: Duration::from_secs(5),
             verify_after_ota: false,
             opener: default_opener(),
             job: Arc::new(Mutex::new(None)),
@@ -329,6 +339,24 @@ impl Firmware {
     pub fn with_verify_after_ota(self: Arc<Self>, verify: bool) -> Arc<Self> {
         let mut me = Arc::try_unwrap(self).ok().expect("with_verify_after_ota before the firmware is shared");
         me.verify_after_ota = verify;
+        Arc::new(me)
+    }
+
+    /// For tests: override stall timeout, retry cooldown base durations, and supervisor tick.
+    pub fn with_retry_timings(
+        self: Arc<Self>,
+        stall_timeout: Duration,
+        battery_secs: u64,
+        rf_secs: u64,
+        crc_secs: u64,
+        supervisor_tick: Duration,
+    ) -> Arc<Self> {
+        let mut me = Arc::try_unwrap(self).ok().expect("with_retry_timings before the firmware is shared");
+        me.transfer_stall_timeout = stall_timeout;
+        me.retry_cooldown_battery_secs = battery_secs;
+        me.retry_cooldown_rf_secs = rf_secs;
+        me.retry_cooldown_crc_secs = crc_secs;
+        me.supervisor_tick = supervisor_tick;
         Arc::new(me)
     }
 
