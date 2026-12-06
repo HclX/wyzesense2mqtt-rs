@@ -994,6 +994,17 @@ impl Firmware {
                     wave_finished_normally = true;
                     break;
                 }
+                // Detect mid-wave gateway restart wiping RAM-staged offers & FLAG_OTA (#90):
+                // roaming restores flags without FLAG_OTA; break out so the worker re-enables FLAG_OTA & re-stages.
+                if let Some(enabled) = self.roaming.as_ref().and_then(|r| r.gateway_flags_enabled(gateway)) {
+                    if enabled & host::FLAG_OTA == 0 {
+                        warn!(
+                            "Gateway {} lost FLAG_OTA mid-wave (flags now {:08X}; restarted?); re-staging remaining sensors",
+                            gateway, enabled
+                        );
+                        break;
+                    }
+                }
                 // Detect mid-transfer stalls (#83): Updating with no block requests for transfer_stall_timeout
                 let now_inst = Instant::now();
                 let newly_stalled: Vec<String> = last_progress
