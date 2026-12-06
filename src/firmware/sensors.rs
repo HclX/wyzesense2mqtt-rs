@@ -477,7 +477,10 @@ impl Firmware {
                 list.join(", ")
             ));
         }
-        if !matches!(board, "contact-v1" | "motion-v1" | "launchpad") {
+        if !matches!(
+            board,
+            "contact-v1" | "motion-v1" | "leak-v2" | "climate-v2" | "launchpad"
+        ) {
             return Err(format!("no sensor firmware for board {}", board));
         }
         if macs.is_empty() {
