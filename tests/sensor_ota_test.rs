@@ -460,7 +460,12 @@ async fn battery_defer_enters_cooldown_with_mv_and_resumes_after_cooldown() {
     assert!(cd.message.as_deref().unwrap().contains("1.97 V"), "{:?}", cd.message);
 
     // While cooling down, FLAG_OTA must be cleared so other waves aren't blocked
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    for _ in 0..40 {
+        if c.gw.ows().flags & ows::FLAG_OTA == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
     assert_eq!(c.gw.ows().flags & ows::FLAG_OTA, 0);
 
     // After 1s cooldown, supervisor re-queues and re-stages the same target version
