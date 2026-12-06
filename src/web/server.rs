@@ -1707,7 +1707,7 @@ const HTML_CONTENT: &str = concat!(r##"
             const emac = esc(s.mac);
             const q = sensorQueueItem(s.mac);
             if (q) {
-                const active = ["queued", "pending_check_in", "updating"].includes(q.state);
+                const active = ["queued", "pending_check_in", "updating", "cooling_down"].includes(q.state);
                 const verifying = q.state === "verifying";
                 const pct = q.total ? Math.floor(q.done * 100 / q.total) : null;
                 const barPct = ["done", "verified", "verifying"].includes(q.state) ? 100 : (pct ?? 0);
@@ -1716,7 +1716,8 @@ const HTML_CONTENT: &str = concat!(r##"
                     pending_check_in: q.legacy_button_hint
                         ? "Staged — legacy firmware: short-press button (< 1 s) once to start"
                         : "Staged — will start on next sensor check-in (or short-press button to start now)",
-                    updating: "Transferring firmware",
+                    updating: q.resumed_offset ? `Resuming firmware transfer (from ${Math.floor(q.resumed_offset / 1024)} KB)` : "Transferring firmware",
+                    cooling_down: `Cooling down (retry ${q.retry_count || 1}/4)`,
                     verifying: "Rebooting into new slot — waiting for confirmation…",
                     done: "Transfer completed",
                     verified: "Verified",
@@ -1729,6 +1730,7 @@ const HTML_CONTENT: &str = concat!(r##"
                 const color = {
                     pending_check_in: "text-teal-300 font-semibold",
                     updating: "text-emerald-300 font-semibold",
+                    cooling_down: "text-amber-300 font-semibold",
                     verifying: "text-sky-300 font-semibold",
                     done: "text-emerald-400",
                     verified: "text-emerald-400 font-semibold",
@@ -1908,7 +1910,7 @@ const HTML_CONTENT: &str = concat!(r##"
 
         function updateBadge(s, d) {
             const q = sensorQueueItem(s.mac);
-            if (q && ["queued", "pending_check_in", "updating", "verifying"].includes(q.state)) {
+            if (q && ["queued", "pending_check_in", "updating", "cooling_down", "verifying"].includes(q.state)) {
                 const pct = q.total ? ` ${Math.floor(q.done * 100 / q.total)}%` : "";
                 const txt = q.state === "updating" ? `🔄 ${pct.trim() ? `OTA ${pct.trim()}` : "OTA"}` : q.state === "verifying" ? "🔍 verifying" : "⏳ OTA pending";
                 return `<span class="tag border border-sky-900 bg-sky-950/30 text-sky-300">${txt}</span>`;
@@ -2665,7 +2667,7 @@ const HTML_CONTENT: &str = concat!(r##"
                 const dPlans = Object.values(fwData.plans?.dongles || {}).filter(p => p.status === "update_available");
                 const rPlans = Object.values(fwData.plans?.relays || {}).filter(p => p.status === "update_available");
                 const sPlans = Object.values(fwData.plans?.sensors || {}).filter(p => p.status === "update_available");
-                const activeSet = new Set((fwData.sensor_queue || []).filter(q => ["queued","pending_check_in","updating","verifying"].includes(q.state)).map(q => q.mac));
+                const activeSet = new Set((fwData.sensor_queue || []).filter(q => ["queued","pending_check_in","updating","cooling_down","verifying"].includes(q.state)).map(q => q.mac));
                 const availSensors = sPlans.filter(p => !activeSet.has(p.mac));
 
                 let html = "";
@@ -2718,7 +2720,7 @@ const HTML_CONTENT: &str = concat!(r##"
                 body.innerHTML = html;
             } else if (otaManagerTab === "queue") {
                 const q = fwData.sensor_queue || [];
-                const activeCount = q.filter(i => ["queued","pending_check_in","updating"].includes(i.state)).length;
+                const activeCount = q.filter(i => ["queued","pending_check_in","updating","cooling_down"].includes(i.state)).length;
                 const hist = fwData.history || [];
                 body.innerHTML = `<div class="space-y-3">
                     <div class="flex items-center justify-between">
@@ -2727,10 +2729,10 @@ const HTML_CONTENT: &str = concat!(r##"
                     </div>
                     ${q.length ? q.map(i => `<div class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-800 bg-slate-950/60 px-3 py-2 text-xs">
                         <div class="min-w-0">
-                            <div class="font-semibold text-slate-200">${esc(sensorName(i.mac))} <span class="font-mono text-slate-500">${esc(i.mac)}</span> · ${esc(i.target_version)}</div>
-                            <div class="text-slate-400">${esc(i.state)}${i.total ? ` (${Math.floor(i.done*100/i.total)}%)` : ""} · gw ${esc(dongleName(i.gateway))}${i.message ? ` · ${esc(i.message)}` : ""}</div>
+                            <div class="font-semibold text-slate-200">${esc(sensorName(i.mac))} <span class="font-mono text-slate-500">${esc(i.mac)}</span> · ${esc(i.target_version)}${i.retry_count ? ` <span class="text-amber-400">(retry ${i.retry_count}/4)</span>` : ""}</div>
+                            <div class="text-slate-400">${esc(i.state)}${i.total ? ` (${Math.floor(i.done*100/i.total)}%)` : ""}${i.resumed_offset ? ` · resumed @ ${i.resumed_offset}B` : ""} · gw ${esc(dongleName(i.gateway))}${i.message ? ` · ${esc(i.message)}` : ""}</div>
                         </div>
-                        ${["queued","pending_check_in","updating"].includes(i.state) ? `<button onclick="fwCancelSensor('${esc(i.mac)}')" class="py-1 px-2.5 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-lg border border-slate-700">Cancel</button>` : ""}
+                        ${["queued","pending_check_in","updating","cooling_down"].includes(i.state) ? `<button onclick="fwCancelSensor('${esc(i.mac)}')" class="py-1 px-2.5 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-lg border border-slate-700">Cancel</button>` : ""}
                     </div>`).join("") : `<div class="text-xs text-slate-500 italic">No sensor updates in queue.</div>`}
                     <div class="text-[10px] uppercase tracking-wide text-slate-500 pt-2 border-t border-slate-800">Recent OTA History (${hist.length})</div>
                     ${hist.length ? `<div class="space-y-1.5 max-h-60 overflow-y-auto">${hist.slice(0, 30).map(h => `<div class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-800/70 bg-slate-950/40 px-3 py-1.5 text-[11px]">

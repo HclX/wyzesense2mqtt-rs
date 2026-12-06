@@ -67,6 +67,10 @@ impl Drop for Ctx {
 }
 
 async fn ctx(tag: &str, ours: bool) -> Ctx {
+    ctx_ex(tag, ours, None).await
+}
+
+async fn ctx_ex(tag: &str, ours: bool, fast_stall: Option<Duration>) -> Ctx {
     let id = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
     let dir = std::env::temp_dir().join(format!("w2m_sota_{}_{}", tag, id));
     std::fs::create_dir_all(&dir).unwrap();
@@ -107,8 +111,12 @@ async fn ctx(tag: &str, ours: bool) -> Ctx {
     roaming.gateway_connected(GW).await;
 
     let local = LocalDongles::new(Arc::clone(&engines), Arc::clone(&sm), event_tx, status_tx, broadcast_tx.clone());
-    let firmware =
+    let mut firmware =
         Firmware::new(local, engines, Some(roaming), broadcast_tx, &dir.join("state"), Some(source.to_string_lossy().to_string()));
+    if let Some(stall) = fast_stall {
+        firmware = firmware.with_retry_timings(stall, 1, 1, 1, Duration::from_millis(100));
+        firmware.spawn_background();
+    }
     Ctx { firmware, sm, gw, image_a: a, dir, _exit: exit }
 }
 
@@ -405,4 +413,100 @@ async fn launchpad_sensor_identified_by_board_id_and_updated_via_local_artifact(
     assert_eq!(plan.product, "sensor-launchpad");
     assert_eq!(plan.status, PlanStatus::UpdateAvailable);
     assert_eq!(plan.target_version.as_deref(), Some("v0.2.9"));
+}
+
+async fn ctx_fast(tag: &str, stall: Duration) -> Ctx {
+    ctx_ex(tag, true, Some(stall)).await
+}
+
+async fn wait_queue(
+    f: &Firmware,
+    what: &str,
+    cond: impl Fn(&wyzesense2mqtt_rs::firmware::PendingSensorOta) -> bool,
+) -> wyzesense2mqtt_rs::firmware::PendingSensorOta {
+    for _ in 0..200 {
+        if let Some(q) = f.pending_sensor_queue().into_iter().find(|i| i.mac == S) {
+            if cond(&q) {
+                return q;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("timed out waiting for {}: {:?}", what, f.pending_sensor_queue());
+}
+
+#[tokio::test]
+async fn battery_defer_enters_cooldown_with_mv_and_resumes_after_cooldown() {
+    let c = ctx_fast("bat_defer", Duration::from_secs(60)).await;
+    c.firmware.start_sensor_update(GW, vec![S.into()], "contact-v1").await.unwrap();
+    wait_queue(&c.firmware, "first offer", |q| q.state == SensorState::PendingCheckIn).await;
+
+    c.gw.inject_ota_need(S, 0, 0, 80);
+    wait_queue(&c.firmware, "updating", |q| q.state == SensorState::Updating).await;
+
+    // Sensor defers with status 5 (OTA_DEFERRED_BATTERY) and 1968 mV detail
+    c.gw.inject_ota_done_detail(S, 5, 1968);
+    let cd = wait_queue(&c.firmware, "cooling down", |q| q.state == SensorState::CoolingDown).await;
+    assert_eq!(cd.retry_count, 1);
+    assert_eq!(cd.last_outcome.as_deref(), Some("deferred_battery"));
+    assert_eq!(cd.last_detail_mv, Some(1968));
+    assert!(cd.message.as_deref().unwrap().contains("1.97 V"), "{:?}", cd.message);
+
+    // While cooling down, FLAG_OTA must be cleared so other waves aren't blocked
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(c.gw.ows().flags & ows::FLAG_OTA, 0);
+
+    // After 1s cooldown, supervisor re-queues and re-stages the same target version
+    wait_queue(&c.firmware, "re-staged", |q| q.state == SensorState::PendingCheckIn).await;
+
+    // Sensor resumes at non-zero offset (e.g. 512 inside our 1256 B test image)
+    c.gw.inject_ota_need(S, 0, 512, 80);
+    let res = wait_queue(&c.firmware, "resumed updating", |q| q.state == SensorState::Updating).await;
+    assert_eq!(res.resumed_offset, Some(512));
+
+    c.gw.inject_ota_done(S, 0);
+    let done = wait_queue(&c.firmware, "done", |q| q.state == SensorState::Done).await;
+    assert_eq!(done.retry_count, 1);
+}
+
+#[tokio::test]
+async fn flash_failure_does_not_auto_retry_and_bad_crc_retries_once() {
+    // Status 4 (flash write failure): terminal Failed immediately, no cooldown
+    let c = ctx_fast("flash_fail", Duration::from_secs(60)).await;
+    c.firmware.start_sensor_update(GW, vec![S.into()], "contact-v1").await.unwrap();
+    wait_queue(&c.firmware, "offer", |q| q.state == SensorState::PendingCheckIn).await;
+    c.gw.inject_ota_done(S, 4);
+    let failed = wait_queue(&c.firmware, "flash failed", |q| q.state == SensorState::Failed).await;
+    assert_eq!(failed.retry_count, 0);
+    assert_eq!(failed.last_outcome.as_deref(), Some("flash_failed"));
+
+    // Status 1 (bad CRC): retried at most once
+    let c2 = ctx_fast("bad_crc", Duration::from_secs(60)).await;
+    c2.firmware.start_sensor_update(GW, vec![S.into()], "contact-v1").await.unwrap();
+    wait_queue(&c2.firmware, "offer 1", |q| q.state == SensorState::PendingCheckIn).await;
+    c2.gw.inject_ota_done(S, 1);
+    let cd = wait_queue(&c2.firmware, "crc cooldown", |q| q.state == SensorState::CoolingDown).await;
+    assert_eq!(cd.retry_count, 1);
+    assert!(cd.bad_crc_retried);
+    wait_queue(&c2.firmware, "offer 2", |q| q.state == SensorState::PendingCheckIn).await;
+    c2.gw.inject_ota_done(S, 1);
+    let f2 = wait_queue(&c2.firmware, "crc terminal fail", |q| q.state == SensorState::Failed).await;
+    assert_eq!(f2.retry_count, 1);
+}
+
+#[tokio::test]
+async fn mid_transfer_stall_triggers_cooldown_and_clears_flag_ota() {
+    let c = ctx_fast("stall", Duration::from_millis(300)).await;
+    c.firmware.start_sensor_update(GW, vec![S.into()], "contact-v1").await.unwrap();
+    wait_queue(&c.firmware, "offer", |q| q.state == SensorState::PendingCheckIn).await;
+
+    // Sensor requests one block then disappears (OTA_DONE lost)
+    c.gw.inject_ota_need(S, 0, 0, 80);
+    wait_queue(&c.firmware, "updating", |q| q.state == SensorState::Updating).await;
+
+    let cd = wait_queue(&c.firmware, "stalled -> cooling down", |q| q.state == SensorState::CoolingDown).await;
+    assert_eq!(cd.retry_count, 1);
+    assert_eq!(cd.last_outcome.as_deref(), Some("stalled"));
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(c.gw.ows().flags & ows::FLAG_OTA, 0);
 }
