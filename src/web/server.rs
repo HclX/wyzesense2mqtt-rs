@@ -2805,6 +2805,8 @@ const HTML_CONTENT: &str = concat!(r##"
                             <select id="loc-product" onchange="toggleLocalUploadFields()" class="bg-slate-900 border border-slate-800 rounded-lg px-2.5 py-2">
                                 <option value="sensor-contact-v1">sensor-contact-v1 (Slot A + B)</option>
                                 <option value="sensor-motion-v1">sensor-motion-v1 (Slot A + B)</option>
+                                <option value="sensor-leak-v2">sensor-leak-v2 (Slot A + B)</option>
+                                <option value="sensor-climate-v2">sensor-climate-v2 (Slot A + B)</option>
                                 <option value="sensor-launchpad">sensor-launchpad (Slot A + B)</option>
                                 <option value="gateway-dongle">gateway-dongle (.bin)</option>
                                 <option value="relay-esp32s3-ota">relay-esp32s3-ota (.bin)</option>

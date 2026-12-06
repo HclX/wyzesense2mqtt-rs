@@ -361,6 +361,18 @@ pub const KNOWN_BOARDS: &[BoardSpec] = &[
         product: "sensor-motion-v1",
     },
     BoardSpec {
+        firmware_name: "Wyze Sense v2 leak",
+        slug: "wyze_leak",
+        short_name: Some("leak-v2"),
+        product: "sensor-leak-v2",
+    },
+    BoardSpec {
+        firmware_name: "Wyze Sense v2 climate",
+        slug: "wyze_climate",
+        short_name: Some("climate-v2"),
+        product: "sensor-climate-v2",
+    },
+    BoardSpec {
         firmware_name: "LAUNCHXL-CC1310",
         slug: "launchxl_cc1310",
         short_name: Some("launchpad"),
@@ -754,6 +766,22 @@ mod tests {
         assert_eq!(board_id_of("Wyze Sense v1 motion"), 0xC961_98DA);
         assert_eq!(board_id_of("wyze_motion_v1"), 0xC961_98DA);
         assert_eq!(board_name_of(0xC961_98DA), Some("wyze_motion_v1"));
+
+        assert_eq!(board_id_of("Wyze Sense v2 leak"), 0xEA5F_8330);
+        assert_eq!(board_id_of("wyze_leak"), 0xEA5F_8330);
+        assert_eq!(board_id_of("leak-v2"), 0xEA5F_8330);
+        assert_eq!(board_id_of("sensor-leak-v2"), 0xEA5F_8330);
+        assert_eq!(board_name_of(0xEA5F_8330), Some("wyze_leak"));
+        assert_eq!(product_of_board_id(0xEA5F_8330), Some("sensor-leak-v2"));
+        assert_eq!(short_board_name("wyze_leak"), Some("leak-v2"));
+
+        let climate_id = board_id_of("Wyze Sense v2 climate");
+        assert_eq!(board_id_of("wyze_climate"), climate_id);
+        assert_eq!(board_id_of("climate-v2"), climate_id);
+        assert_eq!(board_id_of("sensor-climate-v2"), climate_id);
+        assert_eq!(board_name_of(climate_id), Some("wyze_climate"));
+        assert_eq!(product_of_board_id(climate_id), Some("sensor-climate-v2"));
+        assert_eq!(short_board_name("wyze_climate"), Some("climate-v2"));
 
         assert_eq!(board_id_of("LAUNCHXL-CC1310"), 0x8A28_DA17);
         assert_eq!(board_id_of("launchxl_cc1310"), 0x8A28_DA17);
