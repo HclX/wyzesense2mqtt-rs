@@ -2591,7 +2591,7 @@ const HTML_CONTENT: &str = concat!(r##"
             const scanning = !!ss.active;
             const emac = esc(d.mac);
             const hasOwsGw = (donglesData.dongles || []).some(g => !!g.openwyzesense);
-            const owsOnGw = Object.values(sensorsData || {}).filter(s => s.ows_info && s.dongle_mac === d.mac).length;
+            const owsOnGw = (d.sensors || []).filter(s => !!s.ows_info).length;
             const needsJoinBanner = d.openwyzesense && d.openwyzesense.roaming_status === "needs_join"
                 ? `<div class="mb-3 rounded-xl border border-amber-800/70 bg-amber-950/30 p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                     <div class="text-xs text-amber-200">
