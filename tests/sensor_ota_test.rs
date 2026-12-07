@@ -685,3 +685,87 @@ async fn reboot_action_rejected_during_active_ota_or_unconfirmed_probation() {
     let err = c.firmware.send_sensor_action(S, ows::CMD_REBOOT, &[]).await.unwrap_err();
     assert!(err.contains("OTA is in progress"), "unexpected error: {}", err);
 }
+
+#[tokio::test]
+async fn idle_wave_rotates_so_waiting_sensors_get_staged() {
+    // Regression for #72: a 9th sensor queued behind an 8-sensor wave that never checks in
+    // shows a waiting hint and gets rotated in after wave_rotation_window.
+    let id = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let dir = std::env::temp_dir().join(format!("w2m_sota_rotate_{}", id));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (a, b) = (slot_image(0, 0x1234_5678, 6, 1000), slot_image(1, 0x1234_5678, 6, 1000));
+    let source = release_dir(&dir, &a, &b);
+
+    let (event_tx, event_rx) = mpsc::channel(256);
+    std::mem::forget(event_rx);
+    let (status_tx, status_rx) = mpsc::channel(64);
+    std::mem::forget(status_rx);
+    let (broadcast_tx, _) = tokio::sync::broadcast::channel(1024);
+    let engines: EnginesMap = Arc::new(tokio::sync::Mutex::new(Default::default()));
+    let sm = Arc::new(Mutex::new(SensorManager::new(
+        dir.join("sensors.yaml").to_string_lossy().to_string(),
+        dir.join("state.yaml").to_string_lossy().to_string(),
+    )));
+    let roaming = Roaming::new(
+        RoamingConfig { probe_timeout: Duration::from_millis(300), ..Default::default() },
+        Arc::clone(&engines),
+        Arc::clone(&sm),
+        broadcast_tx.clone(),
+    );
+
+    let macs: Vec<String> = (1..=9).map(|i| format!("777B42{:02X}", i)).collect();
+    let nv: Vec<NvSensor> = macs
+        .iter()
+        .enumerate()
+        .map(|(i, m)| NvSensor { mac: m.clone(), short: (i + 3) as u16, sensor_type: 0x01 })
+        .collect();
+    let gw = VirtualDongle::new(GW, "OWS").with_ows(NET, nv);
+    let mut engine = Engine::new(gw.transport(), event_tx.clone());
+    let exit_tx = engine.start();
+    engine.initialize_handshake().await.unwrap();
+    let list = engine.get_sensor_list().await.unwrap();
+    {
+        let mut mgr = sm.lock().unwrap();
+        mgr.assign_dongle(GW, &list);
+    }
+    engines.lock().await.insert(GW.into(), engine);
+    roaming.gateway_connected(GW).await;
+
+    let local = LocalDongles::new(Arc::clone(&engines), Arc::clone(&sm), event_tx, status_tx, broadcast_tx.clone());
+    let firmware = Firmware::new(
+        local,
+        engines,
+        Some(Arc::clone(&roaming)),
+        broadcast_tx,
+        &dir.join("state"),
+        Some(source.to_string_lossy().to_string()),
+    )
+    .with_verify_after_ota(false)
+    .with_wave_rotation_window(Duration::from_millis(600));
+
+    firmware.start_sensor_update(GW, macs.clone(), "contact-v1").await.unwrap();
+
+    // Wait for the 9th sensor to show the waiting-behind-wave hint, then get rotated into PendingCheckIn.
+    let ninth = &macs[8];
+    let mut saw_hint = false;
+    let mut ninth_staged = false;
+    for _ in 0..80 {
+        if let Some(item) = firmware.pending_sensor_queue().into_iter().find(|q| &q.mac == ninth) {
+            if item.state == SensorState::Queued
+                && item.message.as_deref().is_some_and(|m| m.contains("Waiting behind contact-v1 wave"))
+            {
+                saw_hint = true;
+            }
+            if item.state == SensorState::PendingCheckIn {
+                ninth_staged = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(saw_hint, "9th sensor never showed waiting-behind-wave hint");
+    assert!(ninth_staged, "9th sensor was never rotated into PendingCheckIn");
+
+    drop(exit_tx);
+    let _ = std::fs::remove_dir_all(&dir);
+}

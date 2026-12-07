@@ -1031,6 +1031,28 @@ impl Firmware {
         let mut last_progress: HashMap<String, Instant> = HashMap::new();
         let mut stalled_macs: HashSet<String> = HashSet::new();
         let mut wave_finished_normally = false;
+        let mut wave_rotated = false;
+        let mut last_wave_activity = Instant::now();
+        let wave_board = wave[0].board.clone();
+        let wave_len = wave.len();
+
+        // Surface why other queued sensors on this gateway are waiting (#72).
+        self.mutate_queue(|q| {
+            let hint = format!(
+                "Waiting behind {} wave ({} sensor{})",
+                wave_board,
+                wave_len,
+                if wave_len == 1 { "" } else { "s" }
+            );
+            for item in q.iter_mut() {
+                if item.gateway == gateway
+                    && item.state == SensorState::Queued
+                    && !wave_macs.contains(&item.mac)
+                {
+                    item.message = Some(hint.clone());
+                }
+            }
+        });
 
         let res = async {
             let enabled_flags = engine
@@ -1124,8 +1146,9 @@ impl Firmware {
                 }
 
                 // Check if all wave sensors left (cancelled/roamed/stalled), or if a non-transferring wave
-                // had one of its sensors leave so we should cleanly re-stage the remainder.
-                let (still_wanted, any_updating, any_left) = {
+                // had one of its sensors leave so we should cleanly re-stage the remainder, or if other
+                // products/sensors are queued behind an idle wave and it is time to rotate (#72).
+                let (still_wanted, any_updating, any_left, has_other_waiting) = {
                     let q = self.pending_queue.lock().unwrap();
                     let still = q.iter().any(|i| wave_macs.contains(&i.mac) && i.gateway == gateway && i.active());
                     let updating = q.iter().any(|i| {
@@ -1138,9 +1161,22 @@ impl Firmware {
                                 || stalled_macs.contains(&i.mac)
                         })
                     });
-                    (still, updating, left)
+                    let other_waiting = q.iter().any(|i| {
+                        i.gateway == gateway && i.active() && !wave_macs.contains(&i.mac)
+                    });
+                    (still, updating, left, other_waiting)
                 };
                 if !still_wanted || (any_left && !any_updating) {
+                    break;
+                }
+                if !any_updating && has_other_waiting && last_wave_activity.elapsed() >= self.wave_rotation_window {
+                    info!(
+                        "Rotating idle {} wave on {} after {:?} so queued updates can run (#72)",
+                        wave_board,
+                        gateway,
+                        self.wave_rotation_window
+                    );
+                    wave_rotated = true;
                     break;
                 }
 
@@ -1220,6 +1256,7 @@ impl Firmware {
                                     }
                                 }
                                 Event::Progress { mac, done, total, .. } => {
+                                    last_wave_activity = Instant::now();
                                     let mac_s = String::from_utf8_lossy(mac).to_string();
                                     last_progress.insert(mac_s.clone(), Instant::now());
                                     if pinned_macs.insert(mac_s.clone()) {
@@ -1243,6 +1280,7 @@ impl Firmware {
                                     }
                                 }
                                 Event::Done { mac, status } => {
+                                    last_wave_activity = Instant::now();
                                     let mac_s = String::from_utf8_lossy(mac).to_string();
                                     last_progress.remove(&mac_s);
                                     if pinned_macs.remove(&mac_s) {
@@ -1393,21 +1431,35 @@ impl Firmware {
                             history_batch.push(("refused", item.clone()));
                         }
                         Outcome::Refused => {}
-                        Outcome::TimedOut if item.active() && wave_finished_normally => {
+                        Outcome::TimedOut if item.active() && (wave_finished_normally || now.saturating_sub(item.created_at) >= self.pending_timeout.as_secs()) => {
                             item.state = SensorState::TimedOut;
                             item.message = Some("Timed out waiting for sensor check-in".into());
                             item.updated_at = now;
                             history_batch.push(("timed_out", item.clone()));
                         }
                         Outcome::TimedOut if item.active() => {
-                            // Wave restarted early because another sensor was cancelled, roamed, or stalled;
-                            // keep this sensor Queued so the gateway worker re-stages it immediately.
+                            // Wave rotated or restarted early (cancelled/roamed/stalled); keep Queued
+                            // so the gateway worker re-stages it on its next turn.
                             item.state = SensorState::Queued;
+                            item.message = None;
                             item.updated_at = now;
                         }
                         Outcome::TimedOut => {}
                     }
                 }
+            }
+            if wave_rotated {
+                // Move rotated wave items to the back of the queue so waiting products/batches go next (#72).
+                let mut rotated_items = Vec::new();
+                q.retain(|i| {
+                    if i.gateway == gateway && i.state == SensorState::Queued && wave_macs.contains(&i.mac) {
+                        rotated_items.push(i.clone());
+                        false
+                    } else {
+                        true
+                    }
+                });
+                q.extend(rotated_items);
             }
         });
 

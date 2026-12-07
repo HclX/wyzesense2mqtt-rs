@@ -187,6 +187,8 @@ pub struct Firmware {
     check_interval: Duration,
     pending_timeout: Duration,
     transfer_stall_timeout: Duration,
+    /// Rotation window when other sensor updates are queued behind a wave on the same gateway (#72).
+    wave_rotation_window: Duration,
     retry_cooldown_battery_secs: u64,
     retry_cooldown_rf_secs: u64,
     retry_cooldown_crc_secs: u64,
@@ -297,6 +299,7 @@ impl Firmware {
             check_interval: Duration::from_secs(6 * 3600),
             pending_timeout: Duration::from_secs(48 * 3600),
             transfer_stall_timeout: Duration::from_secs(60),
+            wave_rotation_window: Duration::from_secs(30 * 60),
             retry_cooldown_battery_secs: 900,
             retry_cooldown_rf_secs: 300,
             retry_cooldown_crc_secs: 60,
@@ -367,6 +370,15 @@ impl Firmware {
         me.retry_cooldown_rf_secs = rf_secs;
         me.retry_cooldown_crc_secs = crc_secs;
         me.supervisor_tick = supervisor_tick;
+        Arc::new(me)
+    }
+
+    /// For tests: override the multi-product wave rotation window (#72).
+    pub fn with_wave_rotation_window(self: Arc<Self>, window: Duration) -> Arc<Self> {
+        let mut me = Arc::try_unwrap(self)
+            .ok()
+            .expect("with_wave_rotation_window before the firmware is shared");
+        me.wave_rotation_window = window;
         Arc::new(me)
     }
 
