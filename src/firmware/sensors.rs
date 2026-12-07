@@ -826,6 +826,7 @@ impl Firmware {
             for gw in gateways_to_wake {
                 self.ensure_gateway_worker(gw);
             }
+            self.reconcile_pending_configs().await;
 
             // Self-heal leaked FLAG_OTA on idle connected gateways (e.g. after gateway disconnect mid-wave).
             if let Some(roaming) = &self.roaming {

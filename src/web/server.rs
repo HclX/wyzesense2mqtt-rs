@@ -203,6 +203,12 @@ fn router(shared_state: Arc<WebState>) -> Router {
         .route("/api/firmware/sensors", post(firmware_sensors))
         .route("/api/firmware/sensors/cancel", post(firmware_sensors_cancel))
         .route("/api/firmware/sensors/:mac/refresh-info", post(firmware_sensor_refresh_info))
+        .route(
+            "/api/firmware/sensors/:mac/config",
+            get(firmware_sensor_config_get).post(firmware_sensor_config_set),
+        )
+        .route("/api/firmware/sensors/:mac/config/refresh", post(firmware_sensor_config_refresh))
+        .route("/api/firmware/sensors/:mac/action", post(firmware_sensor_action))
         .route("/api/firmware/overrides", get(firmware_overrides_get))
         .route("/api/firmware/overrides/device", post(firmware_overrides_set_device))
         .route("/api/firmware/overrides/device/:mac", delete(firmware_overrides_delete_device))
@@ -1057,6 +1063,88 @@ async fn firmware_sensor_refresh_info(
     }
 }
 
+// GET /api/firmware/sensors/:mac/config: read sensor runtime config shadow (desired, reported, supported)
+async fn firmware_sensor_config_get(
+    Path(mac): Path<String>,
+    State(state): State<Arc<WebState>>,
+) -> impl IntoResponse {
+    match &state.firmware {
+        Some(f) => (StatusCode::OK, Json(json!(f.sensor_config_view(&mac)))),
+        None => firmware_unavailable(),
+    }
+}
+
+#[derive(Deserialize)]
+struct SensorConfigSetRequest {
+    #[serde(default)]
+    params: std::collections::BTreeMap<u8, crate::protocol::ows::TlvValue>,
+    #[serde(default)]
+    reset_all: bool,
+}
+
+// POST /api/firmware/sensors/:mac/config: update desired config shadow and stage CFG_SET (0x06)
+async fn firmware_sensor_config_set(
+    Path(mac): Path<String>,
+    State(state): State<Arc<WebState>>,
+    Json(req): Json<SensorConfigSetRequest>,
+) -> impl IntoResponse {
+    match &state.firmware {
+        Some(f) => match f.set_sensor_config(&mac, req.params, req.reset_all).await {
+            Ok(view) => (StatusCode::OK, Json(json!(view))),
+            Err(e) => (StatusCode::CONFLICT, Json(json!({ "error": e }))),
+        },
+        None => firmware_unavailable(),
+    }
+}
+
+// POST /api/firmware/sensors/:mac/config/refresh: stage CFG_LIST + CFG_GET
+async fn firmware_sensor_config_refresh(
+    Path(mac): Path<String>,
+    State(state): State<Arc<WebState>>,
+) -> impl IntoResponse {
+    match &state.firmware {
+        Some(f) => match f.refresh_sensor_config(&mac).await {
+            Ok(queued) => (StatusCode::OK, Json(json!({ "ok": queued }))),
+            Err(e) => (StatusCode::CONFLICT, Json(json!({ "error": e }))),
+        },
+        None => firmware_unavailable(),
+    }
+}
+
+#[derive(Deserialize)]
+struct SensorActionRequest {
+    action: String,
+    #[serde(default)]
+    seconds: Option<u8>,
+}
+
+// POST /api/firmware/sensors/:mac/action: one-shot APP_OWS_CMD (identify, reboot, ping)
+async fn firmware_sensor_action(
+    Path(mac): Path<String>,
+    State(state): State<Arc<WebState>>,
+    Json(req): Json<SensorActionRequest>,
+) -> impl IntoResponse {
+    let Some(f) = &state.firmware else { return firmware_unavailable() };
+    let (op, data): (u8, Vec<u8>) = match req.action.as_str() {
+        "identify" => {
+            let sec = req.seconds.unwrap_or(5).clamp(1, 30);
+            (crate::protocol::ows::CMD_IDENTIFY, vec![sec])
+        }
+        "reboot" => (crate::protocol::ows::CMD_REBOOT, vec![]),
+        "ping" => (crate::protocol::ows::CMD_PING, b"w2m".to_vec()),
+        other => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": format!("unknown sensor action {:?}", other) })),
+            );
+        }
+    };
+    match f.send_sensor_action(&mac, op, &data).await {
+        Ok(queued) => (StatusCode::OK, Json(json!({ "ok": queued }))),
+        Err(e) => (StatusCode::CONFLICT, Json(json!({ "error": e }))),
+    }
+}
+
 // GET /api/firmware/overrides
 async fn firmware_overrides_get(State(state): State<Arc<WebState>>) -> impl IntoResponse {
     match &state.firmware {
@@ -1483,6 +1571,31 @@ const HTML_CONTENT: &str = concat!(r##"
         </div>
     </div>
 
+    <div id="sensor-cfg-modal" class="modal-backdrop" onclick="if(event.target===this)closeSensorCfg()">
+        <div class="w-full max-w-2xl rounded-2xl border border-slate-800 bg-slate-950 shadow-2xl overflow-hidden max-h-[90vh] flex flex-col">
+            <div class="flex items-center justify-between px-5 py-4 border-b border-slate-800">
+                <div>
+                    <h3 id="scfg-title" class="text-base font-bold text-white">Sensor Configuration</h3>
+                    <div id="scfg-sub" class="text-xs text-slate-400 mt-0.5"></div>
+                </div>
+                <button onclick="closeSensorCfg()" class="text-slate-500 hover:text-slate-300 text-xl leading-none px-1">&times;</button>
+            </div>
+            <div id="scfg-body" class="p-5 space-y-4 overflow-y-auto text-xs text-slate-300"></div>
+            <div class="flex flex-wrap items-center justify-between gap-2 px-5 py-3.5 border-t border-slate-800 bg-slate-900/40">
+                <div class="flex flex-wrap items-center gap-1.5">
+                    <button onclick="scfgAction('identify')" class="py-1.5 px-2.5 bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold rounded-lg border border-slate-700 transition">💡 Identify</button>
+                    <button onclick="scfgRefresh()" class="py-1.5 px-2.5 bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold rounded-lg border border-slate-700 transition">↻ Read</button>
+                    <button onclick="scfgResetAll()" class="py-1.5 px-2.5 bg-amber-950/40 hover:bg-amber-900/50 text-amber-300 text-xs font-semibold rounded-lg border border-amber-900/60 transition">↺ Reset Defaults</button>
+                    <button onclick="scfgAction('reboot')" class="py-1.5 px-2.5 bg-rose-950/40 hover:bg-rose-900/50 text-rose-300 text-xs font-semibold rounded-lg border border-rose-900/60 transition">⚡ Reboot</button>
+                </div>
+                <div class="flex items-center gap-2">
+                    <button onclick="closeSensorCfg()" class="py-2 px-3 bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold rounded-lg transition">Close</button>
+                    <button onclick="scfgSave()" class="py-2 px-4 bg-teal-600 hover:bg-teal-500 text-white text-xs font-semibold rounded-lg transition">Save &amp; Queue</button>
+                </div>
+            </div>
+        </div>
+    </div>
+
     <div id="ota-confirm-modal" class="modal-backdrop" style="z-index:60" onclick="if(event.target===this)closeOtaConfirm()">
         <div class="modal-panel wide p-5">
             <div class="flex items-center justify-between mb-2">
@@ -1876,6 +1989,7 @@ const HTML_CONTENT: &str = concat!(r##"
                         <div class="font-mono text-[11px] text-teal-500/80">${emac}</div>
                     </div>
                     <div class="shrink-0 flex items-center gap-1.5">
+                        ${s.ows_info ? `<button onclick="openSensorCfg('${emac}')" class="inline-flex items-center gap-1.5 py-1.5 px-3 bg-teal-950/40 hover:bg-teal-900/60 text-teal-300 text-xs font-semibold rounded-lg border border-teal-800/60 transition">⚙️ Config</button>` : ""}
                         <button onclick="openRename('${emac}')" class="inline-flex items-center gap-1.5 py-1.5 px-3 bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold rounded-lg border border-slate-700 transition">✏️ Rename</button>
                         <button onclick="deleteSensor('${emac}')" class="inline-flex items-center gap-1.5 py-1.5 px-3 bg-rose-950/40 hover:bg-rose-900/60 text-rose-300 text-xs font-semibold rounded-lg border border-rose-900/50 transition">🗑️ Delete</button>
                     </div>
@@ -2514,6 +2628,203 @@ const HTML_CONTENT: &str = concat!(r##"
         async function fwRefreshSensorInfo(mac) {
             const {ok} = await fwPost(`sensors/${encodeURIComponent(mac)}/refresh-info`, {});
             if (ok) toast(`Version check-in requested for ${sensorName(mac)} (arrives on next poll)`, "ok");
+        }
+
+        // ===== Runtime Sensor Configuration Modal (0xC6/0xC7 TLV) =====
+        let scfgMac = null;
+        const ROLE_PRESETS = {
+            default: {type: 0, invert: 0, pull: 255, debounce: 0},
+            leak_int: {type: 3, invert: 1, pull: 0, debounce: 100},
+            leak_ext: {type: 3, invert: 1, pull: 1, debounce: 100},
+            contact_no: {type: 1, invert: 1, pull: 0, debounce: 40},
+            contact_nc: {type: 1, invert: 0, pull: 0, debounce: 40},
+            motion: {type: 2, invert: 0, pull: 1, debounce: 50},
+        };
+        const POWER_PRESETS = {
+            coin: {heartbeat: 0, low_bat: 0, ota_min: 0, bat_debug: 0},
+            aa: {heartbeat: 300, low_bat: 2100, ota_min: 0, bat_debug: 0},
+            mains: {heartbeat: 60, low_bat: 1900, ota_min: 0, bat_debug: 0},
+        };
+        function scfgVal(view, id, fallback) {
+            const src = (view.desired && view.desired[id] !== undefined) ? view.desired[id] : (view.reported ? view.reported[id] : undefined);
+            if (!src || src.size === "reset") return fallback;
+            return src.value;
+        }
+        async function openSensorCfg(mac) {
+            scfgMac = mac;
+            const res = await fetch(`/api/firmware/sensors/${encodeURIComponent(mac)}/config`);
+            const view = res.ok ? await res.json() : {mac, status: "idle", desired: {}, reported: {}, supported_ids: []};
+            document.getElementById("scfg-title").textContent = `Configure ${sensorName(mac)}`;
+            const stBadge = view.status === "pending_sync"
+                ? `<span class="text-amber-400 font-semibold">⏳ Pending Sync</span>`
+                : view.status === "synced"
+                ? `<span class="text-emerald-400 font-semibold">✓ Synced</span>`
+                : view.status === "refused" || view.status === "error"
+                ? `<span class="text-rose-400 font-semibold">✗ ${esc(view.status)}</span>`
+                : `<span class="text-slate-500">Idle</span>`;
+            document.getElementById("scfg-sub").innerHTML = `<span class="font-mono">${esc(mac)}</span> · ${stBadge}${view.last_message ? ` — ${esc(view.last_message)}` : ""}`;
+            const vType = scfgVal(view, 1, 0);
+            const vInv = scfgVal(view, 2, 0);
+            const vPull = scfgVal(view, 3, 255);
+            const vDeb = scfgVal(view, 4, 0);
+            const vPulse = scfgVal(view, 5, 0);
+            const vTx = scfgVal(view, 16, 0);
+            const vLowBat = scfgVal(view, 17, 0);
+            const vOtaMin = scfgVal(view, 18, 0);
+            const vHb = scfgVal(view, 24, 0);
+            const vDbg = scfgVal(view, 25, 0);
+            document.getElementById("scfg-body").innerHTML = `
+                <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 p-3 rounded-xl border border-slate-800 bg-slate-900/40">
+                    <div>
+                        <label class="block text-[10px] uppercase tracking-wide text-slate-500 mb-1">Sensor Role Preset</label>
+                        <select id="scfg-role-preset" onchange="applyRolePreset(this.value)" class="w-full bg-slate-950 border border-slate-800 rounded-lg px-2.5 py-2 text-slate-200">
+                            <option value="">— Apply role preset —</option>
+                            <option value="default">Board Default</option>
+                            <option value="leak_int">DIY Leak (Internal Pull-up)</option>
+                            <option value="leak_ext">DIY Leak (External 1MΩ Pull-up / pull=none)</option>
+                            <option value="contact_no">DIY Contact (Normally Open)</option>
+                            <option value="contact_nc">DIY Contact (Normally Closed)</option>
+                            <option value="motion">DIY PIR Motion</option>
+                        </select>
+                    </div>
+                    <div>
+                        <label class="block text-[10px] uppercase tracking-wide text-slate-500 mb-1">Power Preset</label>
+                        <select id="scfg-power-preset" onchange="applyPowerPreset(this.value)" class="w-full bg-slate-950 border border-slate-800 rounded-lg px-2.5 py-2 text-slate-200">
+                            <option value="">— Apply power preset —</option>
+                            <option value="coin">Board Default (Coin Cell)</option>
+                            <option value="aa">2x AA / AAA (5 min check-in, 2.1V warn)</option>
+                            <option value="mains">Mains / USB (60 s check-in, 1.9V warn)</option>
+                        </select>
+                    </div>
+                </div>
+                <div class="grid grid-cols-2 sm:grid-cols-3 gap-3">
+                    <div>
+                        <label class="block text-[10px] uppercase tracking-wide text-slate-500 mb-1">Logical Type</label>
+                        <select id="scfg-type" class="w-full bg-slate-900 border border-slate-800 rounded-lg px-2.5 py-2 text-slate-200">
+                            <option value="0" ${vType === 0 ? "selected" : ""}>Board Default</option>
+                            <option value="1" ${vType === 1 ? "selected" : ""}>Contact v1 (0x01)</option>
+                            <option value="2" ${vType === 2 ? "selected" : ""}>Motion v1 (0x02)</option>
+                            <option value="3" ${vType === 3 ? "selected" : ""}>Leak v2 (0x03)</option>
+                            <option value="7" ${vType === 7 ? "selected" : ""}>Climate v2 (0x07)</option>
+                            <option value="14" ${vType === 14 ? "selected" : ""}>Contact v2 (0x0E)</option>
+                            <option value="15" ${vType === 15 ? "selected" : ""}>Motion v2 (0x0F)</option>
+                        </select>
+                    </div>
+                    <div>
+                        <label class="block text-[10px] uppercase tracking-wide text-slate-500 mb-1">Internal Pull</label>
+                        <select id="scfg-pull" class="w-full bg-slate-900 border border-slate-800 rounded-lg px-2.5 py-2 text-slate-200">
+                            <option value="255" ${vPull === 255 ? "selected" : ""}>Board Default</option>
+                            <option value="0" ${vPull === 0 ? "selected" : ""}>Pull-Up</option>
+                            <option value="1" ${vPull === 1 ? "selected" : ""}>None (External)</option>
+                            <option value="2" ${vPull === 2 ? "selected" : ""}>Pull-Down</option>
+                        </select>
+                    </div>
+                    <div>
+                        <label class="block text-[10px] uppercase tracking-wide text-slate-500 mb-1">Invert Input</label>
+                        <select id="scfg-invert" class="w-full bg-slate-900 border border-slate-800 rounded-lg px-2.5 py-2 text-slate-200">
+                            <option value="0" ${vInv === 0 ? "selected" : ""}>Normal (0)</option>
+                            <option value="1" ${vInv === 1 ? "selected" : ""}>Inverted (1)</option>
+                        </select>
+                    </div>
+                    <div>
+                        <label class="block text-[10px] uppercase tracking-wide text-slate-500 mb-1">Debounce (ms, 0=def)</label>
+                        <input id="scfg-debounce" type="number" min="0" max="5000" value="${vDeb}" class="w-full bg-slate-900 border border-slate-800 rounded-lg px-2.5 py-2 text-slate-200 font-mono">
+                    </div>
+                    <div>
+                        <label class="block text-[10px] uppercase tracking-wide text-slate-500 mb-1">Pulse Sample (ms, 0=off)</label>
+                        <input id="scfg-pulse" type="number" min="0" max="60000" value="${vPulse}" class="w-full bg-slate-900 border border-slate-800 rounded-lg px-2.5 py-2 text-slate-200 font-mono">
+                    </div>
+                    <div>
+                        <label class="block text-[10px] uppercase tracking-wide text-slate-500 mb-1">TX Power (dBm)</label>
+                        <select id="scfg-tx" class="w-full bg-slate-900 border border-slate-800 rounded-lg px-2.5 py-2 text-slate-200">
+                            <option value="0" ${vTx === 0 ? "selected" : ""}>Board Default</option>
+                            <option value="10" ${vTx === 10 ? "selected" : ""}>10 dBm</option>
+                            <option value="12" ${vTx === 12 ? "selected" : ""}>12 dBm</option>
+                            <option value="14" ${vTx === 14 ? "selected" : ""}>14 dBm</option>
+                        </select>
+                    </div>
+                    <div>
+                        <label class="block text-[10px] uppercase tracking-wide text-slate-500 mb-1">Heartbeat (s, 0=def, ≤18000)</label>
+                        <input id="scfg-hb" type="number" min="0" max="18000" value="${vHb}" class="w-full bg-slate-900 border border-slate-800 rounded-lg px-2.5 py-2 text-slate-200 font-mono">
+                    </div>
+                    <div>
+                        <label class="block text-[10px] uppercase tracking-wide text-slate-500 mb-1">Low-Bat Warn (mV, 0=def)</label>
+                        <input id="scfg-lowbat" type="number" min="0" max="3200" value="${vLowBat}" class="w-full bg-slate-900 border border-slate-800 rounded-lg px-2.5 py-2 text-slate-200 font-mono">
+                    </div>
+                    <div>
+                        <label class="block text-[10px] uppercase tracking-wide text-slate-500 mb-1">OTA Min Voltage (mV, 0=def)</label>
+                        <input id="scfg-otamin" type="number" min="0" max="3000" value="${vOtaMin}" class="w-full bg-slate-900 border border-slate-800 rounded-lg px-2.5 py-2 text-slate-200 font-mono">
+                    </div>
+                    <div>
+                        <label class="block text-[10px] uppercase tracking-wide text-slate-500 mb-1">Bat Debug (s, 0=off, 30..3600)</label>
+                        <input id="scfg-batdbg" type="number" min="0" max="3600" value="${vDbg}" class="w-full bg-slate-900 border border-slate-800 rounded-lg px-2.5 py-2 text-slate-200 font-mono">
+                    </div>
+                </div>
+                <div class="text-[11px] text-slate-500">Changes are queued on the owning gateway and applied on the sensor's next event, heartbeat, or short button press (via MAC Frame-Pending wakeup). Values are clamped by sensor safety bounds.</div>
+            `;
+            document.getElementById("sensor-cfg-modal").classList.add("open");
+        }
+        function closeSensorCfg() {
+            document.getElementById("sensor-cfg-modal").classList.remove("open");
+        }
+        function applyRolePreset(key) {
+            const p = ROLE_PRESETS[key];
+            if (!p) return;
+            document.getElementById("scfg-type").value = String(p.type);
+            document.getElementById("scfg-invert").value = String(p.invert);
+            document.getElementById("scfg-pull").value = String(p.pull);
+            document.getElementById("scfg-debounce").value = String(p.debounce);
+        }
+        function applyPowerPreset(key) {
+            const p = POWER_PRESETS[key];
+            if (!p) return;
+            document.getElementById("scfg-hb").value = String(p.heartbeat);
+            document.getElementById("scfg-lowbat").value = String(p.low_bat);
+            document.getElementById("scfg-otamin").value = String(p.ota_min);
+            document.getElementById("scfg-batdbg").value = String(p.bat_debug);
+        }
+        async function scfgSave() {
+            if (!scfgMac) return;
+            const num = id => Math.max(0, parseInt(document.getElementById(id)?.value || "0", 10) || 0);
+            const params = {
+                1: {size: "u8", value: num("scfg-type")},
+                2: {size: "u8", value: num("scfg-invert")},
+                3: {size: "u8", value: num("scfg-pull")},
+                4: {size: "u16", value: num("scfg-debounce")},
+                5: {size: "u16", value: num("scfg-pulse")},
+                16: {size: "u8", value: num("scfg-tx")},
+                17: {size: "u16", value: num("scfg-lowbat")},
+                18: {size: "u16", value: num("scfg-otamin")},
+                24: {size: "u16", value: num("scfg-hb")},
+                25: {size: "u16", value: num("scfg-batdbg")},
+            };
+            const {ok, data} = await postJson(`/api/firmware/sensors/${encodeURIComponent(scfgMac)}/config`, {params});
+            if (ok) {
+                toast(`Queued config for ${sensorName(scfgMac)}`, "ok");
+                openSensorCfg(scfgMac);
+            } else {
+                toast(data.error || "Failed to save sensor config", "error");
+            }
+        }
+        async function scfgRefresh() {
+            if (!scfgMac) return;
+            const {ok, data} = await postJson(`/api/firmware/sensors/${encodeURIComponent(scfgMac)}/config/refresh`, {});
+            toast(ok ? `Queued config read for ${sensorName(scfgMac)}` : (data.error || "Failed"), ok ? "ok" : "error");
+        }
+        async function scfgResetAll() {
+            if (!scfgMac) return;
+            const {ok, data} = await postJson(`/api/firmware/sensors/${encodeURIComponent(scfgMac)}/config`, {reset_all: true});
+            if (ok) {
+                toast(`Queued reset-to-defaults for ${sensorName(scfgMac)}`, "ok");
+                openSensorCfg(scfgMac);
+            } else {
+                toast(data.error || "Failed", "error");
+            }
+        }
+        async function scfgAction(action) {
+            if (!scfgMac) return;
+            const {ok, data} = await postJson(`/api/firmware/sensors/${encodeURIComponent(scfgMac)}/action`, {action});
+            toast(ok ? `Queued ${action} for ${sensorName(scfgMac)}` : (data.error || "Failed"), ok ? "ok" : "error");
         }
         async function fwCheckCatalog() {
             toast("Checking for firmware updates…", "ok");
@@ -3768,7 +4079,7 @@ mod tests {
 const vm = require("vm");
 const assert = require("assert");
 const payload = JSON.parse(process.env.DONGLES_JSON);
-const scriptCode = process.env.DASHBOARD_JS;
+const scriptCode = require("fs").readFileSync(process.env.DASHBOARD_JS_PATH, "utf8");
 const els = new Map();
 const mk = () => ({
   innerHTML: "", innerText: "", textContent: "", className: "", value: "",
@@ -3807,13 +4118,16 @@ vm.runInContext(scriptCode, ctx);
   assert(liveRow && !liveRow[0].includes("offline"), "Online sensor row must not carry .offline class");
 })().catch(e => { console.error(e); process.exit(1); });
 "#;
+        let js_path = std::env::temp_dir().join(format!("w2m_dash_js_1_{}.js", std::process::id()));
+        std::fs::write(&js_path, dashboard_js).unwrap();
         let out = std::process::Command::new("node")
             .arg("-e")
             .arg(harness)
             .env("DONGLES_JSON", serde_json::to_string(&body).unwrap())
-            .env("DASHBOARD_JS", dashboard_js)
+            .env("DASHBOARD_JS_PATH", &js_path)
             .output()
             .expect("failed to execute node");
+        let _ = std::fs::remove_file(&js_path);
         assert!(
             out.status.success(),
             "dashboard JS assertion failed: {}",
@@ -3984,7 +4298,7 @@ const vm = require("vm");
 const assert = require("assert");
 const base = process.env.BASE_URL;
 const ctrl = process.env.CTRL_URL;
-const scriptCode = process.env.DASHBOARD_JS.replace('const API = "";', `const API = ${JSON.stringify(base)};`);
+const scriptCode = require("fs").readFileSync(process.env.DASHBOARD_JS_PATH, "utf8").replace('const API = "";', `const API = ${JSON.stringify(base)};`);
 
 const els = new Map();
 const toasts = [];
@@ -4078,13 +4392,15 @@ vm.runInContext(scriptCode, ctx);
 })().catch(e => { console.error(e); process.exit(1); });
 "#;
 
+        let js_path = dir.join("dashboard.js");
+        std::fs::write(&js_path, &dashboard_js).unwrap();
         let out = tokio::task::spawn_blocking(move || {
             std::process::Command::new("node")
                 .arg("-e")
                 .arg(harness)
                 .env("BASE_URL", &base_url)
                 .env("CTRL_URL", format!("http://{}", ctrl_addr))
-                .env("DASHBOARD_JS", &dashboard_js)
+                .env("DASHBOARD_JS_PATH", &js_path)
                 .output()
                 .expect("failed to execute node")
         })

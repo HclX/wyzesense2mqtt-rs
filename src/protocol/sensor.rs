@@ -113,6 +113,7 @@ pub fn report_rssi(data: &TelemetryData) -> Option<i8> {
         | TelemetryData::Keypad { rssi, .. } => Some(*rssi),
         TelemetryData::OwsInfo(info) => Some(info.rssi),
         TelemetryData::OwsDebug(dbg) => Some(dbg.rssi),
+        TelemetryData::OwsCmdRsp(rsp) => Some(rsp.rssi),
         _ => None,
     }
 }
@@ -367,6 +368,10 @@ impl WyzeSensor {
                 }
                 (None, None, None, None)
             }
+            TelemetryData::OwsCmdRsp(rsp) => {
+                self.rssi_dbm = rsp.rssi;
+                (None, None, None, None)
+            }
             _ => (None, None, None, None),
         };
 
@@ -441,7 +446,7 @@ impl WyzeSensor {
             // Common events handled by all sensor types (including Unknown that couldn't be upgraded)
             (_, TelemetryData::Heartbeat { .. } | TelemetryData::AlarmData { .. }
                | TelemetryData::Scanned { .. } | TelemetryData::Paired { .. }
-               | TelemetryData::OwsInfo(_) | TelemetryData::OwsDebug(_)
+               | TelemetryData::OwsInfo(_) | TelemetryData::OwsDebug(_) | TelemetryData::OwsCmdRsp(_)
                | TelemetryData::Offline | TelemetryData::UnknownEvent(_)) => Ok(()),
             (state, other) => {
                 warn!("Sensor (MAC={}) with state {:?} received unexpected telemetry event: {:?}",
@@ -782,6 +787,8 @@ pub struct SensorManager {
     /// Authoritative roaming owner per sensor MAC when managed by `Roaming`.
     /// Prevents `best_recent` from overriding the roaming coordinator's owner.
     roaming_owners: HashMap<String, String>,
+    /// Broadcasts `OWS_SUB_SENSOR_CMD_RSP` (`0x29`) replies to subscribers (e.g. `Firmware` config shadow).
+    cmd_rsp_tx: tokio::sync::broadcast::Sender<crate::protocol::ows::SensorCmdRsp>,
 }
 
 /// Whether `mac` can name a sensor: 8 printable ASCII characters, as Wyze
@@ -794,13 +801,19 @@ pub fn is_valid_mac(mac: &str) -> bool {
 
 impl SensorManager {
     pub fn new(config_path: String, state_path: String) -> Self {
+        let (cmd_rsp_tx, _) = tokio::sync::broadcast::channel(64);
         Self {
             sensors: HashMap::new(),
             config_path,
             state_path,
             warned_macs: Default::default(),
             roaming_owners: Default::default(),
+            cmd_rsp_tx,
         }
+    }
+
+    pub fn subscribe_cmd_rsp(&self) -> tokio::sync::broadcast::Receiver<crate::protocol::ows::SensorCmdRsp> {
+        self.cmd_rsp_tx.subscribe()
     }
 
     /// Records that `gateway` heard `mac` at `rssi` (`at` in UNIX seconds), and
@@ -1295,6 +1308,9 @@ impl SensorManager {
             }
         }
         if success {
+            if let TelemetryData::OwsCmdRsp(ref rsp) = event.data {
+                let _ = self.cmd_rsp_tx.send(rsp.clone());
+            }
             if let TelemetryData::OwsDebug(ref dbg) = event.data {
                 if dbg.data.first() == Some(&0x01) && dbg.data.len() >= 13 {
                     let idle_mv = u16::from_be_bytes([dbg.data[1], dbg.data[2]]);

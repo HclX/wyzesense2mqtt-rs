@@ -15,6 +15,7 @@
 pub mod catalog;
 pub mod policy;
 mod relay;
+pub mod sensor_cfg;
 mod sensors;
 
 pub use catalog::{
@@ -25,6 +26,7 @@ pub use policy::{
     DeviceKind, DeviceOverride, DeviceSnapshot, LinkSecurity, OtaOverrides, PlanStatus, UpgradePlan,
 };
 pub use relay::RelayInfo;
+pub use sensor_cfg::{ConfigSyncStatus, SensorConfigShadow, SensorConfigView};
 pub use sensors::{PendingSensorOta, SensorJob, SensorRow, SensorState, SensorStep};
 
 use crate::config::app_config::OtaConfig;
@@ -207,6 +209,9 @@ pub struct Firmware {
     sensor_job: Arc<Mutex<Option<SensorJob>>>,
     /// Set to stop all running sensor updates.
     sensor_cancel: Arc<tokio::sync::Notify>,
+    /// Persistent per-sensor runtime configuration shadows (`state/sensor_configs.yaml`).
+    sensor_configs_path: PathBuf,
+    sensor_configs: Arc<Mutex<HashMap<String, SensorConfigShadow>>>,
 }
 
 fn default_opener() -> Opener {
@@ -271,6 +276,9 @@ impl Firmware {
             .unwrap_or_default();
         let max_id = pending_queue.iter().map(|q| q.id).max().unwrap_or(0);
 
+        let sensor_configs_path = state_dir.join("sensor_configs.yaml");
+        let sensor_configs = sensor_cfg::load_config_shadows(&sensor_configs_path);
+
         Arc::new(Self {
             local,
             engines,
@@ -303,6 +311,8 @@ impl Firmware {
             next_id: Mutex::new(max_id + 1),
             sensor_job: Arc::new(Mutex::new(None)),
             sensor_cancel: Arc::new(tokio::sync::Notify::new()),
+            sensor_configs_path,
+            sensor_configs: Arc::new(Mutex::new(sensor_configs)),
         })
     }
 
@@ -408,6 +418,19 @@ impl Firmware {
 
         // 3. Resume post-OTA verification for any sensors persisted in `Verifying` across a restart
         self.resume_verifying_items();
+
+        // 4. Listen for OWS_SUB_SENSOR_CMD_RSP (0x29) replies and update sensor config shadows
+        let mut cmd_rx = self.local.sensor_manager.lock().unwrap().subscribe_cmd_rsp();
+        let me_cmd = Arc::clone(self);
+        tokio::spawn(async move {
+            loop {
+                match cmd_rx.recv().await {
+                    Ok(rsp) => me_cmd.on_sensor_cmd_rsp(&rsp),
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        });
     }
 
     /// Refreshes the upstream/local catalog and optionally pre-caches verified firmware

@@ -159,6 +159,8 @@ pub enum TelemetryData {
     OwsInfo(crate::protocol::ows::SensorInfo),
     /// OpenWyzeSense sensor debug uplink (`0x53F1` sub `0x26`, e.g. `OWS_BAT_DEBUG=1`).
     OwsDebug(crate::protocol::ows::SensorDebug),
+    /// OpenWyzeSense generic sensor command response (`0x53F1` sub `0x29`, `APP_OWS_CMD_ACK` `0xC7`).
+    OwsCmdRsp(crate::protocol::ows::SensorCmdRsp),
     Offline,
 }
 
@@ -192,6 +194,7 @@ impl DongleEvent {
     pub const EVENT_TYPE_EXTENDED_STATUS: u8 = 0xE3;
     pub const EVENT_TYPE_OWS_INFO: u8 = 0xC4;
     pub const EVENT_TYPE_OWS_DEBUG: u8 = 0xC5;
+    pub const EVENT_TYPE_OWS_CMD_ACK: u8 = 0xC7;
 
     /// Parses a scan event from the payload of a NOTIFY_SENSOR_SCAN (0x5320) packet.
     pub fn parse_scan(payload: &[u8]) -> Result<Self, &'static str> {

@@ -24,6 +24,39 @@ pub const SUB_SENSOR_INFO: u8 = 0x24;
 pub const SUB_REQ_SENSOR_INFO: u8 = 0x25;
 pub const SUB_SENSOR_DEBUG: u8 = 0x26;
 pub const SUB_GW_BOOT: u8 = 0x27;
+pub const SUB_SENSOR_CMD: u8 = 0x28;
+pub const SUB_SENSOR_CMD_RSP: u8 = 0x29;
+
+pub const CMD_CANCEL: u8 = 0x00;
+pub const CMD_PING: u8 = 0x01;
+pub const CMD_REQ_INFO: u8 = 0x02;
+pub const CMD_IDENTIFY: u8 = 0x03;
+pub const CMD_REBOOT: u8 = 0x04;
+pub const CMD_CFG_GET: u8 = 0x05;
+pub const CMD_CFG_SET: u8 = 0x06;
+pub const CMD_CFG_LIST: u8 = 0x07;
+
+pub const CMD_STATUS_OK: u8 = 0;
+pub const CMD_STATUS_UNSUPPORTED: u8 = 1;
+pub const CMD_STATUS_BAD_ARG: u8 = 2;
+pub const CMD_STATUS_REFUSED: u8 = 3;
+
+pub const CMD_MAX_DATA: usize = 27;
+pub const CMD_ACK_MAX_DATA: usize = 19;
+
+pub const TLV_ESCAPE: u8 = 0xFF;
+
+pub const CFG_TYPE: u8 = 1;
+pub const CFG_INVERT: u8 = 2;
+pub const CFG_PULL: u8 = 3;
+pub const CFG_DEBOUNCE_MS: u8 = 4;
+pub const CFG_PULSE_MS: u8 = 5;
+pub const CFG_TX_POWER_DBM: u8 = 16;
+pub const CFG_LOW_BAT_WARN_MV: u8 = 17;
+pub const CFG_OTA_MIN_MV: u8 = 18;
+pub const CFG_HEARTBEAT_SEC: u8 = 24;
+pub const CFG_BAT_DEBUG_SEC: u8 = 25;
+pub const CFG_RESET_ALL: u8 = 62;
 
 pub const NV_ADD_SENSOR: u8 = 0x03;
 pub const NV_GET_SENSOR: u8 = 0x04;
@@ -628,6 +661,186 @@ pub fn reset_source_name(src: u8) -> &'static str {
         7 => "WARMRESET_WDT",
         _ => "UNKNOWN",
     }
+}
+
+/// Request payload for `OWS_SUB_SENSOR_CMD` (`0x28`):
+/// `[0x28, mac(8), seq, op, flags, len, data[0..len]]`.
+pub fn build_sensor_cmd(mac: &str, seq: u8, op: u8, flags: u8, data: &[u8]) -> Result<Vec<u8>, String> {
+    let up = mac.to_ascii_uppercase();
+    if up.len() != 8 {
+        return Err(format!("MAC {:?} is not 8 characters", mac));
+    }
+    if data.len() > CMD_MAX_DATA {
+        return Err(format!("sensor cmd data length {} exceeds {}", data.len(), CMD_MAX_DATA));
+    }
+    let mut p = Vec::with_capacity(13 + data.len());
+    p.push(SUB_SENSOR_CMD);
+    p.extend_from_slice(up.as_bytes());
+    p.push(seq);
+    p.push(op);
+    p.push(flags);
+    p.push(data.len() as u8);
+    p.extend_from_slice(data);
+    Ok(p)
+}
+
+/// Reply to `OWS_SUB_SENSOR_CMD`: `[0x28, status]`.
+pub fn parse_sensor_cmd_ack(p: &[u8]) -> Result<u8, String> {
+    if p.len() < 2 || p[0] != SUB_SENSOR_CMD {
+        return Err(format!("bad sensor-cmd reply: {:02x?}", p));
+    }
+    Ok(p[1])
+}
+
+/// Asynchronous response to an `APP_OWS_CMD` (`0xC6`) forwarded by the gateway
+/// as `OWS_SUB_SENSOR_CMD_RSP` (`0x53F1` sub `0x29`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SensorCmdRsp {
+    pub timestamp_ms: u64,
+    pub mac: String,
+    pub seq: u8,
+    pub op: u8,
+    pub status: u8,
+    pub data: Vec<u8>,
+    pub rssi: i8,
+}
+
+/// Parses `OWS_SUB_SENSOR_CMD_RSP` (`0x53F1` payload):
+/// `[0x29, time_be64(8), mac(8), seq, op, status, len, data(len), rssi]`.
+pub fn parse_sensor_cmd_rsp(p: &[u8]) -> Result<SensorCmdRsp, String> {
+    if p.len() < 22 || p[0] != SUB_SENSOR_CMD_RSP {
+        return Err(format!("bad sensor-cmd-rsp packet (len={}, sub={:?})", p.len(), p.first()));
+    }
+    let len = p[20] as usize;
+    if len > CMD_ACK_MAX_DATA || p.len() < 22 + len {
+        return Err(format!("bad sensor-cmd-rsp length {} in {} bytes", len, p.len()));
+    }
+    let timestamp_ms = u64::from_be_bytes(p[1..9].try_into().unwrap());
+    let mac = String::from_utf8(p[9..17].to_vec())
+        .map_err(|_| "non-ASCII MAC in sensor-cmd-rsp".to_string())?;
+    Ok(SensorCmdRsp {
+        timestamp_ms,
+        mac,
+        seq: p[17],
+        op: p[18],
+        status: p[19],
+        data: p[21..21 + len].to_vec(),
+        rssi: p[21 + len] as i8,
+    })
+}
+
+/// Compact 1-byte header big-endian TLV value for `OWS_CMD_CFG_GET` / `CFG_SET`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "size", content = "value", rename_all = "snake_case")]
+pub enum TlvValue {
+    /// 0-byte entry: reset to board default (in SET) or unsupported (in GET/SET reply).
+    Reset,
+    U8(u8),
+    U16(u16),
+    U32(u32),
+}
+
+impl TlvValue {
+    pub fn size_code(self) -> u8 {
+        match self {
+            TlvValue::Reset => 0,
+            TlvValue::U8(_) => 1,
+            TlvValue::U16(_) => 2,
+            TlvValue::U32(_) => 3,
+        }
+    }
+
+    pub fn encoded_len(self) -> usize {
+        match self {
+            TlvValue::Reset => 1,
+            TlvValue::U8(_) => 2,
+            TlvValue::U16(_) => 3,
+            TlvValue::U32(_) => 5,
+        }
+    }
+
+    pub fn as_u32(self) -> Option<u32> {
+        match self {
+            TlvValue::Reset => None,
+            TlvValue::U8(v) => Some(v as u32),
+            TlvValue::U16(v) => Some(v as u32),
+            TlvValue::U32(v) => Some(v),
+        }
+    }
+}
+
+pub fn tlv_header(size_code: u8, param_id: u8) -> u8 {
+    ((size_code & 0x03) << 6) | (param_id & 0x3F)
+}
+
+pub fn encode_tlv_entries(entries: &[(u8, TlvValue)]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    for &(id, val) in entries {
+        if id >= 63 {
+            return Err(format!("direct TLV param_id {} out of range (0..62)", id));
+        }
+        out.push(tlv_header(val.size_code(), id));
+        match val {
+            TlvValue::Reset => {}
+            TlvValue::U8(v) => out.push(v),
+            TlvValue::U16(v) => out.extend_from_slice(&v.to_be_bytes()),
+            TlvValue::U32(v) => out.extend_from_slice(&v.to_be_bytes()),
+        }
+    }
+    Ok(out)
+}
+
+pub fn decode_tlv_entries(buf: &[u8]) -> Result<Vec<(u8, TlvValue)>, String> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < buf.len() {
+        let hdr = buf[i];
+        i += 1;
+        if hdr == TLV_ESCAPE {
+            if i + 2 > buf.len() {
+                return Err("truncated escaped TLV header".into());
+            }
+            let len = buf[i + 1] as usize;
+            i += 2;
+            if i + len > buf.len() {
+                return Err("truncated escaped TLV value".into());
+            }
+            i += len;
+            continue;
+        }
+        let sz = hdr >> 6;
+        let id = hdr & 0x3F;
+        let val = match sz {
+            0 => TlvValue::Reset,
+            1 => {
+                if i + 1 > buf.len() {
+                    return Err(format!("truncated u8 TLV for param {}", id));
+                }
+                let v = buf[i];
+                i += 1;
+                TlvValue::U8(v)
+            }
+            2 => {
+                if i + 2 > buf.len() {
+                    return Err(format!("truncated u16 TLV for param {}", id));
+                }
+                let v = u16::from_be_bytes([buf[i], buf[i + 1]]);
+                i += 2;
+                TlvValue::U16(v)
+            }
+            3 => {
+                if i + 4 > buf.len() {
+                    return Err(format!("truncated u32 TLV for param {}", id));
+                }
+                let v = u32::from_be_bytes([buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]);
+                i += 4;
+                TlvValue::U32(v)
+            }
+            _ => unreachable!(),
+        };
+        out.push((id, val));
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
