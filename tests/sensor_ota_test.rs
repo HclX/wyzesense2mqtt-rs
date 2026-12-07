@@ -53,6 +53,7 @@ fn release_dir(root: &Path, a: &[u8], b: &[u8]) -> PathBuf {
 
 struct Ctx {
     firmware: Arc<Firmware>,
+    roaming: Arc<Roaming>,
     sm: Arc<Mutex<SensorManager>>,
     gw: VirtualDongle,
     image_a: Vec<u8>,
@@ -111,13 +112,19 @@ async fn ctx_ex(tag: &str, ours: bool, fast_stall: Option<Duration>) -> Ctx {
     roaming.gateway_connected(GW).await;
 
     let local = LocalDongles::new(Arc::clone(&engines), Arc::clone(&sm), event_tx, status_tx, broadcast_tx.clone());
-    let mut firmware =
-        Firmware::new(local, engines, Some(roaming), broadcast_tx, &dir.join("state"), Some(source.to_string_lossy().to_string()));
+    let mut firmware = Firmware::new(
+        local,
+        engines,
+        Some(Arc::clone(&roaming)),
+        broadcast_tx,
+        &dir.join("state"),
+        Some(source.to_string_lossy().to_string()),
+    );
     if let Some(stall) = fast_stall {
         firmware = firmware.with_retry_timings(stall, 1, 1, 1, Duration::from_millis(100));
         firmware.spawn_background();
     }
-    Ctx { firmware, sm, gw, image_a: a, dir, _exit: exit }
+    Ctx { firmware, roaming, sm, gw, image_a: a, dir, _exit: exit }
 }
 
 async fn wait(f: &Firmware, what: &str, cond: impl Fn(&SensorJob) -> bool) -> SensorJob {
@@ -453,7 +460,12 @@ async fn battery_defer_enters_cooldown_with_mv_and_resumes_after_cooldown() {
     assert!(cd.message.as_deref().unwrap().contains("1.97 V"), "{:?}", cd.message);
 
     // While cooling down, FLAG_OTA must be cleared so other waves aren't blocked
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    for _ in 0..40 {
+        if c.gw.ows().flags & ows::FLAG_OTA == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
     assert_eq!(c.gw.ows().flags & ows::FLAG_OTA, 0);
 
     // After 1s cooldown, supervisor re-queues and re-stages the same target version
@@ -509,4 +521,70 @@ async fn mid_transfer_stall_triggers_cooldown_and_clears_flag_ota() {
     assert_eq!(cd.last_outcome.as_deref(), Some("stalled"));
     tokio::time::sleep(Duration::from_millis(150)).await;
     assert_eq!(c.gw.ows().flags & ows::FLAG_OTA, 0);
+}
+
+#[tokio::test]
+async fn multi_sensor_wave_stages_all_without_dropping_offer_acks() {
+    // Regression for #90: multiple identical 53F1 [10, 00] replies in one wave must NOT be dropped by is_resend().
+    let c = ctx("multi_stage", true).await;
+    let macs = vec![S.to_string(), "777B42E0".to_string(), "777B42E1".to_string()];
+    c.firmware.start_sensor_update(GW, macs.clone(), "contact-v1").await.unwrap();
+    for m in &macs {
+        for _ in 0..200 {
+            if c.firmware
+                .pending_sensor_queue()
+                .iter()
+                .any(|q| &q.mac == m && q.state == SensorState::PendingCheckIn)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let item = c
+            .firmware
+            .pending_sensor_queue()
+            .into_iter()
+            .find(|q| &q.mac == m)
+            .expect("sensor in queue");
+        assert_eq!(
+            item.state,
+            SensorState::PendingCheckIn,
+            "sensor {} stuck in {:?} (53F1 [10, 00] dropped?)",
+            m,
+            item.state
+        );
+    }
+    assert_eq!(c.gw.ows().ota_offers.len(), 3);
+}
+
+#[tokio::test]
+async fn mid_wave_gateway_restart_re_stages_remaining_sensors() {
+    // Regression for #90: if the gateway restarts mid-wave and loses FLAG_OTA/RAM offers, run_wave() must
+    // exit cleanly and re-stage the remaining sensors automatically.
+    let c = ctx_fast("gw_restart", Duration::from_secs(60)).await;
+    c.firmware.start_sensor_update(GW, vec![S.into()], "contact-v1").await.unwrap();
+    wait_queue(&c.firmware, "initial stage", |q| q.state == SensorState::PendingCheckIn).await;
+    let offers_before = c.gw.ows().ota_offers.len();
+    assert_eq!(offers_before, 1);
+
+    // Simulate gateway rebooting and roaming restoring flags without FLAG_OTA (0x18 instead of 0x1C)
+    c.gw.ows().flags = ows::FLAG_ANNOUNCE | ows::FLAG_ROAM;
+    c.gw.ows().ota_offers.clear();
+    c.roaming.update_gateway_flags(GW, ows::FLAG_ANNOUNCE | ows::FLAG_ROAM);
+
+    // Worker must detect lost FLAG_OTA, re-enable FLAG_OTA, and re-stage the offer automatically
+    for _ in 0..120 {
+        let sim = c.gw.ows();
+        if (sim.flags & ows::FLAG_OTA != 0) && sim.ota_offers.contains(&S.to_string()) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let sim = c.gw.ows();
+    panic!(
+        "wave did not recover after gateway lost FLAG_OTA: flags={:08X} offers={:?} queue={:?}",
+        sim.flags,
+        sim.ota_offers,
+        c.firmware.pending_sensor_queue()
+    );
 }

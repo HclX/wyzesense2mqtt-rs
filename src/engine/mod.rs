@@ -392,6 +392,15 @@ impl Engine {
         if matches!(pkt.cmd(), commands::CMD_ALARM1 | commands::CMD_ALARM2) {
             return false;
         }
+        // Multiple OWS OTA offers/needs/dones in one wave produce identical 53F1 [10, 00] replies (#90).
+        if pkt.cmd() == ows::CMD_OWS_RESPONSE
+            && matches!(
+                pkt.payload_bytes().and_then(|b| b.first()),
+                Some(&(ows::SUB_OTA_OFFER | ows::SUB_OTA_NEED | ows::SUB_OTA_DONE))
+            )
+        {
+            return false;
+        }
         let now = std::time::Instant::now();
         while recent.front().is_some_and(|(_, t)| now.duration_since(*t) > RESEND_WINDOW) {
             recent.pop_front();

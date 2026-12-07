@@ -301,6 +301,116 @@ impl Firmware {
             None => format!("the relay didn't come back within {} minutes", RESTART_TIMEOUT.as_secs() / 60),
         })
     }
+
+    /// Streams a `gateway-contact-v1` CC1310 image through a bridged relay's `POST /contact/flash?mac=<MAC>&keep=1`.
+    /// Passing `keep=1` persists `skip_gwsync=1` on the relay so future reboots don't overwrite the new CC1310 firmware.
+    pub(super) async fn run_bridged_contact_update(&self, job: &Job, plan: &super::UpgradePlan) -> Result<(), String> {
+        let info = self
+            .fetch_relay_info(&job.device_path)
+            .await
+            .ok_or("the relay's address doesn't answer as an OpenWyzeSense relay")?;
+        let source = plan
+            .artifact_source
+            .as_ref()
+            .ok_or_else(|| format!("no firmware source resolved for {}", plan.product))?;
+        let (version, file, image) = self.fetch_single_for_source(source, &plan.product).await?;
+        info!(
+            "Updating bridged CC1310 gateway {} via {} ({}) to {}: {}",
+            job.dongle, info.url, info.chip, version, file
+        );
+        self.update(|j| {
+            j.current = plan.current_version.clone();
+            j.target = Some(version.clone());
+            j.step = Step::Flash;
+            j.phase = Some("sbl".into());
+            j.done = 0;
+            j.total = image.len();
+        });
+
+        let total = image.len();
+        let job_slot = Arc::clone(&self.job);
+        let tx = self.broadcast_tx.clone();
+        let chunks: Vec<Vec<u8>> = image.chunks(4096).map(|c| c.to_vec()).collect();
+        let mut sent = 0usize;
+        let mut last_pct = 0usize;
+        let stream = futures_util::stream::iter(chunks.into_iter().map(move |c| {
+            sent += c.len();
+            if let Some(j) = job_slot.lock().unwrap().as_mut() {
+                j.done = sent;
+            }
+            let pct = sent * 100 / total.max(1);
+            if pct != last_pct {
+                last_pct = pct;
+                let _ = tx.send(());
+            }
+            Ok::<_, std::io::Error>(c)
+        }));
+        let part = reqwest::multipart::Part::stream_with_length(reqwest::Body::wrap_stream(stream), total as u64)
+            .file_name(file.clone())
+            .mime_str("application/octet-stream")
+            .map_err(|e| e.to_string())?;
+        let url = format!("{}/contact/flash?mac={}&keep=1", info.url, job.dongle);
+        let mut req = reqwest::Client::new()
+            .post(&url)
+            .timeout(Duration::from_secs(180))
+            .multipart(reqwest::multipart::Form::new().part("image", part));
+        if let Some(s) = &self.bridge_token {
+            req = req.bearer_auth(s);
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| format!("uploading CC1310 firmware to relay: {}", e))?;
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        if status == reqwest::StatusCode::UNAUTHORIZED {
+            return Err("the relay refused the bridge auth token".into());
+        }
+        if !status.is_success() {
+            return Err(format!("the relay refused the CC1310 image ({}): {}", status, body.trim()));
+        }
+        info!("Relay {} flashed CC1310 {}: {}", info.url, job.dongle, body.trim());
+
+        self.update(|j| {
+            j.step = Step::Restart;
+            j.phase = None;
+            j.message = Some("CC1310 flashed (keep=1); waiting for relay to reconnect…".into());
+        });
+        let deadline = Instant::now() + Duration::from_secs(45);
+        let mut verified_ver = None;
+        while Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            if let Some(gw) = self.roaming.as_ref().and_then(|r| r.gateway_json(&job.dongle)) {
+                if let Some(v) = gw["version"].as_str() {
+                    if v == version || v.starts_with(&version) {
+                        verified_ver = Some(v.to_string());
+                        break;
+                    }
+                }
+            }
+        }
+        let msg = match &verified_ver {
+            Some(v) => format!("Updated bridged CC1310 to {} (startup auto-sync paused).", v),
+            None => format!("Flashed bridged CC1310 to {} ({}).", version, body.trim()),
+        };
+        self.update(|j| {
+            j.step = Step::Done;
+            j.phase = None;
+            j.message = Some(msg.clone());
+        });
+        self.record_history(super::OtaHistoryEntry {
+            time: super::unix_now(),
+            kind: super::DeviceKind::Dongle,
+            mac: job.dongle.clone(),
+            product: plan.product.clone(),
+            from_version: plan.current_version.clone(),
+            target_version: Some(verified_ver.unwrap_or(version)),
+            rule_source: plan.rule_source.clone(),
+            outcome: "done".into(),
+            message: Some(msg),
+        });
+        Ok(())
+    }
 }
 
 #[cfg(test)]

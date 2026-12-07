@@ -186,9 +186,9 @@ async fn the_bridge_token_serves_as_the_password() {
 }
 
 #[tokio::test]
-async fn a_usb_flash_is_refused_for_a_relay() {
+async fn a_usb_restore_is_refused_for_a_relay() {
     let c = ctx("guard", None, None, "v0.2.4 (ota_0)").await;
-    assert!(c.firmware.start_install(RELAY).await.unwrap_err().contains("relay"));
+    assert!(c.firmware.start_restore(RELAY).await.is_err());
 }
 
 #[tokio::test]
