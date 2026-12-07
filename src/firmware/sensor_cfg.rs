@@ -40,6 +40,19 @@ pub enum ConfigSyncStatus {
     Error,
 }
 
+/// Maximum time (seconds) a queued one-shot sensor action is retried across gateway restarts/handovers.
+const PENDING_ACTION_TTL_SECS: u64 = 6 * 3600;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingSensorAction {
+    pub seq: u8,
+    pub op: u8,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub data: Vec<u8>,
+    pub staged_gateway: String,
+    pub queued_at: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct SensorConfigShadow {
     #[serde(default)]
@@ -60,6 +73,10 @@ pub struct SensorConfigShadow {
     pub staged_gateway: Option<String>,
     #[serde(default)]
     pub pending_reset_all: bool,
+    /// Host-owned pending one-shot downlink actions (`IDENTIFY`, `PING`, `REBOOT`, etc.)
+    /// re-queued automatically across gateway restarts or roaming handovers (#78).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_actions: Vec<PendingSensorAction>,
     #[serde(default)]
     pub updated_at: u64,
 }
@@ -328,14 +345,50 @@ impl Firmware {
         Ok(ok1 && ok2 && ok3)
     }
 
-    /// Sends a one-shot `APP_OWS_CMD` action (`IDENTIFY`, `REBOOT`, `PING`) via `0x28`.
+    /// Sends a one-shot `APP_OWS_CMD` action (`IDENTIFY`, `REBOOT`, `PING`, `REQ_INFO`) via `0x28`.
     pub async fn send_sensor_action(&self, mac: &str, op: u8, data: &[u8]) -> Result<bool, String> {
         let up = mac.to_ascii_uppercase();
+        // Guard disruptive REBOOT during active OTA or unconfirmed probation image (#78 / openwyzesense#119).
+        if op == ows::CMD_REBOOT {
+            let ota_active = self
+                .pending_queue
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|q| q.mac == up && q.state.in_progress());
+            if ota_active {
+                return Err(format!("refusing REBOOT for {} while OTA is in progress", up));
+            }
+            let unconfirmed = self
+                .local
+                .sensor_manager
+                .lock()
+                .unwrap()
+                .get_sensors()
+                .get(&up)
+                .and_then(|s| s.ows_info.as_ref())
+                .is_some_and(|i| !i.confirmed);
+            if unconfirmed {
+                return Err(format!(
+                    "refusing REBOOT for {} while running an unconfirmed probation image",
+                    up
+                ));
+            }
+        }
         let gw = self.resolve_gateway_for_sensor(&up)?;
+        let now = unix_now();
         let seq = {
             let mut map = self.sensor_configs.lock().unwrap();
             let entry = map.entry(up.clone()).or_default();
             let s = entry.alloc_seq();
+            entry.pending_actions.retain(|a| a.op != op);
+            entry.pending_actions.push(PendingSensorAction {
+                seq: s,
+                op,
+                data: data.to_vec(),
+                staged_gateway: gw.clone(),
+                queued_at: now,
+            });
             save_config_shadows(&self.sensor_configs_path, &map);
             s
         };
@@ -427,6 +480,12 @@ impl Firmware {
                     changed = true;
                 }
                 _ => {
+                    let before = entry.pending_actions.len();
+                    entry.pending_actions.retain(|a| !(a.op == rsp.op && a.seq == rsp.seq));
+                    if entry.pending_actions.len() != before {
+                        entry.updated_at = now;
+                        changed = true;
+                    }
                     info!(
                         "OWS sensor {} cmd op=0x{:02X} seq={} status={}",
                         up, rsp.op, rsp.seq, rsp.status
@@ -465,6 +524,60 @@ impl Firmware {
             );
             if let Err(e) = self.set_sensor_config(&mac, desired, reset_all).await {
                 warn!("Failed to re-stage pending config for {} on {}: {}", mac, cur_gw, e);
+            }
+        }
+
+        // Reconcile host-owned pending one-shot actions across roaming handovers & TTL expiry (#78).
+        let now = unix_now();
+        let mut actions_to_restage: Vec<(String, PendingSensorAction)> = Vec::new();
+        {
+            let mut map = self.sensor_configs.lock().unwrap();
+            let mut pruned = false;
+            for (mac, entry) in map.iter_mut() {
+                let before = entry.pending_actions.len();
+                entry
+                    .pending_actions
+                    .retain(|a| now.saturating_sub(a.queued_at) < PENDING_ACTION_TTL_SECS);
+                if entry.pending_actions.len() != before {
+                    pruned = true;
+                }
+                for act in &entry.pending_actions {
+                    actions_to_restage.push((mac.clone(), act.clone()));
+                }
+            }
+            if pruned {
+                save_config_shadows(&self.sensor_configs_path, &map);
+            }
+        }
+        for (mac, act) in actions_to_restage {
+            let Ok(cur_gw) = self.resolve_gateway_for_sensor(&mac) else {
+                continue;
+            };
+            if cur_gw == act.staged_gateway {
+                continue;
+            }
+            let engine = { self.engines.lock().await.get(&cur_gw).cloned() };
+            let Some(mut engine) = engine else {
+                continue;
+            };
+            info!(
+                "Sensor {} roamed ({} -> {}); re-staging pending action op=0x{:02X} seq={}",
+                mac, act.staged_gateway, cur_gw, act.op, act.seq
+            );
+            if let Err(e) = engine.ows_send_sensor_cmd(&mac, act.seq, act.op, 0, &act.data).await {
+                warn!("Failed to re-stage pending action for {} on {}: {}", mac, cur_gw, e);
+            } else {
+                let mut map = self.sensor_configs.lock().unwrap();
+                if let Some(entry) = map.get_mut(&mac) {
+                    if let Some(a) = entry
+                        .pending_actions
+                        .iter_mut()
+                        .find(|a| a.op == act.op && a.seq == act.seq)
+                    {
+                        a.staged_gateway = cur_gw;
+                    }
+                    save_config_shadows(&self.sensor_configs_path, &map);
+                }
             }
         }
     }
