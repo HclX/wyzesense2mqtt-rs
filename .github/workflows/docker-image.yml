@@ -2,11 +2,12 @@ name: CI and Docker Image
 
 on:
   push:
-    # OpenWyzeSense builds: every push to ows (the 'ows' image). main and
-    # release, without OpenWyzeSense, build 'dev' and the version tags.
-    branches: [ "ows" ]
+    # Dev builds: every push to main (with OpenWyzeSense integrated)
+    branches: [ "main" ]
+    # Release builds: version tags (v1.0.0+)
+    tags: [ "v*.*.*" ]
   pull_request:
-    branches: [ "ows" ]
+    branches: [ "main" ]
 
 permissions:
   contents: read
@@ -70,8 +71,9 @@ jobs:
         with:
           images: ghcr.io/${{ github.repository }}
           tags: |
-            # Tag pushes to ows as 'ows'
-            type=raw,value=ows,enable=${{ github.ref == 'refs/heads/ows' }}
+            # Tag pushes to main as 'dev' (and keep 'ows' alias for existing users)
+            type=raw,value=dev,enable=${{ github.ref == 'refs/heads/main' }}
+            type=raw,value=ows,enable=${{ github.ref == 'refs/heads/main' }}
             # Tag PRs with pr-number
             type=ref,event=pr
             # Official Version tags (v1.2.3 -> 1.2.3, 1.2)
