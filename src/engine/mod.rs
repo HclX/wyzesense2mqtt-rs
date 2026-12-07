@@ -1053,6 +1053,32 @@ impl Engine {
         ows::parse_network(&p).map_err(|e| Error::new(ErrorKind::InvalidData, e))
     }
 
+    /// Sets the coordinator network identity (`PAN / Short / Ext`) in OWNV item 1.
+    /// Applies live without requiring a reboot or replug.
+    pub async fn ows_set_network(&mut self, id: ows::NetworkIdentity) -> Result<ows::NetworkIdentity> {
+        let p = self.ows_command(ows::build_set_network(id), OWS_TIMEOUT).await?;
+        let applied = ows::parse_network(&p).map_err(|e| Error::new(ErrorKind::InvalidData, e))?;
+        if applied != id {
+            return Err(Error::new(
+                ErrorKind::Other,
+                format!("gateway applied {} instead of requested {}", applied, id),
+            ));
+        }
+        Ok(applied)
+    }
+
+    /// Clears the gateway's OWNV sensor table (`OWS_NV_CLEAR`).
+    pub async fn ows_clear_sensors(&mut self) -> Result<()> {
+        let p = self.ows_command(ows::build_nv_clear(), OWS_TIMEOUT).await?;
+        match ows::parse_nv_clear(&p).map_err(|e| Error::new(ErrorKind::InvalidData, e))? {
+            ows::STATUS_OK => Ok(()),
+            status => Err(Error::new(
+                ErrorKind::Other,
+                format!("gateway refused to clear sensor table (status {:02X})", status),
+            )),
+        }
+    }
+
     /// Reads the gateway's whole sensor table (MAC, short address, type).
     pub async fn ows_sensor_table(&mut self) -> Result<Vec<ows::NvSensor>> {
         let mut table = Vec::new();

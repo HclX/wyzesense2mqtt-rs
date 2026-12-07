@@ -586,3 +586,95 @@ async fn removing_a_sensor_cleans_up_roaming_tables_and_conflicts() {
         "deleted sensor must be removed from roaming address conflicts"
     );
 }
+
+#[tokio::test]
+async fn joining_empty_gateway_copies_primary_network_and_enables_roaming() {
+    let net_a = NetworkIdentity { pan: 0x65FE, short: 0xD425, ext: 0x0012_4B00_204F_48FD };
+    let net_b = NetworkIdentity { pan: 0xC451, short: 0x4B12, ext: 0x0012_4B00_1DD2_D983 };
+    let a = VirtualDongle::new("GWAAAAAA", "0.0.0.47").with_ows(net_a, vec![entry(S, S_SHORT)]);
+    let b = VirtualDongle::new("GWBBBBBB", "0.0.0.47").with_ows(net_b, vec![]);
+
+    let mut w = World::new(RoamingConfig::default()).await;
+    w.connect(&a).await;
+    w.connect(&b).await;
+
+    assert_eq!(w.roaming.gateway_json("GWAAAAAA").unwrap()["roaming_status"], "joined");
+    assert_eq!(w.roaming.gateway_json("GWBBBBBB").unwrap()["roaming_status"], "needs_join");
+    assert_eq!((a.ows().flags, b.ows().flags), (0, 0), "different PANs: not roaming yet");
+
+    let res = w.roaming.join_primary_network("GWBBBBBB", false).await.expect("empty gateway joins without wipe");
+    assert_eq!(res["ok"], true);
+    assert_eq!(b.ows().network, net_a);
+    assert_eq!(w.roaming.gateway_json("GWBBBBBB").unwrap()["roaming_status"], "joined");
+    assert_eq!(
+        (a.ows().flags, b.ows().flags),
+        (ows::FLAG_ROAM, ows::FLAG_ROAM),
+        "auto_roam turns FLAG_ROAM on for both once they share the primary network"
+    );
+}
+
+#[tokio::test]
+async fn joining_non_empty_gateway_requires_confirm_wipe_and_avoids_short_collision() {
+    let net_a = NetworkIdentity { pan: 0x65FE, short: 0x1234, ext: 0x0012_4B00_204F_48FD };
+    let net_b = NetworkIdentity { pan: 0xC451, short: 0x4B12, ext: 0x0012_4B00_1DD2_D983 };
+    let a = VirtualDongle::new("GWAAAAAA", "0.0.0.47").with_ows(net_a, vec![entry(S, S_SHORT)]);
+    // Old sensor on B deliberately uses short address 0x1234 (colliding with net_a.short!)
+    // so apply_network would refuse if CLEAR did not run first.
+    let old_mac = "77C68193";
+    let b = VirtualDongle::new("GWBBBBBB", "0.0.0.47").with_ows(net_b, vec![entry(old_mac, 0x1234)]);
+
+    let mut w = World::new(RoamingConfig::default()).await;
+    w.connect(&a).await;
+    w.connect(&b).await;
+    w.sensors.lock().unwrap().assign_dongle("GWBBBBBB", &[old_mac.to_string()]);
+
+    match w.roaming.join_primary_network("GWBBBBBB", false).await {
+        Err(wyzesense2mqtt_rs::roaming::JoinError::NeedsConfirmation { sensors, .. }) => {
+            assert_eq!(sensors.len(), 1);
+            assert_eq!(sensors[0].mac, old_mac);
+        }
+        other => panic!("expected NeedsConfirmation, got {:?}", other),
+    }
+
+    let res = w.roaming.join_primary_network("GWBBBBBB", true).await.expect("confirmed wipe+join succeeds");
+    assert_eq!(res["cleared_sensors"], 1);
+    assert_eq!(b.ows().network, net_a);
+    assert!(b.ows().table.is_empty());
+    assert_eq!(w.owner(old_mac), None, "old sensor unassigned after wipe");
+    assert_eq!((a.ows().flags, b.ows().flags), (ows::FLAG_ROAM, ows::FLAG_ROAM));
+}
+
+#[tokio::test]
+async fn primary_network_persists_across_restart_and_can_be_switched() {
+    let dir = std::env::temp_dir().join(format!("wyze-roam-primary-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let owners_path = dir.join("owners.yaml");
+
+    let net_a = NetworkIdentity { pan: 0x65FE, short: 0xD425, ext: 0x0012_4B00_204F_48FD };
+    let net_b = NetworkIdentity { pan: 0xC451, short: 0x4B12, ext: 0x0012_4B00_1DD2_D983 };
+    let a = VirtualDongle::new("GWAAAAAA", "0.0.0.47").with_ows(net_a, vec![entry(S, S_SHORT)]);
+    let b = VirtualDongle::new("GWBBBBBB", "0.0.0.47").with_ows(net_b, vec![]);
+
+    {
+        let cfg = RoamingConfig { owners_path: Some(owners_path.clone()), ..Default::default() };
+        let mut w = World::new(cfg).await;
+        w.connect(&b).await; // empty connects first
+        w.connect(&a).await; // has 1 sensor -> takes over primary before lock
+        assert_eq!(w.roaming.status_json()["primary_network"]["origin_gateway"], "GWAAAAAA");
+
+        // Switch primary explicitly to B
+        w.roaming.set_primary_network("GWBBBBBB").await.unwrap();
+        assert_eq!(w.roaming.status_json()["primary_network"]["origin_gateway"], "GWBBBBBB");
+    }
+
+    // Restart: persisted primary_network (net_b / GWBBBBBB) is loaded from roaming.yaml and locked.
+    let a2 = VirtualDongle::new("GWAAAAAA", "0.0.0.47").with_ows(net_a, vec![entry(S, S_SHORT)]);
+    let cfg2 = RoamingConfig { owners_path: Some(owners_path.clone()), ..Default::default() };
+    let mut w2 = World::new(cfg2).await;
+    w2.connect(&a2).await;
+    assert_eq!(w2.roaming.status_json()["primary_network"]["origin_gateway"], "GWBBBBBB");
+    assert_eq!(w2.roaming.gateway_json("GWAAAAAA").unwrap()["roaming_status"], "needs_join");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

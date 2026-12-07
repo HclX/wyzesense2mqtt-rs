@@ -192,6 +192,8 @@ fn router(shared_state: Arc<WebState>) -> Router {
         .route("/api/raw", post(send_raw_packet))
         .route("/api/events", get(sse_handler))
         .route("/api/roaming", get(roaming_status))
+        .route("/api/roaming/join", post(roaming_join))
+        .route("/api/roaming/set-primary", post(roaming_set_primary))
         .route("/api/firmware", get(firmware_status))
         .route("/api/firmware/check", post(firmware_check))
         .route("/api/firmware/plan", post(firmware_plan))
@@ -825,6 +827,62 @@ async fn roaming_status(State(state): State<Arc<WebState>>) -> impl IntoResponse
     match &state.roaming {
         Some(r) => (StatusCode::OK, Json(json!({ "enabled": true, "status": r.status_json() }))),
         None => (StatusCode::OK, Json(json!({ "enabled": false }))),
+    }
+}
+
+#[derive(Deserialize)]
+struct RoamingJoinRequest {
+    gateway: String,
+    #[serde(default)]
+    confirm_wipe: bool,
+}
+
+#[derive(Deserialize)]
+struct RoamingSetPrimaryRequest {
+    gateway: String,
+}
+
+// --- POST /api/roaming/join ---
+async fn roaming_join(
+    State(state): State<Arc<WebState>>,
+    Json(req): Json<RoamingJoinRequest>,
+) -> impl IntoResponse {
+    let Some(r) = &state.roaming else {
+        return (StatusCode::NOT_FOUND, Json(json!({ "error": "roaming is not enabled" })));
+    };
+    match r.join_primary_network(&req.gateway, req.confirm_wipe).await {
+        Ok(res) => (StatusCode::OK, Json(res)),
+        Err(crate::roaming::JoinError::NeedsConfirmation {
+            gateway,
+            target_network,
+            sensors,
+        }) => (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "needs_confirm": true,
+                "gateway": gateway,
+                "target_network": target_network,
+                "affected_sensors": sensors,
+                "error": format!("Gateway {} currently has {} paired sensor(s) that will be cleared and require re-pairing.", gateway, sensors.len()),
+            })),
+        ),
+        Err(crate::roaming::JoinError::Error(msg)) => {
+            (StatusCode::BAD_REQUEST, Json(json!({ "error": msg })))
+        }
+    }
+}
+
+// --- POST /api/roaming/set-primary ---
+async fn roaming_set_primary(
+    State(state): State<Arc<WebState>>,
+    Json(req): Json<RoamingSetPrimaryRequest>,
+) -> impl IntoResponse {
+    let Some(r) = &state.roaming else {
+        return (StatusCode::NOT_FOUND, Json(json!({ "error": "roaming is not enabled" })));
+    };
+    match r.set_primary_network(&req.gateway).await {
+        Ok(res) => (StatusCode::OK, Json(res)),
+        Err(msg) => (StatusCode::BAD_REQUEST, Json(json!({ "error": msg }))),
     }
 }
 
@@ -1638,6 +1696,17 @@ const HTML_CONTENT: &str = concat!(r##"
         </div>
     </div>
 
+    <div id="roaming-join-modal" class="modal-backdrop" onclick="if(event.target===this)closeRoamingJoinModal()">
+        <div class="modal-panel p-5">
+            <div class="flex items-center justify-between mb-2">
+                <h3 id="roaming-join-title" class="font-bold text-base text-amber-400">🔄 Join Roaming Network</h3>
+                <button onclick="closeRoamingJoinModal()" class="text-slate-500 hover:text-slate-300 text-xl leading-none px-2">✕</button>
+            </div>
+            <div id="roaming-join-body" class="text-xs text-slate-300 space-y-3"></div>
+            <div id="roaming-join-actions" class="flex flex-wrap justify-end gap-2 mt-5"></div>
+        </div>
+    </div>
+
     <script>
         const API = "";
         let donglesData = { dongles: [], unassociated_sensors: [] };
@@ -2347,8 +2416,21 @@ const HTML_CONTENT: &str = concat!(r##"
             const ss = scanState[d.mac] || {active: false};
             const scanning = !!ss.active;
             const emac = esc(d.mac);
+            const hasOwsGw = (donglesData.dongles || []).some(g => !!g.openwyzesense);
+            const needsJoinBanner = d.openwyzesense && d.openwyzesense.roaming_status === "needs_join"
+                ? `<div class="mb-3 rounded-xl border border-amber-800/70 bg-amber-950/30 p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                    <div class="text-xs text-amber-200">
+                        <div class="font-semibold">🔄 Not on the primary Roaming network</div>
+                        <div class="text-[11px] text-amber-300/80 mt-0.5">This gateway is on <span class="font-mono">${esc(d.openwyzesense.network || "")}</span> instead of <span class="font-mono">${esc(d.openwyzesense.primary_network || "")}</span>. Re-initialize it to enable seamless Roaming.</div>
+                    </div>
+                    <button onclick="openRoamingJoinModal('${emac}')" class="shrink-0 py-2 px-3 bg-amber-600 hover:bg-amber-500 text-white text-xs font-semibold rounded-lg transition">Join Roaming Network…</button>
+                </div>`
+                : (!d.openwyzesense && d.transport !== 'bridge' && hasOwsGw
+                    ? `<div class="mb-3 rounded-xl border border-slate-700/80 bg-slate-900/60 p-2.5 text-[11px] text-slate-400">💡 Stock firmware cannot participate in Roaming. Install OpenWyzeSense firmware below to join the Roaming network.</div>`
+                    : '');
             const pairBtn = `<button data-pair-btn="${emac}" onclick="toggleScan('${emac}')" class="w-full py-2.5 ${scanning ? 'bg-rose-700 hover:bg-rose-600' : 'bg-teal-600 hover:bg-teal-500'} text-white text-xs font-semibold rounded-lg transition">${scanning ? `⏹ Stop scan${ss.secondsLeft != null ? ` (${ss.secondsLeft}s)` : ""}` : "📡 Pair new sensor"}</button>`;
             return `<div class="mt-4 border-t border-slate-800/60 pt-3">
+                ${needsJoinBanner}
                 <div class="text-[10px] uppercase tracking-wide text-slate-600 mb-2">⚙️ Actions</div>
                 <div class="grid grid-cols-1 lg:grid-cols-2 gap-3">
                     <div class="rounded-xl border border-slate-800 bg-slate-900/40 p-3">
@@ -2405,6 +2487,7 @@ const HTML_CONTENT: &str = concat!(r##"
                             ${d.scanning ? '<span class="tag border border-amber-900 bg-amber-950/20 text-amber-400">SCANNING</span>' : ''}
                             <span class="tag border border-slate-800 text-slate-400">${n} sensor${n !== 1 ? 's' : ''}</span>
                             ${d.openwyzesense ? `<span class="tag border border-emerald-900 bg-emerald-950/20 text-emerald-400">OpenWyzeSense ${esc(d.openwyzesense.version || "")}${d.openwyzesense.roaming ? ' · roaming' : ''}</span>` : (d.transport !== 'bridge' ? '<span class="tag border border-slate-800 text-slate-500">Stock firmware</span>' : '')}
+                            ${d.openwyzesense && d.openwyzesense.roaming_status === 'needs_join' ? `<span class="tag border border-amber-800 bg-amber-950/40 text-amber-300">Not on Roaming network</span>` : ''}
                         </div>
                         <div class="flex items-center gap-2 mt-0.5 flex-wrap">
                             <span class="text-xs text-slate-500 font-mono">${emac}</span>
@@ -2422,7 +2505,14 @@ const HTML_CONTENT: &str = concat!(r##"
             const list = dongles || [];
             if (!list.length) return '';
             const anyScanning = list.some(d => d.scanning);
+            const unjoined = list.filter(d => d.openwyzesense && d.openwyzesense.roaming_status === "needs_join");
             const names = list.map(d => esc(d.name || d.mac)).join(", ");
+            const unjoinedBanner = unjoined.length
+                ? `<div class="border-t border-amber-900/50 bg-amber-950/25 px-4 sm:px-5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-200">
+                    <span>🔄 <strong>${unjoined.length}</strong> gateway${unjoined.length > 1 ? 's' : ''} (${unjoined.map(g => esc(g.name || g.mac)).join(', ')}) ${unjoined.length > 1 ? 'are' : 'is'} not on the primary Roaming network yet.</span>
+                    <button onclick="event.stopPropagation();openRoamingJoinModal('${esc(unjoined[0].mac)}')" class="py-1 px-2.5 bg-amber-600 hover:bg-amber-500 text-white text-[11px] font-semibold rounded-lg transition">Join Roaming…</button>
+                </div>`
+                : '';
             return `<div class="bg-slate-900 rounded-2xl border border-slate-800 shadow-xl overflow-hidden">
                 <div class="px-4 sm:px-5 py-3 flex items-center justify-between gap-2 cursor-pointer hover:bg-slate-800/40 transition" onclick="toggleGatewaysFolder()" onkeydown="if(event.target===event.currentTarget&&(event.key==='Enter'||event.key===' ')){event.preventDefault();toggleGatewaysFolder()}" tabindex="0">
                     <div class="flex items-center gap-2.5 shrink-0">
@@ -2430,9 +2520,11 @@ const HTML_CONTENT: &str = concat!(r##"
                         <span class="font-bold text-sm text-slate-200">🕹️ Gateways</span>
                         <span class="tag border border-slate-800 text-slate-400">${list.length}</span>
                         ${anyScanning ? '<span class="tag border border-amber-900 bg-amber-950/20 text-amber-400">SCANNING</span>' : ''}
+                        ${unjoined.length ? `<span class="tag border border-amber-800 bg-amber-950/40 text-amber-300">${unjoined.length} needs join</span>` : ''}
                     </div>
                     <div class="text-xs text-slate-500 font-mono truncate min-w-0">${names}</div>
                 </div>
+                ${unjoinedBanner}
                 <div id="gateways-folder-body" class="dongle-detail${gatewaysFolderOpen ? ' open' : ''}">
                     <div class="dongle-detail-inner">
                         <div class="border-t border-slate-800/60">${list.map(dongleCard).join("")}</div>
@@ -2527,8 +2619,68 @@ const HTML_CONTENT: &str = concat!(r##"
                 btn.classList.toggle("hover:bg-teal-500", !s.active);
             });
         }
-        async function toggleScan(mac) {
+        function closeRoamingJoinModal() {
+            const m = document.getElementById("roaming-join-modal");
+            if (m) m.classList.remove("open");
+        }
+        function openRoamingJoinModal(mac) {
+            const d = (donglesData.dongles || []).find(g => g.mac === mac);
+            if (!d || !d.openwyzesense) return;
+            const emac = esc(mac);
+            const sensors = d.sensors || [];
+            const targetNet = d.openwyzesense.primary_network || roamingData?.status?.primary_network?.network || "(primary)";
+            const title = document.getElementById("roaming-join-title");
+            const body = document.getElementById("roaming-join-body");
+            const actions = document.getElementById("roaming-join-actions");
+            title.textContent = `🔄 Join Roaming Network — ${d.name || mac}`;
+            const affectedHtml = sensors.length
+                ? `<div class="rounded-xl border border-rose-900/70 bg-rose-950/30 p-3 space-y-1.5">
+                    <div class="font-semibold text-rose-300">⚠️ ${sensors.length} sensor${sensors.length > 1 ? 's' : ''} currently paired on this gateway will be cleared and must be re-paired:</div>
+                    <ul class="list-disc pl-5 text-[11px] text-rose-200/90 space-y-0.5">${sensors.map(s => `<li><strong>${esc(s.name || s.mac)}</strong> <span class="font-mono text-rose-300/70">(${esc(s.mac)})</span></li>`).join('')}</ul>
+                </div>`
+                : `<div class="rounded-xl border border-emerald-900/60 bg-emerald-950/20 p-3 text-emerald-300">This gateway has no paired sensors. Joining is non-destructive and applies live without replugging.</div>`;
+            body.innerHTML = `<p>Re-initialize <strong>${esc(d.name || mac)}</strong> (<span class="font-mono">${emac}</span>) from <span class="font-mono text-slate-400">${esc(d.openwyzesense.network || "")}</span> to the primary Roaming network <span class="font-mono text-teal-300">${esc(targetNet)}</span>?</p>${affectedHtml}`;
+            actions.innerHTML = `<button onclick="setPrimaryGateway('${emac}')" class="mr-auto py-2 px-3 bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold rounded-xl border border-slate-700">Make this gateway primary instead</button>
+                <button onclick="closeRoamingJoinModal()" class="py-2 px-3 bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold rounded-xl">Cancel</button>
+                <button onclick="confirmRoamingJoin('${emac}', ${sensors.length > 0 ? 'true' : 'false'})" class="py-2 px-4 ${sensors.length ? 'bg-rose-600 hover:bg-rose-500' : 'bg-amber-600 hover:bg-amber-500'} text-white text-xs font-semibold rounded-xl">${sensors.length ? 'Wipe & Join Roaming Network' : 'Confirm & Join'}</button>`;
+            document.getElementById("roaming-join-modal").classList.add("open");
+        }
+        async function confirmRoamingJoin(mac, confirmWipe) {
+            try {
+                const {ok, data} = await postJson("/api/roaming/join", {gateway: mac, confirm_wipe: !!confirmWipe});
+                if (!ok) {
+                    toast(data.error || "Failed to join Roaming network", "error");
+                    return;
+                }
+                closeRoamingJoinModal();
+                toast(`${dongleName(mac)} joined Roaming network (${data.network || ""})`, "ok");
+                await loadDongles();
+            } catch (e) { toast("Failed to join Roaming network", "error"); }
+        }
+        async function setPrimaryGateway(mac) {
+            try {
+                const {ok, data} = await postJson("/api/roaming/set-primary", {gateway: mac});
+                if (!ok) { toast(data.error || "Failed to set primary network", "error"); return; }
+                closeRoamingJoinModal();
+                toast(`Primary Roaming network switched to ${dongleName(mac)}`, "ok");
+                await loadDongles();
+            } catch (e) { toast("Failed to set primary network", "error"); }
+        }
+        async function toggleScan(mac, skipJoinPrompt) {
             const ss = scanState[mac] || {active: false};
+            if (!ss.active && !skipJoinPrompt) {
+                const d = (donglesData.dongles || []).find(g => g.mac === mac);
+                if (d && d.openwyzesense && d.openwyzesense.roaming_status === "needs_join") {
+                    const emac = esc(mac);
+                    document.getElementById("roaming-join-title").textContent = "⚠️ Gateway not on Roaming network";
+                    document.getElementById("roaming-join-body").innerHTML = `<p><strong>${esc(d.name || mac)}</strong> is not on the primary Roaming network yet. Sensors paired on it now will need to be re-paired if you join Roaming later.</p>`;
+                    document.getElementById("roaming-join-actions").innerHTML = `<button onclick="closeRoamingJoinModal()" class="py-2 px-3 bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold rounded-xl">Cancel</button>
+                        <button onclick="closeRoamingJoinModal();toggleScan('${emac}', true)" class="py-2 px-3 bg-slate-700 hover:bg-slate-600 text-slate-200 text-xs font-semibold rounded-xl">Pair Anyway</button>
+                        <button onclick="openRoamingJoinModal('${emac}')" class="py-2 px-4 bg-amber-600 hover:bg-amber-500 text-white text-xs font-semibold rounded-xl">Join Roaming First</button>`;
+                    document.getElementById("roaming-join-modal").classList.add("open");
+                    return;
+                }
+            }
             try {
                 const {ok, data} = await postJson("/api/scan", {enable: !ss.active, dongle_mac: mac});
                 if (!ok) { toast(data.error || "Scan toggle failed", "error"); return; }
