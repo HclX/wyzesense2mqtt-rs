@@ -44,6 +44,8 @@ pub struct OwsSim {
     pub net_key: Option<[u8; 16]>,
     /// Sensor MACs queued for remote Secured Link provisioning via `OWS_SUB_PROVISION_KEY` (`0x2A`).
     pub provisioned_macs: Vec<String>,
+    /// Downlink sensor commands queued via `OWS_SUB_SENSOR_CMD` (`0x28`): `(mac, seq, op, data)`.
+    pub sensor_cmds: Vec<(String, u8, u8, Vec<u8>)>,
 }
 
 /// A virtual Wyze Sense dongle for integration testing.
@@ -153,6 +155,7 @@ impl VirtualDongle {
             ota_cancels: 0,
             net_key: None,
             provisioned_macs: Vec::new(),
+            sensor_cmds: Vec::new(),
         }));
         let state = Arc::clone(&sim);
         me.transport.set_handler(Box::new(move |pkt| Self::ows_answer(&mut state.lock().unwrap(), pkt)));
@@ -319,6 +322,18 @@ impl VirtualDongle {
                     vec![ows::SUB_PROVISION_KEY, ows::STATUS_OK]
                 } else {
                     vec![ows::SUB_PROVISION_KEY, 0xE0]
+                }
+            }
+            (ows::SUB_SENSOR_CMD, n) if n >= 13 => {
+                let mac = String::from_utf8_lossy(&p[1..9]).to_string();
+                let seq = p[9];
+                let op = p[10];
+                let len = p[12] as usize;
+                if n == 13 + len && sim.table.iter().any(|s| s.mac == mac) {
+                    sim.sensor_cmds.push((mac, seq, op, p[13..].to_vec()));
+                    vec![ows::SUB_SENSOR_CMD, ows::STATUS_OK]
+                } else {
+                    vec![ows::SUB_SENSOR_CMD, 0xE0]
                 }
             }
             _ => return None,

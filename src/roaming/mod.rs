@@ -1215,6 +1215,125 @@ impl Roaming {
 
     /// Switches the persisted primary Roaming network to the identity currently
     /// carried by `gateway`.
+    /// Returns the persisted primary Roaming network identity, if established.
+    pub fn primary_network_identity(&self) -> Option<ows::NetworkIdentity> {
+        self.state
+            .lock()
+            .unwrap()
+            .primary_network
+            .as_ref()
+            .map(|p| p.identity)
+    }
+
+    /// Returns true if `gateway` is known and currently running on the primary Roaming network.
+    pub fn is_on_primary_network(&self, gateway: &str) -> bool {
+        let up = gateway.to_ascii_uppercase();
+        let st = self.state.lock().unwrap();
+        let Some(p) = st.primary_network.as_ref() else {
+            return false;
+        };
+        st.gateways.get(&up).is_some_and(|g| g.identity == p.identity)
+    }
+
+    /// Pick an online gateway on the primary Roaming network and an unused short address
+    /// for a sensor migrating from another PAN.
+    pub fn pick_primary_migration_target(
+        &self,
+        reserved_shorts: &std::collections::HashSet<u16>,
+    ) -> Option<(String, ows::NetworkIdentity, u16)> {
+        let st = self.state.lock().unwrap();
+        let primary = st.primary_network.as_ref()?;
+        let id = primary.identity;
+
+        let mut used: std::collections::HashSet<u16> = reserved_shorts.clone();
+        used.insert(0x0000);
+        used.insert(0xFFFF);
+        used.insert(id.short);
+
+        let mut target_gw: Option<(String, usize)> = None;
+        for (mac, g) in &st.gateways {
+            if g.identity != id {
+                continue;
+            }
+            for s in &g.table {
+                used.insert(s.short);
+            }
+            if g.online {
+                let count = g.table.len();
+                let replace = match &target_gw {
+                    None => true,
+                    Some((cur_mac, cur_count)) => {
+                        count < *cur_count
+                            || (count == *cur_count && *mac == primary.origin_gateway && *cur_mac != primary.origin_gateway)
+                    }
+                };
+                if replace {
+                    target_gw = Some((mac.clone(), count));
+                }
+            }
+        }
+        let (gw_mac, _) = target_gw?;
+        let chosen = (ows::ADDR_FIRST..=ows::ADDR_LAST).find(|a| !used.contains(a))?;
+        Some((gw_mac, id, chosen))
+    }
+
+    /// Pre-register a migrating sensor on a primary-network gateway's table before
+    /// sending `OWS_CMD_SET_NETWORK` on the old gateway.
+    pub async fn register_migrating_sensor(
+        &self,
+        target_gw: &str,
+        mac: &str,
+        short: u16,
+        sensor_type: u8,
+    ) -> Result<(), String> {
+        let target_gw = target_gw.to_ascii_uppercase();
+        let mac = mac.to_ascii_uppercase();
+        let mut engine = self
+            .engine(&target_gw)
+            .await
+            .ok_or_else(|| format!("target gateway {} is not connected", target_gw))?;
+        engine
+            .ows_add_sensor(&mac, short, sensor_type)
+            .await
+            .map_err(|e| format!("registering {} on {}: {}", mac, target_gw, e))?;
+        {
+            let mut st = self.state.lock().unwrap();
+            if let Some(g) = st.gateways.get_mut(&target_gw) {
+                g.table.retain(|e| e.mac != mac);
+                g.table.push(ows::NvSensor {
+                    mac: mac.clone(),
+                    short,
+                    sensor_type,
+                });
+            }
+        }
+        let _ = self.broadcast_tx.send(());
+        Ok(())
+    }
+
+    /// Remove a sensor from a gateway's table (e.g. from the old gateway after migration completes,
+    /// or from the target gateway if the sensor refused `OWS_CMD_SET_NETWORK`).
+    pub async fn remove_sensor_from_gateway(&self, gateway: &str, mac: &str) -> Result<(), String> {
+        let gateway = gateway.to_ascii_uppercase();
+        let mac = mac.to_ascii_uppercase();
+        let mut engine = self
+            .engine(&gateway)
+            .await
+            .ok_or_else(|| format!("gateway {} is not connected", gateway))?;
+        engine
+            .delete_sensor(&mac)
+            .await
+            .map_err(|e| format!("deleting {} from {}: {}", mac, gateway, e))?;
+        {
+            let mut st = self.state.lock().unwrap();
+            if let Some(g) = st.gateways.get_mut(&gateway) {
+                g.table.retain(|e| e.mac != mac);
+            }
+        }
+        let _ = self.broadcast_tx.send(());
+        Ok(())
+    }
+
     pub async fn set_primary_network(&self, gateway: &str) -> Result<serde_json::Value, String> {
         let gateway = gateway.to_ascii_uppercase();
         let chosen = {

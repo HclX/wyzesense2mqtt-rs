@@ -49,6 +49,42 @@ pub fn save_pending_enrollments(path: &Path, map: &BTreeMap<String, PendingEnrol
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingMigration {
+    pub mac: String,
+    pub source_gateway: String,
+    pub target_gateway: String,
+    pub target_pan: u16,
+    pub target_coord: u16,
+    pub target_short: u16,
+    pub sensor_type: u8,
+    pub seq: u8,
+    #[serde(default)]
+    pub registered_on_target: bool,
+    pub queued_at: u64,
+    #[serde(default)]
+    pub last_staged_at: u64,
+}
+
+pub fn load_pending_migrations(path: &Path) -> BTreeMap<String, PendingMigration> {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_yaml::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_pending_migrations(path: &Path, map: &BTreeMap<String, PendingMigration>) {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let tmp = path.with_extension("tmp");
+    if let Ok(yaml) = serde_yaml::to_string(map) {
+        if std::fs::write(&tmp, yaml).is_ok() {
+            let _ = std::fs::rename(&tmp, path);
+        }
+    }
+}
+
 /// Default parameter IDs queried on `refresh_sensor_config` when `CFG_LIST` hasn't returned yet.
 const DEFAULT_QUERY_IDS: &[u8] = &[
     ows::CFG_TYPE,
@@ -513,6 +549,44 @@ impl Firmware {
                     entry.updated_at = now;
                     changed = true;
                 }
+                ows::CMD_SET_NETWORK => {
+                    if rsp.status == ows::CMD_STATUS_OK {
+                        info!(
+                            "Sensor {} accepted OWS_CMD_SET_NETWORK (seq={}); awaiting check-in on primary Roaming network",
+                            up, rsp.seq
+                        );
+                    } else {
+                        warn!(
+                            "Sensor {} rejected OWS_CMD_SET_NETWORK (seq={}, status={}); cancelling migration",
+                            up, rsp.seq, rsp.status
+                        );
+                        let removed = {
+                            let mut migs = self.pending_migrations.lock().unwrap();
+                            let r = migs.remove(&up);
+                            if r.is_some() {
+                                save_pending_migrations(&self.migrate_path, &migs);
+                            }
+                            r
+                        };
+                        if let Some(m) = removed {
+                            if m.registered_on_target {
+                                if let Some(roaming) = self.roaming.clone() {
+                                    let target_gw = m.target_gateway.clone();
+                                    let mac = m.mac.clone();
+                                    tokio::spawn(async move {
+                                        if let Err(e) = roaming.remove_sensor_from_gateway(&target_gw, &mac).await {
+                                            warn!(
+                                                "Roaming migration cleanup failed for {} on {}: {}",
+                                                mac, target_gw, e
+                                            );
+                                        }
+                                    });
+                                }
+                            }
+                            changed = true;
+                        }
+                    }
+                }
                 _ => {
                     let before = entry.pending_actions.len();
                     entry.pending_actions.retain(|a| !(a.op == rsp.op && a.seq == rsp.seq));
@@ -806,6 +880,296 @@ impl Firmware {
                 }
                 Err(e) => {
                     warn!("Failed to stage OWS_SUB_PROVISION_KEY for {} on {}: {}", entry.mac, cur_gw, e);
+                }
+            }
+        }
+        if staged_now > 0 {
+            let _ = self.broadcast_tx.send(());
+        }
+        staged_now
+    }
+
+    /// MACs currently queued for remote cross-PAN Roaming migration (`OWS_CMD_SET_NETWORK`).
+    pub fn migrating_sensors(&self) -> Vec<String> {
+        self.pending_migrations.lock().unwrap().keys().cloned().collect()
+    }
+
+    /// Enqueue one (`mac`), all OWS sensors on a non-primary `gateway`, or all OWS sensors
+    /// on any non-primary gateway for remote cross-PAN migration to the primary Roaming network.
+    pub async fn migrate_sensors_to_roaming(
+        &self,
+        gateway: Option<&str>,
+        mac: Option<&str>,
+    ) -> Result<serde_json::Value, String> {
+        let roaming = self
+            .roaming
+            .as_ref()
+            .ok_or_else(|| "Roaming is not enabled".to_string())?;
+        let primary_id = roaming
+            .primary_network_identity()
+            .ok_or_else(|| "No primary Roaming network established yet".to_string())?;
+
+        if let Some(gw) = gateway {
+            if roaming.is_on_primary_network(gw) {
+                return Err(format!("Gateway {} is already on the primary Roaming network", gw));
+            }
+        }
+
+        // Collect eligible (mac, source_gateway, sensor_type) candidates.
+        let candidates: Vec<(String, String, u8)> = {
+            let mgr = self.local.sensor_manager.lock().unwrap();
+            if let Some(m) = mac {
+                let up = m.to_ascii_uppercase();
+                let sensor = mgr
+                    .get_sensors()
+                    .get(&up)
+                    .ok_or_else(|| format!("sensor {} not found", up))?;
+                if sensor.ows_info.is_none() {
+                    return Err(format!("sensor {} is not an OpenWyzeSense sensor", up));
+                }
+                let src_gw = sensor
+                    .dongle_mac
+                    .clone()
+                    .ok_or_else(|| format!("sensor {} has no known gateway", up))?;
+                if roaming.is_on_primary_network(&src_gw) {
+                    return Err(format!("sensor {} is already on the primary Roaming network", up));
+                }
+                vec![(up, src_gw, sensor.sensor_type.to_u8())]
+            } else {
+                let gw_filter = gateway.map(|g| g.to_ascii_uppercase());
+                mgr.get_sensors()
+                    .values()
+                    .filter_map(|s| {
+                        s.ows_info.as_ref()?;
+                        let src_gw = s.dongle_mac.as_ref()?;
+                        if let Some(ref want) = gw_filter {
+                            if !src_gw.eq_ignore_ascii_case(want) {
+                                return None;
+                            }
+                        } else if roaming.is_on_primary_network(src_gw) {
+                            return None;
+                        }
+                        Some((s.mac.clone(), src_gw.to_ascii_uppercase(), s.sensor_type.to_u8()))
+                    })
+                    .collect()
+            }
+        };
+
+        let now = unix_now();
+        let mut added = 0usize;
+        {
+            let mut migs = self.pending_migrations.lock().unwrap();
+            let mut reserved: std::collections::HashSet<u16> =
+                migs.values().map(|m| m.target_short).collect();
+            for (sensor_mac, src_gw, sensor_type) in &candidates {
+                if migs.contains_key(sensor_mac) {
+                    continue;
+                }
+                let (target_gw, target_id, target_short) = roaming
+                    .pick_primary_migration_target(&reserved)
+                    .ok_or_else(|| {
+                        "No online gateway on the primary Roaming network (or address space exhausted)".to_string()
+                    })?;
+                reserved.insert(target_short);
+                let seq = {
+                    let mut cfg_map = self.sensor_configs.lock().unwrap();
+                    let entry = cfg_map.entry(sensor_mac.clone()).or_default();
+                    let s = entry.next_seq;
+                    entry.next_seq = entry.next_seq.wrapping_add(1).max(1);
+                    save_config_shadows(&self.sensor_configs_path, &cfg_map);
+                    s
+                };
+                migs.insert(
+                    sensor_mac.clone(),
+                    PendingMigration {
+                        mac: sensor_mac.clone(),
+                        source_gateway: src_gw.clone(),
+                        target_gateway: target_gw,
+                        target_pan: target_id.pan,
+                        target_coord: target_id.short,
+                        target_short,
+                        sensor_type: *sensor_type,
+                        seq,
+                        registered_on_target: false,
+                        queued_at: now,
+                        last_staged_at: 0,
+                    },
+                );
+                added += 1;
+            }
+            if added > 0 {
+                save_pending_migrations(&self.migrate_path, &migs);
+            }
+        }
+        let _ = self.broadcast_tx.send(());
+        let staged = self.reconcile_pending_migrations().await;
+        Ok(serde_json::json!({
+            "ok": true,
+            "target_network": primary_id.to_string(),
+            "queued": candidates.len(),
+            "added": added,
+            "staged": staged,
+            "migrating": self.migrating_sensors(),
+        }))
+    }
+
+    /// Reconcile host-owned cross-PAN Roaming migrations:
+    /// - Detect completion once a sensor reports on a primary-network gateway, then remove it
+    ///   from its old source gateway so that gateway can cleanly join Roaming.
+    /// - Pre-register on the target primary gateway BEFORE staging `OWS_CMD_SET_NETWORK (0x08)`
+    ///   on the old source gateway.
+    /// - Defer sensors with active OTA or unconfirmed probation images; refresh before the 6 h TTL.
+    pub(super) async fn reconcile_pending_migrations(&self) -> usize {
+        let Some(roaming) = self.roaming.clone() else {
+            return 0;
+        };
+        let now = unix_now();
+        let mut completed: Vec<(String, String)> = Vec::new();
+        let entries: Vec<PendingMigration> = {
+            let mgr = self.local.sensor_manager.lock().unwrap();
+            let mut migs = self.pending_migrations.lock().unwrap();
+            let mut pruned = false;
+            migs.retain(|mac, m| match mgr.get_sensors().get(mac) {
+                Some(s) => {
+                    if let Some(cur_gw) = &s.dongle_mac {
+                        if roaming.is_on_primary_network(cur_gw) {
+                            completed.push((mac.clone(), m.source_gateway.clone()));
+                            pruned = true;
+                            return false;
+                        }
+                    }
+                    true
+                }
+                None => {
+                    pruned = true;
+                    false
+                }
+            });
+            if pruned {
+                save_pending_migrations(&self.migrate_path, &migs);
+            }
+            migs.values().cloned().collect()
+        };
+
+        if !completed.is_empty() {
+            for (mac, src_gw) in &completed {
+                info!(
+                    "Remote Roaming migration completed for {}; removing from old gateway {}",
+                    mac, src_gw
+                );
+                if let Err(e) = roaming.remove_sensor_from_gateway(src_gw, mac).await {
+                    warn!(
+                        "Could not remove migrated sensor {} from old gateway {} (will clear on Join Roaming): {}",
+                        mac, src_gw, e
+                    );
+                }
+            }
+            let _ = self.broadcast_tx.send(());
+        }
+
+        if entries.is_empty() {
+            return 0;
+        }
+
+        let mut in_flight_per_gw: HashMap<String, usize> = HashMap::new();
+        for m in &entries {
+            if m.last_staged_at > 0 && now.saturating_sub(m.last_staged_at) < ENROLL_RESTAGE_INTERVAL_SECS {
+                *in_flight_per_gw.entry(m.source_gateway.clone()).or_insert(0) += 1;
+            }
+        }
+
+        let mut staged_now = 0usize;
+        for mut m in entries {
+            // Defer while OTA is in progress or sensor is on unconfirmed probation.
+            let ota_busy = self
+                .pending_queue
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|q| q.mac == m.mac && q.state.in_progress());
+            if ota_busy {
+                continue;
+            }
+            let unconfirmed = self
+                .local
+                .sensor_manager
+                .lock()
+                .unwrap()
+                .get_sensors()
+                .get(&m.mac)
+                .and_then(|s| s.ows_info.as_ref())
+                .is_some_and(|i| !i.confirmed);
+            if unconfirmed {
+                continue;
+            }
+
+            // Step 1: Pre-register sensor on the target primary-network gateway BEFORE telling the sensor to move.
+            if !m.registered_on_target {
+                match roaming
+                    .register_migrating_sensor(&m.target_gateway, &m.mac, m.target_short, m.sensor_type)
+                    .await
+                {
+                    Ok(()) => {
+                        m.registered_on_target = true;
+                        let mut migs = self.pending_migrations.lock().unwrap();
+                        if let Some(entry) = migs.get_mut(&m.mac) {
+                            entry.registered_on_target = true;
+                        }
+                        save_pending_migrations(&self.migrate_path, &migs);
+                    }
+                    Err(e) => {
+                        warn!(
+                            "Roaming migration: failed to pre-register {} on target gateway {}: {}",
+                            m.mac, m.target_gateway, e
+                        );
+                        continue;
+                    }
+                }
+            }
+
+            // Step 2: Stage OWS_CMD_SET_NETWORK (0x08) on the old source gateway.
+            let needs_stage = m.last_staged_at == 0
+                || now.saturating_sub(m.last_staged_at) >= ENROLL_RESTAGE_INTERVAL_SECS;
+            if !needs_stage {
+                continue;
+            }
+            let count = in_flight_per_gw.entry(m.source_gateway.clone()).or_insert(0);
+            if *count >= MAX_IN_FLIGHT_ENROLL_PER_GW {
+                continue;
+            }
+            let engine = { self.engines.lock().await.get(&m.source_gateway).cloned() };
+            let Some(mut engine) = engine else {
+                continue;
+            };
+            let payload = ows::build_set_network_cmd(m.target_pan, m.target_coord, m.target_short);
+            match engine
+                .ows_send_sensor_cmd(&m.mac, m.seq, ows::CMD_SET_NETWORK, 0, &payload)
+                .await
+            {
+                Ok(true) => {
+                    *count += 1;
+                    staged_now += 1;
+                    let mut migs = self.pending_migrations.lock().unwrap();
+                    if let Some(entry) = migs.get_mut(&m.mac) {
+                        entry.last_staged_at = now;
+                    }
+                    save_pending_migrations(&self.migrate_path, &migs);
+                    info!(
+                        "Staged OWS_CMD_SET_NETWORK for {} on {} -> PAN {:04X} coord {:04X} short {:04X} (target gw {})",
+                        m.mac, m.source_gateway, m.target_pan, m.target_coord, m.target_short, m.target_gateway
+                    );
+                }
+                Ok(false) => {
+                    warn!(
+                        "Gateway {} refused OWS_CMD_SET_NETWORK for {} (not in table or queue full)",
+                        m.source_gateway, m.mac
+                    );
+                }
+                Err(e) => {
+                    warn!(
+                        "Failed to stage OWS_CMD_SET_NETWORK for {} on {}: {}",
+                        m.mac, m.source_gateway, e
+                    );
                 }
             }
         }

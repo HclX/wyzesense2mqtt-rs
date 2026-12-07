@@ -36,6 +36,7 @@ pub const CMD_REBOOT: u8 = 0x04;
 pub const CMD_CFG_GET: u8 = 0x05;
 pub const CMD_CFG_SET: u8 = 0x06;
 pub const CMD_CFG_LIST: u8 = 0x07;
+pub const CMD_SET_NETWORK: u8 = 0x08;
 
 pub const CMD_STATUS_OK: u8 = 0;
 pub const CMD_STATUS_UNSUPPORTED: u8 = 1;
@@ -104,6 +105,15 @@ pub fn parse_flags(p: &[u8]) -> Result<Flags, String> {
         enabled: u32::from_be_bytes([p[1], p[2], p[3], p[4]]),
         supported: u32::from_be_bytes([p[5], p[6], p[7], p[8]]),
     })
+}
+
+/// Build the 6-byte payload for `OWS_CMD_SET_NETWORK (0x08)`:
+/// `[pan_be16, coord_be16, short_be16]`.
+pub fn build_set_network_cmd(pan: u16, coord: u16, short_addr: u16) -> [u8; 6] {
+    let p = pan.to_be_bytes();
+    let c = coord.to_be_bytes();
+    let s = short_addr.to_be_bytes();
+    [p[0], p[1], c[0], c[1], s[0], s[1]]
 }
 
 /// Request payload for `OWS_SUB_NET_KEY` (`0x07`): `[]` to query, or `[key(16)]` to push into RAM.
