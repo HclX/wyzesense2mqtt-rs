@@ -908,6 +908,44 @@ impl Firmware {
     /// Runs waves sequentially on one gateway until no active items remain for `gateway`.
     async fn run_gateway_worker(self: &Arc<Self>, gateway: &str, wake: Arc<tokio::sync::Notify>) {
         loop {
+            // Re-check latest ows_info before staging (#76): if a queued sensor was updated
+            // meanwhile (by wire, another host, or a newer wave), mark it already up to date
+            // instead of staging an offer that will be refused.
+            let mut stale_done: Vec<PendingSensorOta> = Vec::new();
+            let now = unix_now();
+            self.mutate_queue(|q| {
+                for item in q.iter_mut() {
+                    if item.gateway != gateway || !item.active() {
+                        continue;
+                    }
+                    if let Some(cur_ver) = self.stale_up_to_date_version(item) {
+                        info!(
+                            "Skipping stale sensor OTA queue item for {}: already running {} (target {})",
+                            item.mac, cur_ver, item.target_version
+                        );
+                        item.state = SensorState::Done;
+                        item.retry_after = None;
+                        item.last_outcome = Some("up_to_date".into());
+                        item.message = Some(format!("Already up to date ({})", cur_ver));
+                        item.updated_at = now;
+                        stale_done.push(item.clone());
+                    }
+                }
+            });
+            for item in stale_done {
+                self.record_history(OtaHistoryEntry {
+                    time: now,
+                    kind: DeviceKind::Sensor,
+                    mac: item.mac,
+                    product: item.product,
+                    from_version: item.from_version,
+                    target_version: Some(item.target_version),
+                    rule_source: item.rule_source,
+                    outcome: "up_to_date".into(),
+                    message: item.message,
+                });
+            }
+
             // Pick next wave: first active item on this gateway defines `(product, artifact_source)`
             let wave: Vec<PendingSensorOta> = {
                 let q = self.pending_queue.lock().unwrap();
@@ -1228,6 +1266,32 @@ impl Firmware {
                                                 item.message = None;
                                                 done_history.push(("done", item.clone()));
                                             }
+                                        } else if *status == 2 {
+                                            // Disambiguate generic refusal status 2 (#76) using latest ows_info & battery.
+                                            let (term_state, outcome_label, msg, allow_low_bat_retry) =
+                                                self.disambiguate_refusal(item, board_id, detail_mv);
+                                            if term_state == SensorState::Done {
+                                                item.state = SensorState::Done;
+                                                item.retry_after = None;
+                                                item.last_outcome = Some(outcome_label.into());
+                                                item.last_detail_mv = None;
+                                                item.message = Some(msg);
+                                                done_history.push((outcome_label, item.clone()));
+                                            } else {
+                                                let cooldown = allow_low_bat_retry
+                                                    .then_some(self.retry_cooldown_battery_secs);
+                                                if let Some(entry) = self.apply_recoverable_outcome(
+                                                    item,
+                                                    outcome_label,
+                                                    term_state,
+                                                    detail_mv,
+                                                    msg,
+                                                    cooldown,
+                                                    now,
+                                                ) {
+                                                    done_history.push(entry);
+                                                }
+                                            }
                                         } else {
                                             let cooldown = self.retry_cooldown_for_status(item, *status);
                                             if *status == 1 && cooldown.is_some() {
@@ -1492,6 +1556,64 @@ impl Firmware {
             message,
         });
     }
+    fn stale_up_to_date_version(&self, item: &PendingSensorOta) -> Option<String> {
+        let target_u32 = item.target_version_u32?;
+        let mgr = self.local.sensor_manager.lock().unwrap();
+        let info = mgr.get_sensors().get(&item.mac)?.ows_info.as_ref()?;
+        if info.confirmed && info.version_u32 >= target_u32 {
+            Some(info.version_string())
+        } else {
+            None
+        }
+    }
+
+    /// Disambiguate generic sensor refusal status `2` using known `ows_info` (version/board)
+    /// and last battery reading (#76). Returns `(terminal_state, outcome_label, message, allow_low_bat_retry)`.
+    fn disambiguate_refusal(
+        &self,
+        item: &PendingSensorOta,
+        wave_board_id: u32,
+        detail_mv: Option<u16>,
+    ) -> (SensorState, &'static str, String, bool) {
+        let mgr = self.local.sensor_manager.lock().unwrap();
+        let sensor = mgr.get_sensors().get(&item.mac);
+        if let Some(info) = sensor.and_then(|s| s.ows_info.as_ref()) {
+            if item.target_version_u32.is_some_and(|t| info.version_u32 >= t) {
+                return (
+                    SensorState::Done,
+                    "up_to_date",
+                    format!("Already up to date ({})", info.version_string()),
+                    false,
+                );
+            }
+            if info.board_id != 0 && wave_board_id != 0 && info.board_id != wave_board_id {
+                return (
+                    SensorState::Refused,
+                    "refused",
+                    format!(
+                        "Board mismatch: sensor is {} ({:08X}), image is {:08X}",
+                        info.board_name().unwrap_or("unknown"),
+                        info.board_id,
+                        wave_board_id
+                    ),
+                    false,
+                );
+            }
+        }
+        if let Some(raw) = sensor.and_then(|s| s.battery_raw) {
+            let mv = (raw as f32) * (1000.0 / 32.0);
+            if mv < LEGACY_LOW_BAT_RETRY_MV {
+                return (
+                    SensorState::Refused,
+                    "refused",
+                    format!("Battery too low for OTA ({:.2} V)", mv / 1000.0),
+                    true,
+                );
+            }
+        }
+        (SensorState::Refused, "refused", status_message(2, detail_mv), false)
+    }
+
     fn sensor_battery_is_low(&self, mac: &str) -> bool {
         let mgr = self.local.sensor_manager.lock().unwrap();
         let Some(s) = mgr.get_sensors().get(mac) else {

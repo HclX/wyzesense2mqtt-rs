@@ -613,3 +613,36 @@ async fn dismiss_sensor_queue_clears_only_terminal_entries() {
     assert_eq!(c.firmware.dismiss_sensor_queue(Some(item_id)), 1);
     assert!(c.firmware.pending_sensor_queue().is_empty());
 }
+
+#[tokio::test]
+async fn stale_queue_item_marked_already_up_to_date_before_staging() {
+    let c = ctx("stale_up_to_date", true).await;
+    // Sensor is already running v0.2.4 (confirmed) — target release is also v0.2.4.
+    {
+        let mut sm = c.sm.lock().unwrap();
+        let s = sm.get_sensors_mut().get_mut(S).unwrap();
+        s.ows_info = Some(ows::SensorInfo {
+            mac: S.into(),
+            schema: 1,
+            slot: Some(0),
+            confirmed: true,
+            gw_ours: true,
+            ota_window: false,
+            sensor_type: 0x01,
+            version_u32: 0x0002_0400, // v0.2.4
+            board_id: 0x1234_5678,
+            rssi: -50,
+            reported_at: 1_700_000_000,
+        });
+    }
+
+    c.firmware.start_sensor_update(GW, vec![S.into()], "contact-v1").await.unwrap();
+    wait_queue(&c.firmware, "already up to date", |q| {
+        q.state == SensorState::Done
+            && q.message.as_deref().is_some_and(|m| m.contains("Already up to date"))
+    })
+    .await;
+
+    // Must not have staged any OTA offer on the gateway.
+    assert!(c.gw.ows().ota_offers.is_empty());
+}
