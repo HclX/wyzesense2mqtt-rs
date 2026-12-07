@@ -7,8 +7,8 @@ Several agents may work here at once, with the user (HclX) reviewing. Read this 
 
 ## Branches
 
-- `ows`: OpenWyzeSense support (roaming, firmware install, relay and sensor updates, hang recovery). Work that needs OpenWyzeSense goes here.
-- `main`: the same daemon without OpenWyzeSense; `release` follows it for version tags. A fix that doesn't need OpenWyzeSense goes to `main` (branch from it, PR to it), and `main` is then merged into `ows`.
+- `main`: unified daemon with full OpenWyzeSense support (roaming, Secured Link, remote cross-PAN migration, dongle/relay/sensor OTA, sensor config shadow, hang recovery). All new work branches from `main` and PRs into `main`.
+- `release`: follows `main` for versioned release tags.
 
 ## Read before you start
 
@@ -37,8 +37,8 @@ Several agents may work here at once, with the user (HclX) reviewing. Read this 
 | `src/engine/` | One dongle's protocol engine: handshake, commands, ACKs, events |
 | `src/local_dongle.rs` | USB dongles: hot-plug supervisor, sessions, reservations for firmware jobs |
 | `src/protocol/` | Packets, sensor events and state (`sensor.rs`), battery curves, OpenWyzeSense extensions |
-| `src/roaming/` | Multi-gateway roaming: owners, handovers, merging duplicate reports |
-| `src/firmware/` | Dongle install and restore, relay updates, sensor OTA (through `ows-host`) |
+| `src/roaming/` | Multi-gateway roaming (`mod.rs`: owners, handovers, primary network onboarding, cross-PAN target picking) & Secured Link key management (`seclink.rs`) |
+| `src/firmware/` | Dongle install/restore, relay updates, catalog/policy, sensor OTA waves (`sensors.rs`), and sensor config shadow / downlink actions / `0x2A` enrollment / `0x08` migration (`sensor_cfg.rs`) |
 | `src/gateway/mqtt.rs` | MQTT and Home Assistant discovery |
 | `src/web/server.rs` | REST API, WebSocket bridge, and the dashboard (inline HTML/JS, Tailwind from a CDN) |
 | `src/config/` | `config.yaml`, `sensors.yaml`, `dongles.yaml`, `state.yaml` |
@@ -47,7 +47,7 @@ Several agents may work here at once, with the user (HclX) reviewing. Read this 
 ## Workflow
 
 1. Take an open issue labelled `agent-ok` (or one assigned to you). Comment on it that you are taking it.
-2. Branch from an up-to-date `ows` (or `main`, for a fix that doesn't need OpenWyzeSense; see Branches), named `issue-<number>-<short-slug>`. Never commit to `ows` or `main` directly.
+2. Branch from an up-to-date `main`, named `issue-<number>-<short-slug>` (or `feat/...` / `fix/...`). Never commit to `main` directly.
 3. Work in small commits, each building and passing the tests. Match the surrounding code: its naming, comment
    density and idioms.
 4. Checks before you push:

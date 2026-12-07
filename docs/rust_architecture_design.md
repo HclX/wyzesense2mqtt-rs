@@ -1,5 +1,8 @@
 # Wyze Sense to MQTT Bridge (Rust): Unified Target Architecture Design
 
+> [!WARNING]
+> **Historical Document.** Superseded by [DESIGN.md](../DESIGN.md) and [docs/multi_dongle_design.md](multi_dongle_design.md). Kept for historical context only.
+
 This document specifies the **Unified Target Architecture** for the **Wyze Sense to MQTT Bridge (Rust)**. To resolve USB hardware locking constraints (since Linux only allows one process to open `/dev/hidraw0` at a time), the project is compiled into a **single unified executable binary** (`wyzesensers`) that coordinates the background MQTT bridge gateway, the HTTP control REST server, and the CLI subcommands.
 
 ---

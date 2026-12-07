@@ -1,5 +1,8 @@
 # Wyze Sense to MQTT Bridge (Rust): Web Control Interface Specification
 
+> [!WARNING]
+> **Historical Document.** This early single-dongle specification predates multi-dongle WebSocket bridges, OpenWyzeSense roaming, Secured Link, OTA, and sensor config routes. See `src/web/server.rs` and `README.md` for the current API.
+
 This document outlines the design, REST API endpoints, and dashboard layout for the **Wyze Sense to MQTT Bridge (Rust) Web Control Interface**. The Web UI replaces and improves upon the interactive command-line tool, providing a unified dashboard for list, pair, unpair, fix, and diagnostic raw packet commands.
 
 ---

@@ -16,8 +16,12 @@ The code is in `src/roaming/mod.rs`, and the wire formats are in
 | Sensor table | `0x53F0 [0x06, 0x04, index]` | `[0x06, 0x04, status, count, index, sub_le16, mac8, short_le16, type]` |
 | Add a sensor | `0x53F0 [0x06, 0x03, mac8, short_le16, type]` | `[0x06, 0x03, status, count]` |
 | Drop a sensor | stock `0x5325` (MAC) | stock `0x5326` |
+| Network key | `0x53F0 [0x07]` reads, `[0x07, key16]` sets RAM `K_net` | `0x53F1 [0x07, has_key]` |
 | Address range | `0x53F0 [0x23, first_le16, last_le16]` | `[0x23, status, first_le16, last_le16]` |
-| Overheard report | none | `0x53F1 [0x20, short_le16, <0x5319 payload>]` |
+| Overheard report | none | `0x53F1 [0x20, short_le16, <0x5319>]` / `[0x21, short_le16, -rssi, SL_FRAME]` |
+| Gateway boot | none | `0x53F1 [0x27, reset_src, radio_ok]` (triggers immediate `K_net` re-push) |
+| Sensor cmd / rsp | `0x53F0 [0x28, mac8, seq, op, flags, len, data]` (incl. `0x08` `CMD_SET_NETWORK`) | `0x53F1 [0x29, time8, mac8, seq, op, status, len, data, rssi]` |
+| Provision key | `0x53F0 [0x2A, mac8]` (zero-touch remote Secured Link enrollment) | `0x53F1 [0x2A, status]` |
 
 Every `0x53F1` reply goes to the host's engine as one async packet, and the
 engine ACKs it. Replies are matched to their requests by sub-ID: the engine
@@ -29,16 +33,11 @@ only answer is the low-level ACK. The host probes once per connection with a
 1.5 s timeout, and a gateway that gives no answer is treated as stock and left
 alone.
 
-## Feature flags (opt-in)
+## Feature flags & onboarding
 
-The `openwyzesense` config section sets `dedup`, `fix_zero_mac`, `announce`
-and `roam`. Each can be set for all gateways, and overridden per gateway
-under `gateways: { "<MAC>": {...} }`. All are off by default (OpenWyzeSense
-R3). A gateway gets the configured flags that its firmware supports, right
-after the probe on every connect. A configured flag that the firmware lacks
-is logged. The host leaves flags it doesn't manage (OTA) as they are. Every
-45 s the host re-reads the flags of each gateway that has flags configured,
-and re-applies them if they are gone. Stock dongles never receive a flag.
+The `openwyzesense` config section sets `dedup`, `fix_zero_mac`, `announce` (default `true`), `roam` (automatic when gateways share a network identity), and optional `network_key` (Secured Link AES-CCM, also configurable via the Web UI passphrase modal → `state/network_key` + `.fp` mismatch guard). Each flag can be set globally or overridden per gateway under `gateways: { "<MAC>": {...} }`.
+
+The primary Roaming network identity is persisted in `state/roaming.yaml`. Non-primary OWS gateways can migrate their OWS sensors remotely via `POST /api/roaming/migrate-sensors` (`OWS_CMD_SET_NETWORK 0x08`, persisted in `state/roaming_migrate.yaml`) and join the primary network live via `POST /api/roaming/join` (or become primary via `POST /api/roaming/set-primary`). Plaintext OWS sensors can be enrolled into Secured Link remotely via `POST /api/roaming/enroll-secured` (`0x2A`, persisted in `state/seclink_enroll.yaml`). Every 45 s the host re-reads flags and re-applies any that were lost on reboot; `GW_BOOT (0x27)` also triggers immediate `K_net` re-push. Stock dongles are never touched.
 
 ## Event flow
 

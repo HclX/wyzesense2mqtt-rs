@@ -1,5 +1,8 @@
 # WyzeSenseRS: Implementation Plan
 
+> [!WARNING]
+> **Historical Document.** Original bootstrap plan from the initial Rust port. Kept for historical reference; see [README.md](../README.md) and [DESIGN.md](../DESIGN.md) for current architecture.
+
 This document maps out the step-by-step development phases for **WyzeSenseRS**. We follow a highly modular process, ensuring each component is testable using the **Replay Test Harness** before we proceed to integration.
 
 ---
