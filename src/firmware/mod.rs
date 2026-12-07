@@ -214,6 +214,9 @@ pub struct Firmware {
     /// Persistent per-sensor runtime configuration shadows (`state/sensor_configs.yaml`).
     sensor_configs_path: PathBuf,
     sensor_configs: Arc<Mutex<HashMap<String, SensorConfigShadow>>>,
+    /// Persistent zero-touch remote Secured Link enrollment queue (`state/seclink_enroll.yaml`).
+    enroll_path: PathBuf,
+    pending_enrollments: Arc<Mutex<std::collections::BTreeMap<String, sensor_cfg::PendingEnroll>>>,
 }
 
 fn default_opener() -> Opener {
@@ -280,6 +283,8 @@ impl Firmware {
 
         let sensor_configs_path = state_dir.join("sensor_configs.yaml");
         let sensor_configs = sensor_cfg::load_config_shadows(&sensor_configs_path);
+        let enroll_path = state_dir.join("seclink_enroll.yaml");
+        let pending_enrollments = sensor_cfg::load_pending_enrollments(&enroll_path);
 
         Arc::new(Self {
             local,
@@ -316,6 +321,8 @@ impl Firmware {
             sensor_cancel: Arc::new(tokio::sync::Notify::new()),
             sensor_configs_path,
             sensor_configs: Arc::new(Mutex::new(sensor_configs)),
+            enroll_path,
+            pending_enrollments: Arc::new(Mutex::new(pending_enrollments)),
         })
     }
 
@@ -1090,6 +1097,7 @@ impl Firmware {
             "job": self.job(),
             "sensor_job": self.sensor_job(),
             "sensor_queue": queue,
+            "enrolling_secured": self.enrolling_sensors(),
             "history": self.history(),
             "dongles": out,
         })

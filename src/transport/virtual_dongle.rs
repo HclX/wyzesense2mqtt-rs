@@ -42,6 +42,8 @@ pub struct OwsSim {
     pub ota_cancels: usize,
     /// Secured-link network key loaded into RAM via `OWS_SUB_NET_KEY` (`0x07`).
     pub net_key: Option<[u8; 16]>,
+    /// Sensor MACs queued for remote Secured Link provisioning via `OWS_SUB_PROVISION_KEY` (`0x2A`).
+    pub provisioned_macs: Vec<String>,
 }
 
 /// A virtual Wyze Sense dongle for integration testing.
@@ -150,6 +152,7 @@ impl VirtualDongle {
             ota_data: Vec::new(),
             ota_cancels: 0,
             net_key: None,
+            provisioned_macs: Vec::new(),
         }));
         let state = Arc::clone(&sim);
         me.transport.set_handler(Box::new(move |pkt| Self::ows_answer(&mut state.lock().unwrap(), pkt)));
@@ -308,6 +311,15 @@ impl VirtualDongle {
                 k.copy_from_slice(&p[1..17]);
                 sim.net_key = Some(k);
                 vec![ows::SUB_NET_KEY, 1]
+            }
+            (ows::SUB_PROVISION_KEY, 9) => {
+                let mac = String::from_utf8_lossy(&p[1..9]).to_string();
+                if sim.net_key.is_some() && sim.table.iter().any(|s| s.mac == mac) {
+                    sim.provisioned_macs.push(mac);
+                    vec![ows::SUB_PROVISION_KEY, ows::STATUS_OK]
+                } else {
+                    vec![ows::SUB_PROVISION_KEY, 0xE0]
+                }
             }
             _ => return None,
         };

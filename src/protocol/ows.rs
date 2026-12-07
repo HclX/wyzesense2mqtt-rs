@@ -26,6 +26,7 @@ pub const SUB_SENSOR_DEBUG: u8 = 0x26;
 pub const SUB_GW_BOOT: u8 = 0x27;
 pub const SUB_SENSOR_CMD: u8 = 0x28;
 pub const SUB_SENSOR_CMD_RSP: u8 = 0x29;
+pub const SUB_PROVISION_KEY: u8 = 0x2A;
 
 pub const CMD_CANCEL: u8 = 0x00;
 pub const CMD_PING: u8 = 0x01;
@@ -633,6 +634,27 @@ pub fn build_req_sensor_info(mac: &str) -> Result<Vec<u8>, String> {
 pub fn parse_req_sensor_info(p: &[u8]) -> Result<u8, String> {
     if p.len() < 2 || p[0] != SUB_REQ_SENSOR_INFO {
         return Err(format!("bad req-sensor-info reply: {:02x?}", p));
+    }
+    Ok(p[1])
+}
+
+/// Request payload for `OWS_SUB_PROVISION_KEY`: `[0x2A, mac(8)]`.
+/// Instructs the gateway to derive `K_sensor` from its RAM `K_net` and queue `SL_KEY` for `mac`.
+pub fn build_provision_key(mac: &str) -> Result<Vec<u8>, String> {
+    let up = mac.to_ascii_uppercase();
+    if up.len() != 8 {
+        return Err(format!("MAC {:?} is not 8 characters", mac));
+    }
+    let mut p = Vec::with_capacity(9);
+    p.push(SUB_PROVISION_KEY);
+    p.extend_from_slice(up.as_bytes());
+    Ok(p)
+}
+
+/// Reply to `OWS_SUB_PROVISION_KEY`: `[0x2A, status]`.
+pub fn parse_provision_key(p: &[u8]) -> Result<u8, String> {
+    if p.len() < 2 || p[0] != SUB_PROVISION_KEY {
+        return Err(format!("bad provision-key reply: {:02x?}", p));
     }
     Ok(p[1])
 }
