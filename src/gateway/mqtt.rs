@@ -15,6 +15,7 @@ pub enum GatewayCommand {
     Scan { enable: bool, dongle_mac: String },
     Delete { sensor_mac: String, dongle_mac: Option<String> },
     Chime { sensor_mac: String },
+    SensorCmd { sensor_mac: String, op: String, payload: String },
     Reload,
 }
 
@@ -45,6 +46,17 @@ pub fn parse_control_command(topic_root: &str, topic: &str, payload: &str) -> Op
             if crate::protocol::sensor::is_valid_mac(mac) {
                 info!("Received chime command for MAC: {}", mac);
                 return Some(GatewayCommand::Chime { sensor_mac: mac.to_string() });
+            }
+        } else if let Some((mac, op)) = rest.split_once("/cmd/") {
+            if crate::protocol::sensor::is_valid_mac(mac)
+                && matches!(op, "ping" | "identify" | "reboot" | "req_info")
+            {
+                info!("Received OWS sensor cmd '{}' for MAC: {}", op, mac);
+                return Some(GatewayCommand::SensorCmd {
+                    sensor_mac: mac.to_string(),
+                    op: op.to_string(),
+                    payload: payload.to_string(),
+                });
             }
         }
         None
@@ -166,6 +178,9 @@ pub async fn handle_gateway_command(
                 let _ = engine.play_chime(&sensor_mac).await;
             }
         }
+        GatewayCommand::SensorCmd { sensor_mac, op, .. } => {
+            debug!("SensorCmd '{}' for {} handled by Firmware supervisor", op, sensor_mac);
+        }
         GatewayCommand::Reload => {
             info!("Reload command received via gateway.");
             match sensor_manager.lock().unwrap().reload_config() {
@@ -265,6 +280,7 @@ impl MqttGateway {
         let control_topic_reload = format!("{}/reload", topic_root);
         let dongle_scan_wildcard = format!("{}/dongle/+/scan/set", topic_root);
         let chime_wildcard = format!("{}/+/chime", topic_root);
+        let sensor_cmd_wildcard = format!("{}/+/cmd/+", topic_root);
 
         // Home Assistant publishes "online" here, non-retained, when its MQTT
         // integration starts: the birth message. Re-announcing on it heals
@@ -300,6 +316,7 @@ impl MqttGateway {
                                 let control_topic_reload = control_topic_reload.clone();
                                 let dongle_scan_wildcard = dongle_scan_wildcard.clone();
                                 let chime_wildcard = chime_wildcard.clone();
+                                let sensor_cmd_wildcard = sensor_cmd_wildcard.clone();
                                 let engines = engines.clone();
                                 let sensor_manager_conn = sensor_manager_conn.clone();
                                 let published_discovery_conn = published_discovery_conn.clone();
@@ -313,6 +330,9 @@ impl MqttGateway {
                                     }
                                     if let Err(e) = client.subscribe(&chime_wildcard, QoS::AtLeastOnce).await {
                                         error!("Failed to subscribe to chime wildcard topic: {}", e);
+                                    }
+                                    if let Err(e) = client.subscribe(&sensor_cmd_wildcard, QoS::AtLeastOnce).await {
+                                        error!("Failed to subscribe to sensor cmd wildcard topic: {}", e);
                                     }
                                     announce_on_connect(
                                         &client,
@@ -465,7 +485,7 @@ impl MqttGateway {
 
                 let mut is_online = !matches!(event.data, TelemetryData::Offline);
 
-                // Dispatch event to SensorManager, detecting live sensor_type changes (e.g. OWS 0xC4)
+                // Dispatch event to SensorManager, detecting live sensor_type or OWS-capability changes
                 let (force_discovery, stale_discovery_topics) = {
                     let mut manager = sensor_manager_worker.lock().unwrap();
                     let prev = manager.get_sensors().get(&event.mac).map(|s| {
@@ -474,17 +494,17 @@ impl MqttGateway {
                             .into_iter()
                             .map(|(t, _)| t)
                             .collect();
-                        (s.sensor_type, topics)
+                        (s.sensor_type, s.ows_info.is_some(), topics)
                     });
-                    let mut type_changed = false;
+                    let mut needs_discovery = false;
                     let mut stale_topics = Vec::new();
                     if manager.dispatch_event(&event) {
                         let _ = broadcast_tx.send(());
                         if let Some(sensor) = manager.get_sensors().get(&event.mac) {
                             is_online = sensor.is_online;
-                            if let Some((old_type, old_topics)) = prev {
-                                if old_type != sensor.sensor_type {
-                                    type_changed = true;
+                            if let Some((old_type, had_ows, old_topics)) = prev {
+                                if old_type != sensor.sensor_type || (!had_ows && sensor.ows_info.is_some()) {
+                                    needs_discovery = true;
                                     let new_topics: HashSet<String> = sensor
                                         .get_discovery_payloads(&topic_root)
                                         .into_iter()
@@ -498,8 +518,44 @@ impl MqttGateway {
                             }
                         }
                     }
-                    (type_changed, stale_topics)
+                    (needs_discovery, stale_topics)
                 };
+
+                // Publish OWS downlink command responses to <root>/<mac>/cmd_result (#78)
+                if let TelemetryData::OwsCmdRsp(ref rsp) = event.data {
+                    let op_name = match rsp.op {
+                        crate::protocol::ows::CMD_PING => "ping",
+                        crate::protocol::ows::CMD_REQ_INFO => "req_info",
+                        crate::protocol::ows::CMD_IDENTIFY => "identify",
+                        crate::protocol::ows::CMD_REBOOT => "reboot",
+                        crate::protocol::ows::CMD_CFG_GET => "cfg_get",
+                        crate::protocol::ows::CMD_CFG_SET => "cfg_set",
+                        crate::protocol::ows::CMD_CFG_LIST => "cfg_list",
+                        _ => "unknown",
+                    };
+                    let status_name = match rsp.status {
+                        crate::protocol::ows::CMD_STATUS_OK => "ok",
+                        crate::protocol::ows::CMD_STATUS_UNSUPPORTED => "unsupported",
+                        crate::protocol::ows::CMD_STATUS_BAD_ARG => "bad_arg",
+                        crate::protocol::ows::CMD_STATUS_REFUSED => "refused",
+                        _ => "error",
+                    };
+                    let result_topic = format!("{}/{}/cmd_result", topic_root, event.mac);
+                    let result_payload = serde_json::json!({
+                        "seq": rsp.seq,
+                        "op": op_name,
+                        "op_code": rsp.op,
+                        "status": status_name,
+                        "status_code": rsp.status,
+                        "rssi": rsp.rssi,
+                    });
+                    if let Err(e) = client
+                        .publish(&result_topic, QoS::AtLeastOnce, false, result_payload.to_string())
+                        .await
+                    {
+                        error!("Failed to publish cmd_result to {}: {}", result_topic, e);
+                    }
+                }
 
                 // Clear any old HA discovery entities removed by a live sensor_type change
                 for topic in stale_discovery_topics {
@@ -1174,5 +1230,52 @@ mod tests {
         )
         .await;
         assert!(broadcast_rx.try_recv().is_ok(), "Delete should notify broadcast_tx");
+    }
+
+    #[test]
+    fn test_sensor_cmd_parsing_and_ows_identify_discovery() {
+        let cmd = parse_control_command("wyzesense", "wyzesense/777B42DF/cmd/identify", "PRESS");
+        assert_eq!(
+            cmd,
+            Some(GatewayCommand::SensorCmd {
+                sensor_mac: "777B42DF".into(),
+                op: "identify".into(),
+                payload: "PRESS".into(),
+            })
+        );
+        assert!(parse_control_command("wyzesense", "wyzesense/777B42DF/cmd/reboot", "").is_some());
+        assert!(parse_control_command("wyzesense", "wyzesense/777B42DF/cmd/ping", "").is_some());
+        assert!(parse_control_command("wyzesense", "wyzesense/777B42DF/cmd/req_info", "").is_some());
+        assert!(parse_control_command("wyzesense", "wyzesense/777B42DF/cmd/unknown", "").is_none());
+
+        let mut sensor = WyzeSensor::new("777B42DF".into(), SensorType::ContactV1, "Front Door".into());
+        assert!(
+            !sensor
+                .get_discovery_payloads("wyzesense")
+                .iter()
+                .any(|(t, _)| t.ends_with("/identify/config")),
+            "Stock sensor without ows_info must not publish Identify button"
+        );
+
+        sensor.ows_info = Some(crate::protocol::ows::SensorInfo {
+            mac: "777B42DF".into(),
+            schema: 1,
+            slot: Some(0),
+            confirmed: true,
+            gw_ours: true,
+            ota_window: false,
+            sensor_type: 0x01,
+            version_u32: 0x0002_1100,
+            board_id: 0x5759_4331,
+            rssi: -50,
+            reported_at: 1_700_000_000,
+        });
+        let payloads = sensor.get_discovery_payloads("wyzesense");
+        let (_, identify) = payloads
+            .iter()
+            .find(|(t, _)| t == "homeassistant/button/wyzesense_777B42DF/identify/config")
+            .expect("OWS sensor must publish Identify button discovery");
+        assert_eq!(identify["command_topic"], "wyzesense/777B42DF/cmd/identify");
+        assert_eq!(identify["payload_press"], "PRESS");
     }
 }

@@ -607,6 +607,24 @@ impl WyzeSensor {
             !matches!(self.sensor_type, SensorType::Keypad),
         );
 
+        // Home Assistant Identify button for OpenWyzeSense sensors (#78).
+        if self.ows_info.is_some() {
+            payloads.push((
+                format!("homeassistant/button/{}/identify/config", device_id),
+                json!({
+                    "name": "Identify",
+                    "entity_category": "diagnostic",
+                    "icon": "mdi:led-on",
+                    "command_topic": format!("{}/{}/cmd/identify", topic_root, self.mac),
+                    "payload_press": "PRESS",
+                    "unique_id": format!("{}_identify", device_id),
+                    "device": device.clone(),
+                    "availability": availability.clone(),
+                    "availability_mode": "all",
+                }),
+            ));
+        }
+
         match &self.state {
             SensorState::Contact { .. } => {
                 payloads.push((

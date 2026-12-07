@@ -646,3 +646,42 @@ async fn stale_queue_item_marked_already_up_to_date_before_staging() {
     // Must not have staged any OTA offer on the gateway.
     assert!(c.gw.ows().ota_offers.is_empty());
 }
+
+#[tokio::test]
+async fn reboot_action_rejected_during_active_ota_or_unconfirmed_probation() {
+    let c = ctx("reboot_guard", true).await;
+
+    // 1. Unconfirmed probation image blocks REBOOT.
+    {
+        let mut sm = c.sm.lock().unwrap();
+        let s = sm.get_sensors_mut().get_mut(S).unwrap();
+        s.ows_info = Some(ows::SensorInfo {
+            mac: S.into(),
+            schema: 1,
+            slot: Some(1),
+            confirmed: false,
+            gw_ours: true,
+            ota_window: false,
+            sensor_type: 0x01,
+            version_u32: 0x0002_0400,
+            board_id: 0x1234_5678,
+            rssi: -50,
+            reported_at: 1_700_000_000,
+        });
+    }
+    let err = c.firmware.send_sensor_action(S, ows::CMD_REBOOT, &[]).await.unwrap_err();
+    assert!(err.contains("unconfirmed probation"), "unexpected error: {}", err);
+
+    // 2. Confirmed image, but active OTA in progress blocks REBOOT.
+    {
+        let mut sm = c.sm.lock().unwrap();
+        let s = sm.get_sensors_mut().get_mut(S).unwrap();
+        s.ows_info.as_mut().unwrap().confirmed = true;
+        s.ows_info.as_mut().unwrap().version_u32 = 0x0002_0300;
+    }
+    c.firmware.start_sensor_update(GW, vec![S.into()], "contact-v1").await.unwrap();
+    wait_queue(&c.firmware, "staged", |q| q.state == SensorState::PendingCheckIn).await;
+
+    let err = c.firmware.send_sensor_action(S, ows::CMD_REBOOT, &[]).await.unwrap_err();
+    assert!(err.contains("OTA is in progress"), "unexpected error: {}", err);
+}

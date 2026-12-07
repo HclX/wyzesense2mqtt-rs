@@ -458,9 +458,35 @@ async fn run_daemon(
     let engines_cmd = Arc::clone(&engines);
     let sensor_manager_cmd_clone = Arc::clone(&sensor_manager);
     let roaming_cmd = roaming.clone();
+    let firmware_cmd = firmware.clone();
     let broadcast_tx_cmd = broadcast_tx.clone();
     tokio::spawn(async move {
         while let Some(cmd) = gateway_cmd_rx.recv().await {
+            if let wyzesense2mqtt_rs::gateway::mqtt::GatewayCommand::SensorCmd {
+                ref sensor_mac,
+                ref op,
+                ref payload,
+            } = cmd
+            {
+                if let Some(ref fw) = firmware_cmd {
+                    let res = match op.as_str() {
+                        "ping" => fw.send_sensor_action(sensor_mac, wyzesense2mqtt_rs::protocol::ows::CMD_PING, &[]).await,
+                        "identify" => {
+                            let secs: u8 = payload.trim().parse().unwrap_or(5).clamp(1, 30);
+                            fw.send_sensor_action(sensor_mac, wyzesense2mqtt_rs::protocol::ows::CMD_IDENTIFY, &[secs]).await
+                        }
+                        "reboot" => fw.send_sensor_action(sensor_mac, wyzesense2mqtt_rs::protocol::ows::CMD_REBOOT, &[]).await,
+                        "req_info" => fw.request_sensor_info(sensor_mac).await,
+                        _ => Err(format!("unsupported sensor cmd '{}'", op)),
+                    };
+                    if let Err(e) = res {
+                        warn!("MQTT sensor cmd '{}' for {} failed: {}", op, sensor_mac, e);
+                    }
+                } else {
+                    warn!("MQTT sensor cmd '{}' for {} ignored: firmware manager disabled", op, sensor_mac);
+                }
+                continue;
+            }
             wyzesense2mqtt_rs::gateway::mqtt::handle_gateway_command(
                 cmd,
                 &engines_cmd,
