@@ -2652,7 +2652,7 @@ const HTML_CONTENT: &str = concat!(r##"
         }
         async function openSensorCfg(mac) {
             scfgMac = mac;
-            const res = await fetch(`/api/firmware/sensors/${encodeURIComponent(mac)}/config`);
+            const res = await fetch(`${API}/api/firmware/sensors/${encodeURIComponent(mac)}/config`);
             const view = res.ok ? await res.json() : {mac, status: "idle", desired: {}, reported: {}, supported_ids: []};
             document.getElementById("scfg-title").textContent = `Configure ${sensorName(mac)}`;
             const stBadge = view.status === "pending_sync"
