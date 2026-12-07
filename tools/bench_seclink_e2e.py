@@ -151,6 +151,16 @@ logging:
         assert gw["net_key_loaded"] is False, f"expected net_key_loaded=False, got {gw}"
         print(f"  OK: state={sec['state']}, needs_setup={sec['needs_setup']}, gw.net_key_loaded={gw['net_key_loaded']}")
 
+        # Ensure bench sensor starts freshly paired in plaintext (no K_net on gateway yet)
+        code, _ = http_json(base, "POST", "/api/scan", {"enable": True, "dongle_mac": gw_mac})
+        assert code == 200, f"scan enable failed: {code}"
+        time.sleep(0.5)
+        send_sensor_cmd(args.serial, "leave", 1.0)
+        send_sensor_cmd(args.serial, "join", 6.0)
+        time.sleep(1.5)
+        http_json(base, "POST", "/api/scan", {"enable": False, "dongle_mac": gw_mac})
+        time.sleep(1.0)
+
         http_json(base, "POST", f"/api/firmware/sensors/{sensor_mac}/refresh-info", {})
         time.sleep(0.5)
         send_sensor_cmd(args.serial, "status", 1.5)
@@ -175,29 +185,31 @@ logging:
         assert gw2["net_key_loaded"] is True
         print(f"  OK: state=active, fp={res['fingerprint']}, file_mode={oct(mode)}, gw.net_key_loaded=True")
 
-        # ---- Scenario 3: Live bench sensor re-pair -> AES-CCM SL_FRAME + secured=True ----
-        print(f"\n=== Scenario 3: Re-pair bench sensor {sensor_mac} into AES-CCM Secured Link ===")
-        code, _ = http_json(base, "POST", "/api/scan", {"enable": True, "dongle_mac": gw_mac})
-        assert code == 200, f"scan enable failed: {code}"
-        time.sleep(0.5)
-        send_sensor_cmd(args.serial, "join", 6.0)
-        time.sleep(2.0)
-        http_json(base, "POST", "/api/scan", {"enable": False, "dongle_mac": gw_mac})
-        time.sleep(1.0)
+        # ---- Scenario 3: Zero-touch remote Secured Link enrollment (0x2A, NO join/button press!) ----
+        print(f"\n=== Scenario 3: Zero-touch remote Secured Link enrollment for {sensor_mac} (0x2A) ===")
+        code, eres = http_json(base, "POST", "/api/roaming/enroll-secured", {"mac": sensor_mac})
+        assert code == 200 and eres.get("ok") is True and eres.get("staged", 0) == 1, f"enroll failed: {code} {eres}"
+        assert sensor_mac in eres.get("enrolling", []), f"expected {sensor_mac} in enrolling: {eres}"
+        print(f"  OK: POST /api/roaming/enroll-secured queued & staged 0x2A on {gw_mac}")
 
-        http_json(base, "POST", f"/api/firmware/sensors/{sensor_mac}/refresh-info", {})
-        time.sleep(0.5)
-        send_sensor_cmd(args.serial, "status", 2.0)
+        # Trigger ONLY a normal status heartbeat — NO join / button press!
+        out = send_sensor_cmd(args.serial, "status", 3.0)
+        print(f"  bench status output (zero-touch): {out.strip()!r}")
         secured_ok = False
-        for _ in range(10):
+        for _ in range(12):
             _, dongles = http_json(base, "GET", "/api/dongles")
             s = find_sensor(dongles, sensor_mac)
             if s and s.get("ows_info") and s["ows_info"].get("secured") is True:
                 secured_ok = True
                 break
             time.sleep(1.0)
-        assert secured_ok, f"expected {sensor_mac} ows_info.secured=True after secured re-pair, got {s}"
-        print(f"  OK: {sensor_mac} reported 0xC4 flags bit 5 -> ows_info.secured=True!")
+        assert secured_ok, f"expected {sensor_mac} ows_info.secured=True after zero-touch 0x2A enrollment, got {s}"
+        print(f"  OK: {sensor_mac} transitioned to AES-CCM & reported 0xC4 bit 5 secured=True with ZERO button press!")
+
+        # Re-enrolling an already-secured sensor must be rejected
+        code_dup, dup_res = http_json(base, "POST", "/api/roaming/enroll-secured", {"mac": sensor_mac})
+        assert code_dup == 400 and "already enrolled" in dup_res.get("error", ""), f"expected 400 already enrolled: {code_dup} {dup_res}"
+        print(f"  OK: duplicate enroll rejected cleanly ({dup_res.get('error')})")
 
         _, fw = http_json(base, "GET", "/api/firmware")
         plan = fw.get("plans", {}).get("sensors", {}).get(sensor_mac)
