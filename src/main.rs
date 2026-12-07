@@ -285,7 +285,9 @@ async fn run_daemon(
                 .iter()
                 .filter_map(|(mac, f)| f.roam.map(|r| (mac.to_ascii_uppercase(), r)))
                 .collect(),
-            network_key: ows.parsed_network_key(),
+            config_network_key_raw: ows.network_key.clone(),
+            config_network_key_from_env: std::env::var("OWS_NETWORK_KEY").ok().is_some_and(|v| !v.is_empty()),
+            state_dir: Some(std::path::PathBuf::from("state")),
             ..RoamingConfig::default()
         },
         Arc::clone(&engines),

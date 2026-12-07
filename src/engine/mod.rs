@@ -578,6 +578,21 @@ impl Engine {
                                     ows::reset_source_name(src),
                                     radio_ok
                                 );
+                                if let Some(ref mac) = gw_mac {
+                                    let evt = DongleEvent {
+                                        mac: mac.clone(),
+                                        timestamp: SystemTime::now(),
+                                        sensor_type: SensorType::Unknown(0),
+                                        event_type: 0x27,
+                                        data: TelemetryData::GwBoot {
+                                            reset_source: src,
+                                            radio_ok,
+                                        },
+                                        dongle_mac: Some(mac.clone()),
+                                        overheard_short: None,
+                                    };
+                                    let _ = event_tx.send(evt).await;
+                                }
                             }
                             Err(e) => warn!("Failed to parse OWS gw boot: {}", e),
                         },

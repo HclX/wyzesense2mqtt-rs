@@ -743,6 +743,7 @@ impl Firmware {
             gateway_version: None,
             gateway_ota_supported: false,
             link_authenticated: false,
+            gateway_has_key: false,
         }
     }
 
@@ -765,6 +766,7 @@ impl Firmware {
             gateway_version: None,
             gateway_ota_supported: false,
             link_authenticated: false,
+            gateway_has_key: false,
         }
     }
 
@@ -829,7 +831,7 @@ impl Firmware {
                     .map(|p| self.gateway_for(p, mac))
             });
 
-        let (gw_ver, gw_ota_ok) = match &gw_mac {
+        let (gw_ver, gw_ota_ok, gw_has_key) = match &gw_mac {
             Some(gw) => {
                 let connected = self.engines.lock().await.contains_key(gw);
                 let gjson = self.roaming.as_ref().and_then(|r| r.gateway_json(gw));
@@ -838,20 +840,25 @@ impl Firmware {
                     .as_ref()
                     .and_then(|g| g["flags_supported"].as_str().and_then(|h| u32::from_str_radix(h, 16).ok()))
                     .unwrap_or(0);
-                (ver, connected && (sup & ows_host::host::FLAG_OTA != 0))
+                let has_key = gjson
+                    .as_ref()
+                    .and_then(|g| g["net_key_loaded"].as_bool())
+                    .unwrap_or(false);
+                (ver, connected && (sup & ows_host::host::FLAG_OTA != 0), has_key)
             }
-            None => (None, false),
+            None => (None, false, false),
         };
 
-        let (cur_ver, cur_u32, confirmed_ows, slot, probation) = match &ows_info {
+        let (cur_ver, cur_u32, confirmed_ows, slot, probation, sensor_secured) = match &ows_info {
             Some(info) => (
                 Some(info.version_string()),
                 Some(info.version_u32),
                 true,
                 info.slot,
                 !info.confirmed,
+                info.secured,
             ),
-            None => (None, None, false, Some(0), false),
+            None => (None, None, false, Some(0), false, false),
         };
 
         Ok(DeviceSnapshot {
@@ -869,8 +876,9 @@ impl Firmware {
             gateway_mac: gw_mac,
             gateway_version: gw_ver,
             gateway_ota_supported: gw_ota_ok,
-            // Link-layer integrity (openwyzesense #28) is optional; plaintext until a key is configured.
-            link_authenticated: false,
+            // Real secured-link state (#93): authenticated only when gateway holds K_net AND sensor reports secured.
+            link_authenticated: gw_has_key && sensor_secured,
+            gateway_has_key: gw_has_key,
         })
     }
 

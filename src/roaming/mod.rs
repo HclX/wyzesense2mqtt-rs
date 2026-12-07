@@ -24,6 +24,8 @@
 //! - before a gateway pairs, sets its address range above every short address
 //!   in use, and stops any other gateway of the network from pairing.
 
+pub mod seclink;
+
 use crate::engine::{Engine, EnginesMap};
 use crate::protocol::ows::{self, NetworkIdentity, NvSensor};
 use crate::protocol::sensor::SensorManager;
@@ -92,6 +94,13 @@ pub struct RoamingConfig {
     /// Optional 16-byte secured-link network key (`K_net`) pushed to every
     /// OpenWyzeSense gateway's RAM on connect (`OWS_SUB_NET_KEY`, `0x07`).
     pub network_key: Option<[u8; 16]>,
+    /// Raw configured `network_key` string (from env or `config.yaml`) so invalid hex is surfaced
+    /// cleanly as a dashboard error without pushing a bad key (#77).
+    pub config_network_key_raw: Option<String>,
+    /// True if `config_network_key_raw` came from the `OWS_NETWORK_KEY` environment variable.
+    pub config_network_key_from_env: bool,
+    /// Writable state directory for `network_key`, `network_key.fp`, and `network_key.skipped` (#77, #94).
+    pub state_dir: Option<std::path::PathBuf>,
 }
 
 impl RoamingConfig {
@@ -142,6 +151,9 @@ impl Default for RoamingConfig {
             roam_gateways: HashMap::new(),
             owners_path: None,
             network_key: None,
+            config_network_key_raw: None,
+            config_network_key_from_env: false,
+            state_dir: None,
         }
     }
 }
@@ -646,12 +658,21 @@ enum Action {
     RefreshTable(String),
 }
 
+pub enum NetworkKeyAction {
+    Passphrase { passphrase: String, confirm_overwrite: bool },
+    GenerateRandom { confirm_overwrite: bool },
+    HexKey { key_hex: String, confirm_overwrite: bool },
+    ConfirmOverwrite,
+    Skip,
+}
+
 pub struct Roaming {
     cfg: RoamingConfig,
     engines: EnginesMap,
     sensors: Arc<Mutex<SensorManager>>,
     broadcast_tx: tokio::sync::broadcast::Sender<()>,
     state: Mutex<State>,
+    security: Mutex<seclink::SecurityManager>,
 }
 
 impl Roaming {
@@ -674,8 +695,135 @@ impl Roaming {
             .and_then(|p| std::fs::read_to_string(p).ok())
             .and_then(|text| serde_yaml::from_str(&text).ok());
         let primary_locked = primary_network.is_some();
+        let state_dir = cfg
+            .state_dir
+            .clone()
+            .or_else(|| cfg.owners_path.as_ref().and_then(|p| p.parent().map(|d| d.to_path_buf())));
+        let security = seclink::SecurityManager::new(
+            state_dir,
+            cfg.config_network_key_raw.as_deref(),
+            cfg.config_network_key_from_env,
+            cfg.network_key,
+        );
         let state = State { owners, primary_network, primary_locked, ..State::default() };
-        Arc::new(Self { cfg, engines, sensors, broadcast_tx, state: Mutex::new(state) })
+        Arc::new(Self {
+            cfg,
+            engines,
+            sensors,
+            broadcast_tx,
+            state: Mutex::new(state),
+            security: Mutex::new(security),
+        })
+    }
+
+    pub fn active_network_key(&self) -> Option<[u8; 16]> {
+        self.security.lock().unwrap().active_key()
+    }
+
+    /// Push the active secured-link key to all connected online OWS gateways (hot apply, #94).
+    async fn push_key_to_all_gateways(&self, key: [u8; 16]) -> usize {
+        let gws: Vec<String> = {
+            let st = self.state.lock().unwrap();
+            st.gateways
+                .iter()
+                .filter(|(_, g)| g.online)
+                .map(|(m, _)| m.clone())
+                .collect()
+        };
+        let mut pushed = 0usize;
+        for gw in gws {
+            if let Some(mut engine) = self.engine(&gw).await {
+                match engine.ows_net_key(Some(key)).await {
+                    Ok(true) => {
+                        if let Some(g) = self.state.lock().unwrap().gateways.get_mut(&gw) {
+                            g.net_key_loaded = true;
+                        }
+                        pushed += 1;
+                    }
+                    Ok(false) => warn!("Gateway {} rejected OWS_SUB_NET_KEY hot-push", gw),
+                    Err(e) => warn!("Hot-pushing secured-link key to {} failed: {}", gw, e),
+                }
+            }
+        }
+        let _ = self.broadcast_tx.send(());
+        pushed
+    }
+
+    /// Configure, generate, skip, or confirm-overwrite the Secured Link network key (#77, #94).
+    pub async fn configure_network_key(&self, action: NetworkKeyAction) -> Result<serde_json::Value, String> {
+        match action {
+            NetworkKeyAction::Skip => {
+                self.security.lock().unwrap().mark_skipped()?;
+                let _ = self.broadcast_tx.send(());
+                Ok(serde_json::json!({ "ok": true, "skipped": true }))
+            }
+            NetworkKeyAction::ConfirmOverwrite => {
+                let maybe_key = self.security.lock().unwrap().confirm_overwrite()?;
+                let pushed = if let Some(key) = maybe_key {
+                    self.push_key_to_all_gateways(key).await
+                } else {
+                    let _ = self.broadcast_tx.send(());
+                    0
+                };
+                let fp = self.security.lock().unwrap().active_key().map(|k| seclink::key_fingerprint(&k));
+                Ok(serde_json::json!({ "ok": true, "fingerprint": fp, "gateways_pushed": pushed }))
+            }
+            NetworkKeyAction::Passphrase { passphrase, confirm_overwrite } => {
+                let key = seclink::derive_key_from_passphrase(&passphrase)?;
+                let fp = self.security.lock().unwrap().set_state_key(key, confirm_overwrite)?;
+                let pushed = self.push_key_to_all_gateways(key).await;
+                Ok(serde_json::json!({ "ok": true, "fingerprint": fp, "gateways_pushed": pushed }))
+            }
+            NetworkKeyAction::GenerateRandom { confirm_overwrite } => {
+                let key = seclink::generate_random_key()?;
+                let fp = self.security.lock().unwrap().set_state_key(key, confirm_overwrite)?;
+                let pushed = self.push_key_to_all_gateways(key).await;
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "key_hex": seclink::format_hex_key(&key),
+                    "fingerprint": fp,
+                    "gateways_pushed": pushed,
+                }))
+            }
+            NetworkKeyAction::HexKey { key_hex, confirm_overwrite } => {
+                let key = seclink::parse_hex_key(&key_hex)?;
+                let fp = self.security.lock().unwrap().set_state_key(key, confirm_overwrite)?;
+                let pushed = self.push_key_to_all_gateways(key).await;
+                Ok(serde_json::json!({ "ok": true, "fingerprint": fp, "gateways_pushed": pushed }))
+            }
+        }
+    }
+
+    /// Immediate recovery on `OWS_SUB_GW_BOOT` (#77): re-apply flags and re-push `K_net` without
+    /// waiting for the 45 s periodic poll.
+    async fn handle_gw_boot(&self, gateway: &str) {
+        let roams = {
+            let mut st = self.state.lock().unwrap();
+            let Some(g) = st.gateways.get_mut(gateway) else { return };
+            g.net_key_loaded = false;
+            g.enabled = 0;
+            g.can_roam()
+        };
+        info!("Gateway {} reported GW_BOOT; immediately restoring flags and secured-link key", gateway);
+        self.ensure_flags(gateway).await;
+        if roams {
+            self.refresh_table(gateway).await;
+        }
+        if let Some(key) = self.active_network_key() {
+            if let Some(mut engine) = self.engine(gateway).await {
+                match engine.ows_net_key(Some(key)).await {
+                    Ok(true) => {
+                        if let Some(g) = self.state.lock().unwrap().gateways.get_mut(gateway) {
+                            g.net_key_loaded = true;
+                        }
+                        info!("Gateway {}: secured-link key re-pushed after GW_BOOT", gateway);
+                    }
+                    Ok(false) => warn!("Gateway {} rejected secured-link key after GW_BOOT", gateway),
+                    Err(e) => warn!("Re-pushing secured-link key to {} after GW_BOOT failed: {}", gateway, e),
+                }
+            }
+        }
+        let _ = self.broadcast_tx.send(());
     }
 
     fn primary_path(&self) -> Option<std::path::PathBuf> {
@@ -702,6 +850,13 @@ impl Roaming {
         let me = Arc::clone(self);
         tokio::spawn(async move {
             while let Some(evt) = raw_rx.recv().await {
+                if matches!(evt.data, TelemetryData::GwBoot { .. }) {
+                    if let Some(gw) = evt.dongle_mac.clone() {
+                        let me = Arc::clone(&me);
+                        tokio::spawn(async move { me.handle_gw_boot(&gw).await });
+                    }
+                    continue;
+                }
                 let (evt, actions) = me.process(evt, Instant::now());
                 for action in actions {
                     let me = Arc::clone(&me);
@@ -769,7 +924,7 @@ impl Roaming {
             }
         };
         let mut net_key_loaded = false;
-        if let Some(key) = self.cfg.network_key {
+        if let Some(key) = self.active_network_key() {
             match engine.ows_net_key(Some(key)).await {
                 Ok(true) => {
                     info!("Gateway {}: secured-link network key loaded (RAM)", gateway);
@@ -1001,7 +1156,7 @@ impl Roaming {
 
         // 3. Re-push secured-link network key if configured.
         let mut net_key_loaded = false;
-        if let Some(key) = self.cfg.network_key {
+        if let Some(key) = self.active_network_key() {
             match engine.ows_net_key(Some(key)).await {
                 Ok(true) => {
                     info!("Gateway {}: secured-link network key loaded after network join", gateway);
@@ -1471,13 +1626,18 @@ impl Roaming {
     /// judge reports whose copies are all in.
     async fn tick(&self) {
         let now = Instant::now();
+        let has_active_key = self.active_network_key().is_some();
         let to_check: Vec<String> = {
             let mut st = self.state.lock().unwrap();
             st.tracker.prune(now, self.cfg.dedup_window);
-            // Only gateways with flags to lose: a restart resets them to 0.
+            // Check gateways with managed flags OR whenever a secured-link key is active (#77).
             st.gateways
                 .iter()
-                .filter(|(_, g)| g.online && g.wanted != 0 && now.duration_since(g.last_flag_check) >= self.cfg.flag_check_interval)
+                .filter(|(_, g)| {
+                    g.online
+                        && (g.wanted != 0 || has_active_key)
+                        && now.duration_since(g.last_flag_check) >= self.cfg.flag_check_interval
+                })
                 .map(|(m, _)| m.clone())
                 .collect()
         };
@@ -1517,15 +1677,26 @@ impl Roaming {
                 self.refresh_table(gateway).await;
             }
         }
-        if let Some(key) = self.cfg.network_key {
-            if let Ok(false) = engine.ows_net_key(None).await {
-                warn!("Gateway {} lost its secured-link network key (restarted?); pushing again", gateway);
-                if let Ok(true) = engine.ows_net_key(Some(key)).await {
+        if let Some(key) = self.active_network_key() {
+            match engine.ows_net_key(None).await {
+                Ok(true) => {
                     if let Some(g) = self.state.lock().unwrap().gateways.get_mut(gateway) {
-                        g.net_key_loaded = true;
+                        if !g.net_key_loaded {
+                            g.net_key_loaded = true;
+                            let _ = self.broadcast_tx.send(());
+                        }
                     }
-                    let _ = self.broadcast_tx.send(());
                 }
+                Ok(false) => {
+                    warn!("Gateway {} lost its secured-link network key (restarted?); pushing again", gateway);
+                    if let Ok(true) = engine.ows_net_key(Some(key)).await {
+                        if let Some(g) = self.state.lock().unwrap().gateways.get_mut(gateway) {
+                            g.net_key_loaded = true;
+                        }
+                        let _ = self.broadcast_tx.send(());
+                    }
+                }
+                Err(e) => warn!("Checking secured-link key on gateway {} failed: {}", gateway, e),
             }
         }
     }
@@ -1587,6 +1758,7 @@ impl Roaming {
                     "flags": format!("{:08X}", g.enabled),
                     "configured": format!("{:08X}", g.wanted),
                     "supported": format!("{:08X}", g.supported),
+                    "net_key_loaded": g.net_key_loaded,
                     "sensors": g.table.iter().map(|s| serde_json::json!({
                         "mac": s.mac, "short": format!("{:04X}", s.short), "type": s.sensor_type,
                     })).collect::<Vec<_>>(),
@@ -1634,8 +1806,11 @@ impl Roaming {
                 )
             })
             .collect();
+        let has_ows_gateway = st.gateways.values().any(|g| g.online);
+        let security = self.security.lock().unwrap().status_json(has_ows_gateway);
         serde_json::json!({
             "primary_network": primary_network,
+            "security": security,
             "gateways": gateways,
             "heard": links,
             "evidence": evidence,

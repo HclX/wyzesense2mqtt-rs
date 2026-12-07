@@ -194,6 +194,7 @@ fn router(shared_state: Arc<WebState>) -> Router {
         .route("/api/roaming", get(roaming_status))
         .route("/api/roaming/join", post(roaming_join))
         .route("/api/roaming/set-primary", post(roaming_set_primary))
+        .route("/api/roaming/network-key", post(roaming_network_key))
         .route("/api/firmware", get(firmware_status))
         .route("/api/firmware/check", post(firmware_check))
         .route("/api/firmware/plan", post(firmware_plan))
@@ -589,6 +590,7 @@ fn sensor_info_to_json(s: &crate::protocol::sensor::WyzeSensor) -> serde_json::V
             "confirmed": info.confirmed,
             "gw_ours": info.gw_ours,
             "ota_window": info.ota_window,
+            "secured": info.secured,
             "reported_at": info.reported_at,
         })
     });
@@ -883,6 +885,58 @@ async fn roaming_set_primary(
         return (StatusCode::NOT_FOUND, Json(json!({ "error": "roaming is not enabled" })));
     };
     match r.set_primary_network(&req.gateway).await {
+        Ok(res) => (StatusCode::OK, Json(res)),
+        Err(msg) => (StatusCode::BAD_REQUEST, Json(json!({ "error": msg }))),
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct NetworkKeyRequest {
+    #[serde(default)]
+    passphrase: Option<String>,
+    #[serde(default)]
+    generate_random: bool,
+    #[serde(default)]
+    key_hex: Option<String>,
+    #[serde(default)]
+    confirm_overwrite: bool,
+    #[serde(default)]
+    skip: bool,
+}
+
+// --- POST /api/roaming/network-key ---
+async fn roaming_network_key(
+    State(state): State<Arc<WebState>>,
+    Json(req): Json<NetworkKeyRequest>,
+) -> impl IntoResponse {
+    let Some(r) = &state.roaming else {
+        return (StatusCode::NOT_FOUND, Json(json!({ "error": "roaming is not enabled" })));
+    };
+    let action = if req.skip {
+        crate::roaming::NetworkKeyAction::Skip
+    } else if req.generate_random {
+        crate::roaming::NetworkKeyAction::GenerateRandom {
+            confirm_overwrite: req.confirm_overwrite,
+        }
+    } else if let Some(passphrase) = req.passphrase.filter(|s| !s.is_empty()) {
+        crate::roaming::NetworkKeyAction::Passphrase {
+            passphrase,
+            confirm_overwrite: req.confirm_overwrite,
+        }
+    } else if let Some(key_hex) = req.key_hex.filter(|s| !s.trim().is_empty()) {
+        crate::roaming::NetworkKeyAction::HexKey {
+            key_hex,
+            confirm_overwrite: req.confirm_overwrite,
+        }
+    } else if req.confirm_overwrite {
+        crate::roaming::NetworkKeyAction::ConfirmOverwrite
+    } else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "provide passphrase, generate_random, key_hex, confirm_overwrite, or skip" })),
+        );
+    };
+    match r.configure_network_key(action).await {
         Ok(res) => (StatusCode::OK, Json(res)),
         Err(msg) => (StatusCode::BAD_REQUEST, Json(json!({ "error": msg }))),
     }
@@ -2158,6 +2212,16 @@ const HTML_CONTENT: &str = concat!(r##"
                 ? `<span class="tag border border-amber-900 bg-amber-950/30 text-amber-400" title="${esc(conflictText(s.address_conflict))}">⚠ address</span>`
                 : '';
         }
+        function securityBadge(s) {
+            if (!s.ows_info) return '';
+            if (s.ows_info.secured) {
+                return `<span class="tag border border-emerald-900 bg-emerald-950/20 text-emerald-400" title="Secured link active (AES-CCM)">🔒 Secured</span>`;
+            }
+            if (roamingData.status?.security?.state === "active") {
+                return `<span class="tag border border-amber-900 bg-amber-950/20 text-amber-300" title="Gateway has network key, but sensor is not enrolled yet — re-pair once to enable AES-CCM">🔓 Unsecured</span>`;
+            }
+            return '';
+        }
         function gatewayLabel(s, d) {
             const mac = d?.mac || s.dongle_mac || null;
             if (!d && !mac) return "Unassociated";
@@ -2269,7 +2333,7 @@ const HTML_CONTENT: &str = concat!(r##"
                         ${isOffline(s) ? `<div class="mt-1">${offlineTag(s)}</div>` : ""}
                     </td>
                     <td class="py-2.5 px-2">${gatewayTag(s, d)}</td>
-                    <td class="py-2.5 px-2">${typeTag(s)}${updateBadge(s, d)}${conflictBadge(s)}</td>
+                    <td class="py-2.5 px-2">${typeTag(s)}${securityBadge(s)}${updateBadge(s, d)}${conflictBadge(s)}</td>
                     <td class="py-2.5 px-2">${stateTag(s)}</td>
                     <td class="py-2.5 px-2">${batteryTag(s.battery)}</td>
                     <td class="py-2.5 px-2">${signalInline(s.signal)}</td>
@@ -2296,7 +2360,7 @@ const HTML_CONTENT: &str = concat!(r##"
                             </div>
                             <div class="shrink-0">${stateTag(s)}</div>
                         </div>
-                        <div class="mt-2 flex flex-wrap items-center gap-1.5">${typeTag(s)}${gatewayTag(s, d)}${updateBadge(s, d)}${conflictBadge(s)}${batteryTag(s.battery)}${offlineTag(s)}</div>
+                        <div class="mt-2 flex flex-wrap items-center gap-1.5">${typeTag(s)}${securityBadge(s)}${gatewayTag(s, d)}${updateBadge(s, d)}${conflictBadge(s)}${batteryTag(s.battery)}${offlineTag(s)}</div>
                         <div class="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-slate-500">
                             ${signalInline(s.signal)}
                             <span>Seen ${relSeen(s.last_seen)}</span>
@@ -2533,6 +2597,7 @@ const HTML_CONTENT: &str = concat!(r##"
                             ${d.scanning ? '<span class="tag border border-amber-900 bg-amber-950/20 text-amber-400">SCANNING</span>' : ''}
                             <span class="tag border border-slate-800 text-slate-400">${n} sensor${n !== 1 ? 's' : ''}</span>
                             ${d.openwyzesense ? `<span class="tag border border-emerald-900 bg-emerald-950/20 text-emerald-400">OpenWyzeSense ${esc(d.openwyzesense.version || "")}${d.openwyzesense.roaming ? ' · roaming' : ''}</span>` : (d.transport !== 'bridge' ? '<span class="tag border border-slate-800 text-slate-500">Stock firmware</span>' : '')}
+                            ${d.openwyzesense && d.openwyzesense.net_key_loaded ? `<span class="tag border border-emerald-900 bg-emerald-950/20 text-emerald-400" title="Secured-link network key loaded in gateway RAM">🔒 Key loaded</span>` : (d.openwyzesense && roamingData.status?.security?.state === 'active' ? `<span class="tag border border-amber-800 bg-amber-950/40 text-amber-300" title="Network key not loaded on this gateway yet">⚠️ No key</span>` : '')}
                             ${d.openwyzesense && d.openwyzesense.roaming_status === 'needs_join' ? `<span class="tag border border-amber-800 bg-amber-950/40 text-amber-300">Not on Roaming network</span>` : ''}
                         </div>
                         <div class="flex items-center gap-2 mt-0.5 flex-wrap">
@@ -3584,20 +3649,139 @@ const HTML_CONTENT: &str = concat!(r##"
             }
         }
 
+        // ===== Secured Link Banner & First-Run Setup Modal (#77, #93, #94) =====
+        let seclinkPrompted = false;
+        function securityBanner() {
+            const sec = roamingData.status?.security;
+            if (!sec) return "";
+            if (sec.state === "invalid_config") {
+                return `<div class="bg-rose-950/40 rounded-2xl border border-rose-800/80 shadow-xl px-5 py-4 mb-4">
+                    <div class="font-bold text-sm text-rose-300">🚨 Invalid Secured Link Network Key (${esc(sec.source)})</div>
+                    <div class="text-xs text-rose-200/90 mt-1 break-words">${esc(sec.error || "Invalid key format")}. No network key was pushed to gateways; fix <code>openwyzesense.network_key</code> / <code>OWS_NETWORK_KEY</code> and restart.</div>
+                </div>`;
+            }
+            if (sec.state === "fingerprint_mismatch") {
+                return `<div class="bg-rose-950/40 rounded-2xl border border-rose-800/80 shadow-xl px-5 py-4 mb-4">
+                    <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+                        <div class="min-w-0">
+                            <div class="font-bold text-sm text-rose-300">🚨 Secured Link Network Key Changed — Not Pushed</div>
+                            <div class="text-xs text-rose-200/90 mt-1 break-words">${esc(sec.error || "Key fingerprint mismatch.")}</div>
+                            <div class="text-[11px] font-mono text-rose-300/80 mt-1">Expected: ${esc(sec.expected_fingerprint || "none")} · Current: ${esc(sec.current_fingerprint || "none")}</div>
+                        </div>
+                        <button onclick="confirmSecLinkOverwrite()" class="shrink-0 py-2 px-4 bg-rose-700 hover:bg-rose-600 text-white text-xs font-semibold rounded-xl transition">Confirm &amp; Overwrite Key</button>
+                    </div>
+                </div>`;
+            }
+            if (sec.state === "unconfigured" && sec.needs_setup) {
+                return `<div class="bg-teal-950/30 rounded-2xl border border-teal-800/70 shadow-xl px-5 py-3.5 mb-4 flex flex-wrap items-center justify-between gap-3">
+                    <div class="text-xs text-teal-200">🔒 <strong>Secured Link</strong> is not configured yet. Set a network key to enable AES-CCM authentication for OpenWyzeSense sensors.</div>
+                    <div class="flex items-center gap-2 shrink-0">
+                        <button onclick="skipSecLinkSetup()" class="py-1.5 px-3 bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold rounded-lg border border-slate-700">Skip</button>
+                        <button onclick="openSecLinkModal()" class="py-1.5 px-3.5 bg-teal-600 hover:bg-teal-500 text-white text-xs font-semibold rounded-lg">Set Up Network Key…</button>
+                    </div>
+                </div>`;
+            }
+            return "";
+        }
+        async function confirmSecLinkOverwrite() {
+            if (!confirm("Overwrite the stored Secured Link key fingerprint and push the new key? Existing secured sensors will be cut off until re-paired.")) return;
+            const r = await fetch(`${API}/api/roaming/network-key`, {
+                method: "POST",
+                headers: {"Content-Type": "application/json"},
+                body: JSON.stringify({confirm_overwrite: true}),
+            });
+            const data = await r.json().catch(() => ({}));
+            if (!r.ok) { toast(data.error || "Failed to confirm key overwrite", "error"); return; }
+            toast("Network key confirmed and pushed to gateways", "ok");
+            await loadDongles();
+        }
+        async function skipSecLinkSetup() {
+            seclinkPrompted = true;
+            closeModal();
+            await fetch(`${API}/api/roaming/network-key`, {
+                method: "POST",
+                headers: {"Content-Type": "application/json"},
+                body: JSON.stringify({skip: true}),
+            });
+            await loadDongles();
+        }
+        function openSecLinkModal() {
+            seclinkPrompted = true;
+            const html = `<div class="space-y-4 text-xs text-slate-300">
+                <p>OpenWyzeSense gateways use a 16-byte network key (<code>K_net</code>) to authenticate sensors with AES-CCM. It is stored in <code>state/network_key</code> (mode <code>0600</code>) and hot-applied immediately.</p>
+                <div class="rounded-xl border border-slate-800 bg-slate-950/60 p-3 space-y-2">
+                    <div class="font-semibold text-teal-300">Option 1: Derive from Passphrase (Recommended)</div>
+                    <div class="text-[11px] text-slate-400">Deterministic PBKDF2-HMAC-SHA256: entering the same passphrase after a reinstall recovers the exact same key without re-pairing sensors.</div>
+                    <input id="seclink-pass" type="password" placeholder="Enter a memorable passphrase" class="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-xs text-slate-100">
+                    <button onclick="submitSecLinkPassphrase()" class="w-full py-2 px-4 bg-teal-600 hover:bg-teal-500 text-white text-xs font-semibold rounded-lg">Derive &amp; Apply Key</button>
+                </div>
+                <div class="rounded-xl border border-slate-800 bg-slate-950/60 p-3 space-y-2">
+                    <div class="font-semibold text-slate-200">Option 2: Generate Random Key</div>
+                    <div class="text-[11px] text-slate-400">Generates 16 cryptographically random bytes and displays the hex key once so you can back it up.</div>
+                    <button onclick="submitSecLinkRandom()" class="w-full py-2 px-4 bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold rounded-lg border border-slate-700">Generate Random Key</button>
+                </div>
+                <div id="seclink-result"></div>
+                <div class="flex justify-end gap-2 pt-2 border-t border-slate-800">
+                    <button onclick="skipSecLinkSetup()" class="py-1.5 px-3 bg-slate-800 hover:bg-slate-700 text-slate-400 text-xs font-semibold rounded-lg">Skip for now</button>
+                    <button onclick="closeModal()" class="py-1.5 px-3 bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold rounded-lg">Close</button>
+                </div>
+            </div>`;
+            openModal("🔒 Set Up Secured Link Network Key", html);
+        }
+        async function submitSecLinkPassphrase() {
+            const pass = document.getElementById("seclink-pass")?.value || "";
+            if (!pass) { toast("Please enter a passphrase", "error"); return; }
+            const r = await fetch(`${API}/api/roaming/network-key`, {
+                method: "POST",
+                headers: {"Content-Type": "application/json"},
+                body: JSON.stringify({passphrase: pass}),
+            });
+            const data = await r.json().catch(() => ({}));
+            if (!r.ok) { toast(data.error || "Failed to set key", "error"); return; }
+            toast(`Secured Link enabled (pushed to ${data.gateways_pushed || 0} gateway(s))`, "ok");
+            closeModal();
+            await loadDongles();
+        }
+        async function submitSecLinkRandom() {
+            const r = await fetch(`${API}/api/roaming/network-key`, {
+                method: "POST",
+                headers: {"Content-Type": "application/json"},
+                body: JSON.stringify({generate_random: true}),
+            });
+            const data = await r.json().catch(() => ({}));
+            if (!r.ok) { toast(data.error || "Failed to generate key", "error"); return; }
+            const box = document.getElementById("seclink-result");
+            if (box && data.key_hex) {
+                box.innerHTML = `<div class="rounded-xl border border-emerald-800 bg-emerald-950/40 p-3 space-y-2">
+                    <div class="font-semibold text-emerald-300">✅ Key Generated &amp; Applied — Back Up Now (Shown Once)</div>
+                    <div class="flex items-center gap-2">
+                        <code id="seclink-hex" class="flex-1 bg-slate-950 border border-slate-800 rounded px-2.5 py-1.5 font-mono text-[11px] text-emerald-200 select-all break-all">${esc(data.key_hex)}</code>
+                        <button onclick="navigator.clipboard?.writeText('${esc(data.key_hex)}');toast('Copied to clipboard','ok')" class="shrink-0 py-1.5 px-3 bg-emerald-700 hover:bg-emerald-600 text-white text-xs font-semibold rounded-lg">Copy</button>
+                    </div>
+                    <div class="text-[11px] text-slate-400">Fingerprint: <code>${esc(data.fingerprint || "")}</code> · Pushed to ${data.gateways_pushed || 0} gateway(s).</div>
+                </div>`;
+            }
+            await loadDongles();
+        }
+
         function render() {
             const c = document.getElementById("dongles-container");
             const dongles = donglesData.dongles || [];
             const orphans = donglesData.unassociated_sensors || [];
             if (!dongles.length && !orphans.length) {
-                c.innerHTML = fwJobCard() + updatesBanner() + `<div class="text-center py-16"><div class="text-4xl mb-3">📡</div>
+                c.innerHTML = securityBanner() + fwJobCard() + updatesBanner() + `<div class="text-center py-16"><div class="text-4xl mb-3">📡</div>
                     <div class="text-slate-400 text-sm">No dongles connected</div>
                     <div class="text-slate-600 text-xs mt-1">Connect a USB dongle or start a WebSocket bridge</div></div>`;
                 return;
             }
-            c.innerHTML = fwJobCard()
+            c.innerHTML = securityBanner()
+                + fwJobCard()
                 + updatesBanner()
                 + gatewaysCard(dongles)
                 + sensorsCard(dongles, orphans);
+            if (!seclinkPrompted && roamingData.status?.security?.needs_setup && !document.getElementById("modal-backdrop")?.classList.contains("flex")) {
+                openSecLinkModal();
+            }
         }
 
         function editingInline() {
