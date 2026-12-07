@@ -58,6 +58,7 @@ pub const CFG_HEARTBEAT_SEC: u8 = 24;
 pub const CFG_BAT_DEBUG_SEC: u8 = 25;
 pub const CFG_RESET_ALL: u8 = 62;
 
+pub const NV_CLEAR: u8 = 0x01;
 pub const NV_ADD_SENSOR: u8 = 0x03;
 pub const NV_GET_SENSOR: u8 = 0x04;
 
@@ -124,7 +125,7 @@ pub fn parse_net_key(p: &[u8]) -> Result<bool, String> {
 
 /// The coordinator identity a gateway presents to sensors. Gateways sharing
 /// one can hand sensors to each other without re-pairing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct NetworkIdentity {
     pub pan: u16,
     pub short: u16,
@@ -135,6 +136,16 @@ impl std::fmt::Display for NetworkIdentity {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "PAN {:04X} / {:04X} / {:016X}", self.pan, self.short, self.ext)
     }
+}
+
+/// Request payload for `OWS_SUB_NETWORK` (set): `[0x04, pan_le16, short_le16, ext_le64]`.
+pub fn build_set_network(id: NetworkIdentity) -> Vec<u8> {
+    let mut p = Vec::with_capacity(13);
+    p.push(SUB_NETWORK);
+    p.extend_from_slice(&id.pan.to_le_bytes());
+    p.extend_from_slice(&id.short.to_le_bytes());
+    p.extend_from_slice(&id.ext.to_le_bytes());
+    p
 }
 
 /// `[0x04, status, pan_le16, short_le16, ext_le64]`
@@ -202,6 +213,19 @@ pub struct NvSensor {
     pub short: u16,
     /// Sensor type byte, 0 when the gateway has not learned it.
     pub sensor_type: u8,
+}
+
+/// Request payload for `OWS_NV_CLEAR`: `[0x06, 0x01]`.
+pub fn build_nv_clear() -> Vec<u8> {
+    vec![SUB_NV, NV_CLEAR]
+}
+
+/// Reply to `OWS_NV_CLEAR`: `[0x06, 0x01, status]` → status.
+pub fn parse_nv_clear(p: &[u8]) -> Result<u8, String> {
+    if p.len() < 3 || p[0] != SUB_NV || p[1] != NV_CLEAR {
+        return Err(format!("bad nv-clear reply: {:02x?}", p));
+    }
+    Ok(p[2])
 }
 
 /// Request payload for `OWS_NV_GET_SENSOR`.

@@ -464,9 +464,33 @@ struct Gateway {
     wanted: u32,
     table: Vec<NvSensor>,
     net_key_loaded: bool,
+    is_local: bool,
     online: bool,
     offline_since: Option<Instant>,
     last_flag_check: Instant,
+}
+
+/// The canonical Roaming network identity persisted in `state/roaming.yaml`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PrimaryNetwork {
+    pub identity: NetworkIdentity,
+    pub origin_gateway: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct AffectedSensor {
+    pub mac: String,
+    pub name: String,
+}
+
+#[derive(Debug)]
+pub enum JoinError {
+    NeedsConfirmation {
+        gateway: String,
+        target_network: String,
+        sensors: Vec<AffectedSensor>,
+    },
+    Error(String),
 }
 
 impl Gateway {
@@ -491,6 +515,11 @@ struct State {
     /// short address another sensor holds (sensor -> (short, the sensor
     /// holding it, if known; the gateway answering it), when).
     conflicts: HashMap<String, ((Option<u16>, Option<String>, String), Instant)>,
+    /// Persisted primary network identity that other OWS gateways are guided to join.
+    primary_network: Option<PrimaryNetwork>,
+    /// True once primary_network was loaded from disk, explicitly chosen by the user,
+    /// or established by a gateway that already holds paired sensors.
+    primary_locked: bool,
 }
 
 impl State {
@@ -638,8 +667,33 @@ impl Roaming {
             .and_then(|p| std::fs::read_to_string(p).ok())
             .and_then(|text| serde_yaml::from_str(&text).ok())
             .unwrap_or_default();
-        let state = State { owners, ..State::default() };
+        let primary_network: Option<PrimaryNetwork> = cfg
+            .owners_path
+            .as_ref()
+            .map(|p| p.with_file_name("roaming.yaml"))
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .and_then(|text| serde_yaml::from_str(&text).ok());
+        let primary_locked = primary_network.is_some();
+        let state = State { owners, primary_network, primary_locked, ..State::default() };
         Arc::new(Self { cfg, engines, sensors, broadcast_tx, state: Mutex::new(state) })
+    }
+
+    fn primary_path(&self) -> Option<std::path::PathBuf> {
+        self.cfg.owners_path.as_ref().map(|p| p.with_file_name("roaming.yaml"))
+    }
+
+    fn save_primary_network(&self, primary: &PrimaryNetwork) {
+        let Some(path) = self.primary_path() else { return };
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let Ok(yaml) = serde_yaml::to_string(primary) else { return };
+        let tmp = path.with_extension("yaml.tmp");
+        if std::fs::write(&tmp, yaml).is_ok() {
+            if let Err(e) = std::fs::rename(&tmp, &path) {
+                warn!("Roaming: saving primary network to {:?} failed: {}", path, e);
+            }
+        }
     }
 
     /// Starts merging events from `raw_rx` into `event_tx`, and the periodic
@@ -753,7 +807,9 @@ impl Roaming {
         // there: the newcomer (back from an outage, typically, after its
         // sensors were handed over) forgets them.
         // (sensor, gateway that keeps it, gateway that forgets it)
+        let is_local = engine.remote_addr.is_none();
         let auto_roam;
+        let primary_to_save: Option<PrimaryNetwork>;
         let duplicates: Vec<(String, String, String)> = {
             let mut st = self.state.lock().unwrap();
             st.gateways.insert(
@@ -766,11 +822,36 @@ impl Roaming {
                     wanted,
                     table: table.clone(),
                     net_key_loaded,
+                    is_local,
                     online: true,
                     offline_since: None,
                     last_flag_check: Instant::now(),
                 },
             );
+            // Select or refine the canonical primary network identity:
+            // prefer the OWS gateway with the most paired sensors (tie-break: local USB).
+            let mut updated_primary = None;
+            if st.primary_network.is_none() {
+                let chosen = PrimaryNetwork { identity, origin_gateway: gateway.to_string() };
+                st.primary_network = Some(chosen.clone());
+                st.primary_locked = !table.is_empty();
+                updated_primary = Some(chosen);
+            } else if !st.primary_locked {
+                let current_origin = st.primary_network.as_ref().unwrap().origin_gateway.clone();
+                let current_score = st
+                    .gateways
+                    .get(&current_origin)
+                    .map(|g| (g.table.len(), g.is_local))
+                    .unwrap_or((0, false));
+                let candidate_score = (table.len(), is_local);
+                if candidate_score > current_score {
+                    let chosen = PrimaryNetwork { identity, origin_gateway: gateway.to_string() };
+                    st.primary_network = Some(chosen.clone());
+                    st.primary_locked = !table.is_empty();
+                    updated_primary = Some(chosen);
+                }
+            }
+            primary_to_save = updated_primary;
             auto_roam = st.auto_roam(identity, &self.cfg);
             let mut dups = Vec::new();
             for s in &table {
@@ -811,11 +892,201 @@ impl Roaming {
             }
         }
 
+        if let Some(ref primary) = primary_to_save {
+            info!(
+                "Roaming: primary network set to {} (from gateway {})",
+                primary.identity, primary.origin_gateway
+            );
+            self.save_primary_network(primary);
+        }
         // Gateways already connected that roaming just turned on for.
         for other in auto_roam.iter().filter(|g| g.as_str() != gateway) {
             self.ensure_flags(other).await;
         }
         self.ensure_flags(gateway).await;
+        let _ = self.broadcast_tx.send(());
+    }
+
+    /// Re-initializes an online OWS gateway onto the persisted primary network
+    /// identity (`CLEAR` old sensor table -> `OWS_SUB_NETWORK` -> `OWS_SUB_NET_KEY`
+    /// -> `GW_FLAG_ROAM`). Applies live without reboot/replug.
+    pub async fn join_primary_network(
+        &self,
+        gateway: &str,
+        confirm_wipe: bool,
+    ) -> Result<serde_json::Value, JoinError> {
+        let gateway = gateway.to_ascii_uppercase();
+        let (primary, old_table, already_joined) = {
+            let st = self.state.lock().unwrap();
+            let primary = st
+                .primary_network
+                .clone()
+                .ok_or_else(|| JoinError::Error("no primary Roaming network established yet".into()))?;
+            let gw = st
+                .gateways
+                .get(&gateway)
+                .ok_or_else(|| JoinError::Error(format!("gateway {} is not an OpenWyzeSense gateway", gateway)))?;
+            if !gw.online {
+                return Err(JoinError::Error(format!("gateway {} is offline", gateway)));
+            }
+            (primary.clone(), gw.table.clone(), gw.identity == primary.identity)
+        };
+
+        if already_joined {
+            return Ok(serde_json::json!({
+                "ok": true,
+                "gateway": gateway,
+                "network": primary.identity.to_string(),
+                "already_joined": true,
+            }));
+        }
+
+        if !old_table.is_empty() && !confirm_wipe {
+            let sensors = {
+                let mgr = self.sensors.lock().unwrap();
+                let map = mgr.get_sensors();
+                old_table
+                    .iter()
+                    .map(|s| AffectedSensor {
+                        mac: s.mac.clone(),
+                        name: map
+                            .get(&s.mac)
+                            .map(|x| x.friendly_name.clone())
+                            .unwrap_or_else(|| s.mac.clone()),
+                    })
+                    .collect()
+            };
+            return Err(JoinError::NeedsConfirmation {
+                gateway,
+                target_network: primary.identity.to_string(),
+                sensors,
+            });
+        }
+
+        let mut engine = self
+            .engine(&gateway)
+            .await
+            .ok_or_else(|| JoinError::Error(format!("gateway {} is not connected", gateway)))?;
+
+        // 1. Clear old sensor table first so old short addresses cannot collide with primary.short.
+        if !old_table.is_empty() {
+            info!(
+                "Roaming: clearing {} sensor(s) from gateway {} before joining {}",
+                old_table.len(),
+                gateway,
+                primary.identity
+            );
+            engine
+                .ows_clear_sensors()
+                .await
+                .map_err(|e| JoinError::Error(format!("clearing sensor table on {}: {}", gateway, e)))?;
+            {
+                let mut mgr = self.sensors.lock().unwrap();
+                for s in &old_table {
+                    if let Some(sensor) = mgr.get_sensors_mut().get_mut(&s.mac) {
+                        if sensor.dongle_mac.as_deref() == Some(gateway.as_str()) {
+                            sensor.dongle_mac = None;
+                        }
+                    }
+                }
+                let _ = mgr.save_state_to_disk();
+            }
+        }
+
+        // 2. Apply primary NetworkIdentity (PAN / Short / Ext) live.
+        engine
+            .ows_set_network(primary.identity)
+            .await
+            .map_err(|e| JoinError::Error(format!("setting network identity on {}: {}", gateway, e)))?;
+
+        // 3. Re-push secured-link network key if configured.
+        let mut net_key_loaded = false;
+        if let Some(key) = self.cfg.network_key {
+            match engine.ows_net_key(Some(key)).await {
+                Ok(true) => {
+                    info!("Gateway {}: secured-link network key loaded after network join", gateway);
+                    net_key_loaded = true;
+                }
+                Ok(false) => {
+                    warn!("Gateway {}: OWS_SUB_NET_KEY returned has_key=false after join", gateway);
+                }
+                Err(e) => {
+                    warn!("Gateway {}: pushing OWS_SUB_NET_KEY after join failed: {}", gateway, e);
+                }
+            }
+        }
+
+        // 4. Update in-memory gateway state and enable GW_FLAG_ROAM across the group.
+        let auto_roam = {
+            let mut st = self.state.lock().unwrap();
+            for s in &old_table {
+                if st.owners.get(&s.mac).map(String::as_str) == Some(gateway.as_str()) {
+                    st.owners.remove(&s.mac);
+                }
+                st.tracker.links.remove(&s.mac);
+                st.tracker.evidence.remove(&s.mac);
+                st.conflicts.remove(&s.mac);
+            }
+            if let Some(g) = st.gateways.get_mut(&gateway) {
+                g.identity = primary.identity;
+                g.table.clear();
+                g.net_key_loaded = net_key_loaded;
+            }
+            st.primary_locked = true;
+            st.auto_roam(primary.identity, &self.cfg)
+        };
+        self.save_primary_network(&primary);
+
+        for other in auto_roam.iter().filter(|g| g.as_str() != gateway.as_str()) {
+            self.ensure_flags(other).await;
+        }
+        self.ensure_flags(&gateway).await;
+        let _ = self.broadcast_tx.send(());
+
+        info!(
+            "Roaming: gateway {} joined primary network {} (cleared {} old sensors)",
+            gateway,
+            primary.identity,
+            old_table.len()
+        );
+        Ok(serde_json::json!({
+            "ok": true,
+            "gateway": gateway,
+            "network": primary.identity.to_string(),
+            "cleared_sensors": old_table.len(),
+            "roaming": true,
+        }))
+    }
+
+    /// Switches the persisted primary Roaming network to the identity currently
+    /// carried by `gateway`.
+    pub async fn set_primary_network(&self, gateway: &str) -> Result<serde_json::Value, String> {
+        let gateway = gateway.to_ascii_uppercase();
+        let chosen = {
+            let mut st = self.state.lock().unwrap();
+            let gw = st
+                .gateways
+                .get(&gateway)
+                .ok_or_else(|| format!("gateway {} is not an OpenWyzeSense gateway", gateway))?;
+            let chosen = PrimaryNetwork {
+                identity: gw.identity,
+                origin_gateway: gateway.clone(),
+            };
+            st.primary_network = Some(chosen.clone());
+            st.primary_locked = true;
+            chosen
+        };
+        self.save_primary_network(&chosen);
+        let _ = self.broadcast_tx.send(());
+        info!(
+            "Roaming: primary network switched to {} (origin gateway {})",
+            chosen.identity, chosen.origin_gateway
+        );
+        Ok(serde_json::json!({
+            "ok": true,
+            "origin_gateway": chosen.origin_gateway,
+            "network": chosen.identity.to_string(),
+        }))
     }
 
     /// On a roaming network: the gateway that owns `sensor` (the one that
@@ -1264,6 +1535,10 @@ impl Roaming {
     pub fn gateway_json(&self, gateway: &str) -> Option<serde_json::Value> {
         let st = self.state.lock().unwrap();
         let g = st.gateways.get(gateway)?;
+        let roaming_status = match &st.primary_network {
+            Some(p) if p.identity != g.identity => "needs_join",
+            _ => "joined",
+        };
         Some(serde_json::json!({
             "version": g.build.as_ref().map(|b| b.version.clone()),
             "build": g.build,
@@ -1272,6 +1547,9 @@ impl Roaming {
             "flags_configured": format!("{:08X}", g.wanted),
             "net_key_loaded": g.net_key_loaded,
             "roaming": g.can_roam() && st.is_roaming(g.identity),
+            "roaming_status": roaming_status,
+            "is_primary": st.primary_network.as_ref().is_some_and(|p| p.origin_gateway == gateway),
+            "primary_network": st.primary_network.as_ref().map(|p| p.identity.to_string()),
             "network": g.identity.to_string(),
         }))
     }
@@ -1280,15 +1558,31 @@ impl Roaming {
     pub fn status_json(&self) -> serde_json::Value {
         let st = self.state.lock().unwrap();
         let now = Instant::now();
+        let primary_network = st.primary_network.as_ref().map(|p| {
+            serde_json::json!({
+                "network": p.identity.to_string(),
+                "pan": format!("{:04X}", p.identity.pan),
+                "short": format!("{:04X}", p.identity.short),
+                "ext": format!("{:016X}", p.identity.ext),
+                "origin_gateway": p.origin_gateway,
+            })
+        });
         let gateways: Vec<_> = st
             .gateways
             .iter()
             .map(|(mac, g)| {
+                let roaming_status = match &st.primary_network {
+                    Some(p) if p.identity != g.identity => "needs_join",
+                    _ => "joined",
+                };
                 serde_json::json!({
                     "mac": mac,
                     "online": g.online,
+                    "is_local": g.is_local,
                     "network": g.identity.to_string(),
                     "roaming": g.can_roam() && st.is_roaming(g.identity),
+                    "roaming_status": roaming_status,
+                    "is_primary": st.primary_network.as_ref().is_some_and(|p| p.origin_gateway == *mac),
                     "build": g.build,
                     "flags": format!("{:08X}", g.enabled),
                     "configured": format!("{:08X}", g.wanted),
@@ -1340,7 +1634,13 @@ impl Roaming {
                 )
             })
             .collect();
-        serde_json::json!({ "gateways": gateways, "heard": links, "evidence": evidence, "address_conflicts": conflicts })
+        serde_json::json!({
+            "primary_network": primary_network,
+            "gateways": gateways,
+            "heard": links,
+            "evidence": evidence,
+            "address_conflicts": conflicts,
+        })
     }
 }
 

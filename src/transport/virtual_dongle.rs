@@ -217,6 +217,32 @@ impl VirtualDongle {
                 r.extend_from_slice(&sim.network.ext.to_le_bytes());
                 r
             }
+            (ows::SUB_NETWORK, 13) => {
+                let pan = u16::from_le_bytes([p[1], p[2]]);
+                let short = u16::from_le_bytes([p[3], p[4]]);
+                let ext = u64::from_le_bytes(p[5..13].try_into().unwrap());
+                let status = if pan == 0x0000
+                    || pan == 0xFFFF
+                    || short >= 0xFFFE
+                    || sim.table.iter().any(|s| s.short == short)
+                {
+                    0xE0
+                } else {
+                    sim.network = NetworkIdentity { pan, short, ext };
+                    sim.log.push(format!("set_net {:04X}/{:04X}", pan, short));
+                    ows::STATUS_OK
+                };
+                let mut r = vec![ows::SUB_NETWORK, status];
+                r.extend_from_slice(&sim.network.pan.to_le_bytes());
+                r.extend_from_slice(&sim.network.short.to_le_bytes());
+                r.extend_from_slice(&sim.network.ext.to_le_bytes());
+                r
+            }
+            (ows::SUB_NV, 2) if p[1] == ows::NV_CLEAR => {
+                sim.table.clear();
+                sim.log.push("nv_clear".to_string());
+                vec![ows::SUB_NV, ows::NV_CLEAR, ows::STATUS_OK]
+            }
             (ows::SUB_NV, 3) if p[1] == ows::NV_GET_SENSOR => match sim.table.get(p[2] as usize) {
                 Some(s) => {
                     let mut r = vec![ows::SUB_NV, ows::NV_GET_SENSOR, ows::STATUS_OK, count, p[2], p[2], 0];
