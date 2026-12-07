@@ -588,3 +588,28 @@ async fn mid_wave_gateway_restart_re_stages_remaining_sensors() {
         c.firmware.pending_sensor_queue()
     );
 }
+
+#[tokio::test]
+async fn dismiss_sensor_queue_clears_only_terminal_entries() {
+    let c = ctx("dismiss_queue", true).await;
+    c.firmware.start_sensor_update(GW, vec![S.into()], "contact-v1").await.unwrap();
+    wait_queue(&c.firmware, "staged", |q| q.state == SensorState::PendingCheckIn).await;
+
+    let item_id = c.firmware.pending_sensor_queue()[0].id;
+    // Active entry must not be dismissed.
+    assert_eq!(c.firmware.dismiss_sensor_queue(Some(item_id)), 0);
+    assert_eq!(c.firmware.dismiss_sensor_queue(None), 0);
+    assert_eq!(c.firmware.pending_sensor_queue().len(), 1);
+
+    // Cancel moves the entry to terminal `Stopped`; dismissing it removes it from the queue.
+    c.firmware.cancel_pending_sensor(Some(S)).unwrap();
+    wait_queue(&c.firmware, "stopped", |q| q.state == SensorState::Stopped).await;
+
+    // Non-matching ID leaves it intact.
+    assert_eq!(c.firmware.dismiss_sensor_queue(Some(item_id + 999)), 0);
+    assert_eq!(c.firmware.pending_sensor_queue().len(), 1);
+
+    // Matching ID removes it.
+    assert_eq!(c.firmware.dismiss_sensor_queue(Some(item_id)), 1);
+    assert!(c.firmware.pending_sensor_queue().is_empty());
+}

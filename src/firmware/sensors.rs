@@ -691,6 +691,22 @@ impl Firmware {
         Ok(())
     }
 
+    /// Remove terminal (finished) sensor OTA entries from the in-memory queue so dismissed
+    /// completion banners stay dismissed across reloads and in the OTA Manager Queue tab.
+    /// Terminal outcomes are already recorded in `history`.
+    pub fn dismiss_sensor_queue(&self, id: Option<u64>) -> usize {
+        let mut removed = 0usize;
+        self.mutate_queue(|q| {
+            let before = q.len();
+            q.retain(|item| {
+                let matches = id.is_none_or(|want| item.id == want);
+                !(matches && item.state.terminal())
+            });
+            removed = before.saturating_sub(q.len());
+        });
+        removed
+    }
+
     /// Sends `OWS_SUB_REQ_SENSOR_INFO` (`0x25`, 8-byte MAC) to a sensor's owning gateway.
     pub async fn request_sensor_info(&self, mac: &str) -> Result<bool, String> {
         let mac = mac.to_ascii_uppercase();

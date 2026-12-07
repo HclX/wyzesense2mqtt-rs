@@ -200,10 +200,12 @@ fn router(shared_state: Arc<WebState>) -> Router {
         .route("/api/firmware/install", post(firmware_install))
         .route("/api/firmware/confirm", post(firmware_confirm))
         .route("/api/firmware/cancel", post(firmware_cancel))
+        .route("/api/firmware/dismiss", post(firmware_dismiss))
         .route("/api/firmware/restore", post(firmware_restore))
         .route("/api/firmware/relay", post(firmware_relay))
         .route("/api/firmware/sensors", post(firmware_sensors))
         .route("/api/firmware/sensors/cancel", post(firmware_sensors_cancel))
+        .route("/api/firmware/sensors/dismiss", post(firmware_sensors_dismiss))
         .route("/api/firmware/sensors/:mac/refresh-info", post(firmware_sensor_refresh_info))
         .route(
             "/api/firmware/sensors/:mac/config",
@@ -1107,6 +1109,50 @@ async fn firmware_sensors_cancel(
     }
 }
 
+#[derive(Deserialize, Default)]
+struct DismissRequest {
+    #[serde(default)]
+    id: Option<u64>,
+}
+
+// POST /api/firmware/dismiss {id?}
+async fn firmware_dismiss(
+    State(state): State<Arc<WebState>>,
+    body: axum::body::Bytes,
+) -> impl IntoResponse {
+    let req: DismissRequest = if body.iter().all(|b| b.is_ascii_whitespace()) {
+        DismissRequest::default()
+    } else {
+        serde_json::from_slice(&body).unwrap_or_default()
+    };
+    match &state.firmware {
+        Some(f) => {
+            let dismissed = f.dismiss_job(req.id);
+            (StatusCode::OK, Json(json!({ "ok": true, "dismissed": dismissed })))
+        }
+        None => firmware_unavailable(),
+    }
+}
+
+// POST /api/firmware/sensors/dismiss {id?}
+async fn firmware_sensors_dismiss(
+    State(state): State<Arc<WebState>>,
+    body: axum::body::Bytes,
+) -> impl IntoResponse {
+    let req: DismissRequest = if body.iter().all(|b| b.is_ascii_whitespace()) {
+        DismissRequest::default()
+    } else {
+        serde_json::from_slice(&body).unwrap_or_default()
+    };
+    match &state.firmware {
+        Some(f) => {
+            let removed = f.dismiss_sensor_queue(req.id);
+            (StatusCode::OK, Json(json!({ "ok": true, "removed": removed })))
+        }
+        None => firmware_unavailable(),
+    }
+}
+
 // POST /api/firmware/sensors/:mac/refresh-info: request OWS_SUB_REQ_SENSOR_INFO (0x25, 8-byte MAC)
 async fn firmware_sensor_refresh_info(
     Path(mac): Path<String>,
@@ -1928,7 +1974,7 @@ const HTML_CONTENT: &str = concat!(r##"
                     : "";
                 const btn = active
                     ? `<button onclick="fwCancelSensor('${emac}')" class="shrink-0 py-1.5 px-3 bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold rounded-lg border border-slate-700 transition">Cancel</button>`
-                    : (!verifying ? `<button onclick="sensorDismissed.add(${q.id});render()" class="shrink-0 py-1.5 px-3 bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold rounded-lg border border-slate-700 transition">Dismiss</button>` : "");
+                    : (!verifying ? `<button onclick="fwDismissSensor(${q.id})" class="shrink-0 py-1.5 px-3 bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold rounded-lg border border-slate-700 transition">Dismiss</button>` : "");
                 return `<div data-sensor-ota="${emac}" class="mt-3 rounded-xl border border-emerald-900/60 bg-emerald-950/20 px-3 py-2.5">
                     <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
                         <div class="text-xs min-w-0">
@@ -2771,11 +2817,46 @@ const HTML_CONTENT: &str = concat!(r##"
             if ((await fwPost("restore", {dongle: mac})).ok) toast(`Restoring stock firmware on ${dongleName(mac)}`, "ok");
         }
         async function fwCancelSensor(mac) {
+            const q = fwData.sensor_queue || [];
+            if (mac) {
+                const item = [...q].reverse().find(i => i.mac === mac && ["queued","pending_check_in","updating","cooling_down"].includes(i.state));
+                const msg = item?.state === "updating"
+                    ? `Abort the in-progress RF firmware transfer for ${sensorName(mac)}?`
+                    : `Cancel the pending firmware update for ${sensorName(mac)}?`;
+                if (!confirm(msg)) return;
+            } else {
+                const active = q.filter(i => ["queued","pending_check_in","updating","cooling_down"].includes(i.state));
+                const updating = active.filter(i => i.state === "updating").length;
+                const msg = updating > 0
+                    ? `Cancel all ${active.length} sensor update(s), including ${updating} actively transferring over RF?`
+                    : `Cancel all ${active.length || "pending"} sensor update(s)?`;
+                if (!confirm(msg)) return;
+            }
             const body = mac ? {mac} : {};
             if ((await fwPost("sensors/cancel", body)).ok) {
                 toast(mac ? `Cancelled OTA for ${sensorName(mac)}` : "Cancelled all pending sensor updates", "ok");
                 renderOtaManager();
             }
+        }
+        async function fwDismissJob(id) {
+            fwDismissed = id;
+            render();
+            await fwPost("dismiss", id != null ? {id} : {});
+        }
+        async function fwDismissSensor(id) {
+            if (id != null) {
+                sensorDismissed.add(id);
+            } else {
+                for (const i of (fwData.sensor_queue || [])) {
+                    if (!["queued","pending_check_in","updating","cooling_down","verifying"].includes(i.state)) {
+                        sensorDismissed.add(i.id);
+                    }
+                }
+            }
+            render();
+            renderOtaManager();
+            await fwPost("sensors/dismiss", id != null ? {id} : {});
+            renderOtaManager();
         }
         async function fwRefreshSensorInfo(mac) {
             const {ok} = await fwPost(`sensors/${encodeURIComponent(mac)}/refresh-info`, {});
@@ -3191,20 +3272,28 @@ const HTML_CONTENT: &str = concat!(r##"
                 }
                 body.innerHTML = html;
             } else if (otaManagerTab === "queue") {
-                const q = fwData.sensor_queue || [];
-                const activeCount = q.filter(i => ["queued","pending_check_in","updating","cooling_down"].includes(i.state)).length;
+                const q = (fwData.sensor_queue || []).filter(i => !sensorDismissed.has(i.id));
+                const isActiveState = s => ["queued","pending_check_in","updating","cooling_down"].includes(s);
+                const isInProgress = s => isActiveState(s) || s === "verifying";
+                const activeCount = q.filter(i => isActiveState(i.state)).length;
+                const finishedCount = q.filter(i => !isInProgress(i.state)).length;
                 const hist = fwData.history || [];
                 body.innerHTML = `<div class="space-y-3">
-                    <div class="flex items-center justify-between">
+                    <div class="flex items-center justify-between gap-2">
                         <div class="text-[10px] uppercase tracking-wide text-slate-500">Sensor OTA Queue (${q.length})</div>
-                        ${activeCount ? `<button onclick="fwCancelSensor(null)" class="py-1 px-3 bg-rose-900/50 hover:bg-rose-800/60 text-rose-200 text-xs font-semibold rounded-lg border border-rose-800">Cancel all active</button>` : ""}
+                        <div class="flex items-center gap-2">
+                            ${finishedCount ? `<button onclick="fwDismissSensor(null)" class="py-1 px-3 bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold rounded-lg border border-slate-700">Clear finished</button>` : ""}
+                            ${activeCount ? `<button onclick="fwCancelSensor(null)" class="py-1 px-3 bg-rose-900/50 hover:bg-rose-800/60 text-rose-200 text-xs font-semibold rounded-lg border border-rose-800">Cancel all active</button>` : ""}
+                        </div>
                     </div>
                     ${q.length ? q.map(i => `<div class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-800 bg-slate-950/60 px-3 py-2 text-xs">
                         <div class="min-w-0">
                             <div class="font-semibold text-slate-200">${esc(sensorName(i.mac))} <span class="font-mono text-slate-500">${esc(i.mac)}</span> · ${esc(i.target_version)}${i.retry_count ? ` <span class="text-amber-400">(retry ${i.retry_count}/4)</span>` : ""}</div>
                             <div class="text-slate-400">${esc(i.state)}${i.total ? ` (${Math.floor(i.done*100/i.total)}%)` : ""}${i.resumed_offset ? ` · resumed @ ${i.resumed_offset}B` : ""} · gw ${esc(dongleName(i.gateway))}${i.message ? ` · ${esc(i.message)}` : ""}</div>
                         </div>
-                        ${["queued","pending_check_in","updating","cooling_down"].includes(i.state) ? `<button onclick="fwCancelSensor('${esc(i.mac)}')" class="py-1 px-2.5 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-lg border border-slate-700">Cancel</button>` : ""}
+                        ${isActiveState(i.state)
+                            ? `<button onclick="fwCancelSensor('${esc(i.mac)}')" class="py-1 px-2.5 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-lg border border-slate-700">Cancel</button>`
+                            : (!isInProgress(i.state) ? `<button onclick="fwDismissSensor(${i.id})" class="py-1 px-2.5 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-lg border border-slate-700">Dismiss</button>` : "")}
                     </div>`).join("") : `<div class="text-xs text-slate-500 italic">No sensor updates in queue.</div>`}
                     <div class="text-[10px] uppercase tracking-wide text-slate-500 pt-2 border-t border-slate-800">Recent OTA History (${hist.length})</div>
                     ${hist.length ? `<div class="space-y-1.5 max-h-60 overflow-y-auto">${hist.slice(0, 30).map(h => `<div class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-800/70 bg-slate-950/40 px-3 py-1.5 text-[11px]">
@@ -3434,7 +3523,7 @@ const HTML_CONTENT: &str = concat!(r##"
                 : j.kind === "relay" ? `Updating relay firmware to ${esc(j.target || fwData.release)}`
                 : `Installing OpenWyzeSense ${esc(j.target || fwData.release)}`;
             let body = "", buttons = "";
-            const dismiss = `<button onclick="fwDismissed=${j.id};render()" class="py-1.5 px-4 bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold rounded-lg border border-slate-700">Dismiss</button>`;
+            const dismiss = `<button onclick="fwDismissJob(${j.id})" class="py-1.5 px-4 bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold rounded-lg border border-slate-700">Dismiss</button>`;
             switch (j.step) {
                 case "download": body = "Downloading and checking the firmware…"; break;
                 case "backup": body = `Backing up the whole chip. The dongle is offline meanwhile.${pct !== null ? ` ${pct}%` : ""}`; break;

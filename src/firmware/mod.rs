@@ -866,6 +866,27 @@ impl Firmware {
         self.job.lock().unwrap().clone()
     }
 
+    /// Clear a finished (non-active) dongle/relay firmware job banner so it does not reappear
+    /// across page reloads or other browsers. If `id` is `Some`, only clears when the job ID matches.
+    pub fn dismiss_job(&self, id: Option<u64>) -> bool {
+        let cleared = {
+            let mut slot = self.job.lock().unwrap();
+            let should_clear = slot
+                .as_ref()
+                .is_some_and(|j| !j.step.active() && id.is_none_or(|want| j.id == want));
+            if should_clear {
+                *slot = None;
+                true
+            } else {
+                false
+            }
+        };
+        if cleared {
+            let _ = self.broadcast_tx.send(());
+        }
+        cleared
+    }
+
     fn update(&self, f: impl FnOnce(&mut Job)) {
         if let Some(job) = self.job.lock().unwrap().as_mut() {
             f(job);
