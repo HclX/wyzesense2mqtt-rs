@@ -465,19 +465,53 @@ impl MqttGateway {
 
                 let mut is_online = !matches!(event.data, TelemetryData::Offline);
 
-                // Dispatch event to SensorManager
-                {
+                // Dispatch event to SensorManager, detecting live sensor_type changes (e.g. OWS 0xC4)
+                let (force_discovery, stale_discovery_topics) = {
                     let mut manager = sensor_manager_worker.lock().unwrap();
+                    let prev = manager.get_sensors().get(&event.mac).map(|s| {
+                        let topics: Vec<String> = s
+                            .get_discovery_payloads(&topic_root)
+                            .into_iter()
+                            .map(|(t, _)| t)
+                            .collect();
+                        (s.sensor_type, topics)
+                    });
+                    let mut type_changed = false;
+                    let mut stale_topics = Vec::new();
                     if manager.dispatch_event(&event) {
                         let _ = broadcast_tx.send(());
                         if let Some(sensor) = manager.get_sensors().get(&event.mac) {
                             is_online = sensor.is_online;
+                            if let Some((old_type, old_topics)) = prev {
+                                if old_type != sensor.sensor_type {
+                                    type_changed = true;
+                                    let new_topics: HashSet<String> = sensor
+                                        .get_discovery_payloads(&topic_root)
+                                        .into_iter()
+                                        .map(|(t, _)| t)
+                                        .collect();
+                                    stale_topics = old_topics
+                                        .into_iter()
+                                        .filter(|t| !new_topics.contains(t))
+                                        .collect();
+                                }
+                            }
                         }
+                    }
+                    (type_changed, stale_topics)
+                };
+
+                // Clear any old HA discovery entities removed by a live sensor_type change
+                for topic in stale_discovery_topics {
+                    info!("Clearing stale Home Assistant Discovery topic after sensor_type change: {}", topic);
+                    if let Err(e) = client.publish(&topic, QoS::AtLeastOnce, true, "").await {
+                        error!("Failed to clear stale discovery topic {}: {}", topic, e);
                     }
                 }
 
-                // Publish discovery (if not already published this connection), availability, and state.
-                announce_sensor(&client, &topic_root, &event.mac, is_online, &sensor_manager_worker, &published_discovery, false).await;
+                // Publish discovery (if not already published this connection, or forced on type change),
+                // availability, and state.
+                announce_sensor(&client, &topic_root, &event.mac, is_online, &sensor_manager_worker, &published_discovery, force_discovery).await;
             } else {
                 info!("Gateway event channel closed. Stopping gateway.");
                 break;

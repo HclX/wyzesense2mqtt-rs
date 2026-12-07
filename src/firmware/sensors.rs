@@ -240,6 +240,14 @@ impl Firmware {
             .any(|q| q.gateway == gateway && q.active())
     }
 
+    fn has_updating_sensor_on(&self, gateway: &str) -> bool {
+        self.pending_queue
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|q| q.gateway == gateway && q.state == SensorState::Updating)
+    }
+
     fn save_queue_locked(&self, queue: &[PendingSensorOta]) {
         // Persist active, cooling-down, and verifying items so they survive restarts.
         let active: Vec<&PendingSensorOta> = queue.iter().filter(|q| q.state.in_progress()).collect();
@@ -1353,6 +1361,58 @@ impl Firmware {
             });
         }
 
+        // Post-wave idle verification recovery (#91):
+        // During multi-sensor waves, an earlier sensor's 0x24/0x25 probation exchange can collide
+        // with the next sensor's RF OTA transfer. Now that FLAG_OTA is cleared and the gateway is
+        // idle, re-queue 0x25 (OWS_SUB_REQ_SENSOR_INFO) for any wave sensor still awaiting
+        // verification, and re-arm verification if it timed out into `Done` while the wave was busy.
+        if self.verify_after_ota {
+            let mut to_requery: Vec<PendingSensorOta> = Vec::new();
+            let mut to_reverify: Vec<PendingSensorOta> = Vec::new();
+            self.mutate_queue(|q| {
+                let mgr = self.local.sensor_manager.lock().unwrap();
+                for item in q.iter_mut() {
+                    if !wave_macs.contains(&item.mac) || item.gateway != gateway {
+                        continue;
+                    }
+                    if !matches!(item.state, SensorState::Verifying | SensorState::Done) {
+                        continue;
+                    }
+                    let already_confirmed = mgr
+                        .get_sensors()
+                        .get(&item.mac)
+                        .and_then(|s| s.ows_info.as_ref())
+                        .is_some_and(|info| {
+                            info.reported_at >= item.updated_at
+                                && info.confirmed
+                                && item.target_version_u32.is_some_and(|t| info.version_u32 == t)
+                        });
+                    if already_confirmed {
+                        continue;
+                    }
+                    if item.state == SensorState::Done {
+                        item.state = SensorState::Verifying;
+                        item.message = Some("Re-requesting sensor version report after wave completion…".into());
+                        to_reverify.push(item.clone());
+                    }
+                    to_requery.push(item.clone());
+                }
+            });
+            for item in &to_requery {
+                info!(
+                    "Wave on {} finished; re-requesting OWS sensor info (0x25) for unverified sensor {}",
+                    gateway, item.mac
+                );
+                let _ = self.request_sensor_info(&item.mac).await;
+            }
+            for item in to_reverify {
+                let this = Arc::clone(self);
+                tokio::spawn(async move {
+                    this.verify_sensor_after_ota(item).await;
+                });
+            }
+        }
+
         res
     }
 
@@ -1388,7 +1448,10 @@ impl Firmware {
                     return;
                 }
             }
-            if !requested_info && started.elapsed() >= VERIFY_POLL_DELAY {
+            if !requested_info
+                && started.elapsed() >= VERIFY_POLL_DELAY
+                && !self.has_updating_sensor_on(&item.gateway)
+            {
                 requested_info = true;
                 let _ = self.request_sensor_info(&item.mac).await;
             }

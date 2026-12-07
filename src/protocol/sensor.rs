@@ -1263,6 +1263,23 @@ impl SensorManager {
                 if let Err(e) = self.register_and_persist_sensor(event.mac.clone(), event.sensor_type, paired_version) {
                     error!("Failed to upgrade sensor type for {}: {}", event.mac, e);
                 }
+            } else if matches!(event.data, TelemetryData::OwsInfo(_))
+                && !matches!(event.sensor_type, SensorType::Unknown(_))
+            {
+                // Authoritative OWS 0xC4 (OWS_SENSOR_INFO) live sensor_type change (e.g. OWS_CFG_TYPE).
+                // Update sensor_type and reset state to the new type's default while preserving
+                // ows_info.board_id, friendly_name, dongle_mac, and heard history.
+                if let Some(sensor) = self.sensors.get_mut(&event.mac) {
+                    if sensor.sensor_type != event.sensor_type {
+                        info!(
+                            "Updating sensor {} type from OWS 0xC4: {:?} -> {:?}",
+                            event.mac, sensor.sensor_type, event.sensor_type
+                        );
+                        sensor.sensor_type = event.sensor_type;
+                        sensor.state = WyzeSensor::default_state_for_type(event.sensor_type)
+                            .unwrap_or(SensorState::Unknown);
+                    }
+                }
             } else if let (Some(v), Some(sensor)) = (paired_version, self.sensors.get_mut(&event.mac)) {
                 sensor.sw_version = v.to_string();
             }
@@ -1801,6 +1818,110 @@ mod tests {
         );
         reloaded.load_all_from_state().unwrap();
         assert_eq!(reloaded.get_sensors()["77BD514D"].timeout_sec, 14400);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn live_sensor_type_change_from_ows_info_resets_state_and_persists() {
+        let dir = std::env::temp_dir().join(format!("wyze-live-type-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let config_path = dir.join("sensors.yaml");
+        let state_path = dir.join("state.yaml");
+
+        let mut manager = SensorManager::new(
+            config_path.to_string_lossy().to_string(),
+            state_path.to_string_lossy().to_string(),
+        );
+
+        // 1. Register as ContactV1 via normal alarm event.
+        let contact_evt = DongleEvent {
+            mac: "777B42DF".to_string(),
+            timestamp: SystemTime::now(),
+            sensor_type: SensorType::ContactV1,
+            event_type: 0xA2,
+            data: TelemetryData::Alarm {
+                state: 1,
+                battery: 95,
+                rssi: -55,
+                die_temperature_c: 22,
+                event_sequence: 1,
+            },
+            dongle_mac: Some("77A85A36".to_string()),
+            overheard_short: None,
+        };
+        assert!(manager.dispatch_event(&contact_evt));
+        assert_eq!(manager.get_sensors()["777B42DF"].sensor_type, SensorType::ContactV1);
+        assert!(matches!(
+            manager.get_sensors()["777B42DF"].state,
+            SensorState::Contact { is_open: true }
+        ));
+
+        // 2. OWS 0xC4 (OWS_SENSOR_INFO) arrives with sensor_type = 0x03 (LeakV2) while keeping
+        //    physical board_id for wyze_contact_v1.
+        let info = crate::protocol::ows::SensorInfo {
+            mac: "777B42DF".to_string(),
+            schema: 1,
+            slot: Some(0),
+            confirmed: true,
+            gw_ours: true,
+            ota_window: false,
+            sensor_type: 0x03,
+            board_id: 0x5759_4331, // wyze_contact_v1
+            version_u32: 0x0002_0F00,
+            rssi: -52,
+            reported_at: 1_700_000_000,
+        };
+        let ows_evt = DongleEvent {
+            mac: "777B42DF".to_string(),
+            timestamp: SystemTime::now(),
+            sensor_type: SensorType::from(info.sensor_type),
+            event_type: 0xC4,
+            data: TelemetryData::OwsInfo(info),
+            dongle_mac: Some("77A85A36".to_string()),
+            overheard_short: None,
+        };
+        assert!(manager.dispatch_event(&ows_evt));
+
+        let s = &manager.get_sensors()["777B42DF"];
+        assert_eq!(s.sensor_type, SensorType::LeakV2);
+        assert!(matches!(s.state, SensorState::Leak { is_wet: false, probe_is_wet: None }));
+        assert_eq!(s.ows_info.as_ref().unwrap().board_id, 0x5759_4331);
+        assert_eq!(s.dongle_mac.as_deref(), Some("77A85A36"));
+
+        // 3. Subsequent Leak telemetry updates state cleanly without unexpected-event error.
+        let leak_evt = DongleEvent {
+            mac: "777B42DF".to_string(),
+            timestamp: SystemTime::now(),
+            sensor_type: SensorType::LeakV2,
+            event_type: 0xA2,
+            data: TelemetryData::Leak {
+                state: 1,
+                probe_state: 0,
+                probe_available: false,
+                battery: 94,
+                rssi: -53,
+            },
+            dongle_mac: Some("77A85A36".to_string()),
+            overheard_short: None,
+        };
+        assert!(manager.dispatch_event(&leak_evt));
+        assert!(matches!(
+            manager.get_sensors()["777B42DF"].state,
+            SensorState::Leak { is_wet: true, probe_is_wet: None }
+        ));
+
+        // 4. Persisted to state.yaml and survives reload.
+        let mut reloaded = SensorManager::new(
+            config_path.to_string_lossy().to_string(),
+            state_path.to_string_lossy().to_string(),
+        );
+        reloaded.load_all_from_state().unwrap();
+        let rs = &reloaded.get_sensors()["777B42DF"];
+        assert_eq!(rs.sensor_type, SensorType::LeakV2);
+        assert!(matches!(rs.state, SensorState::Leak { is_wet: true, .. }));
+        assert_eq!(rs.ows_info.as_ref().unwrap().board_id, 0x5759_4331);
 
         let _ = std::fs::remove_dir_all(dir);
     }
