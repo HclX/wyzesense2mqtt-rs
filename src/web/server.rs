@@ -2217,7 +2217,7 @@ const HTML_CONTENT: &str = concat!(r##"
             if (s.ows_info.secured) {
                 return `<span class="tag border border-emerald-900 bg-emerald-950/20 text-emerald-400" title="Secured link active (AES-CCM)">🔒 Secured</span>`;
             }
-            if (roamingData.security?.state === "active") {
+            if (roamingData.status?.security?.state === "active") {
                 return `<span class="tag border border-amber-900 bg-amber-950/20 text-amber-300" title="Gateway has network key, but sensor is not enrolled yet — re-pair once to enable AES-CCM">🔓 Unsecured</span>`;
             }
             return '';
@@ -2597,7 +2597,7 @@ const HTML_CONTENT: &str = concat!(r##"
                             ${d.scanning ? '<span class="tag border border-amber-900 bg-amber-950/20 text-amber-400">SCANNING</span>' : ''}
                             <span class="tag border border-slate-800 text-slate-400">${n} sensor${n !== 1 ? 's' : ''}</span>
                             ${d.openwyzesense ? `<span class="tag border border-emerald-900 bg-emerald-950/20 text-emerald-400">OpenWyzeSense ${esc(d.openwyzesense.version || "")}${d.openwyzesense.roaming ? ' · roaming' : ''}</span>` : (d.transport !== 'bridge' ? '<span class="tag border border-slate-800 text-slate-500">Stock firmware</span>' : '')}
-                            ${d.openwyzesense && d.openwyzesense.net_key_loaded ? `<span class="tag border border-emerald-900 bg-emerald-950/20 text-emerald-400" title="Secured-link network key loaded in gateway RAM">🔒 Key loaded</span>` : (d.openwyzesense && roamingData.security?.state === 'active' ? `<span class="tag border border-amber-800 bg-amber-950/40 text-amber-300" title="Network key not loaded on this gateway yet">⚠️ No key</span>` : '')}
+                            ${d.openwyzesense && d.openwyzesense.net_key_loaded ? `<span class="tag border border-emerald-900 bg-emerald-950/20 text-emerald-400" title="Secured-link network key loaded in gateway RAM">🔒 Key loaded</span>` : (d.openwyzesense && roamingData.status?.security?.state === 'active' ? `<span class="tag border border-amber-800 bg-amber-950/40 text-amber-300" title="Network key not loaded on this gateway yet">⚠️ No key</span>` : '')}
                             ${d.openwyzesense && d.openwyzesense.roaming_status === 'needs_join' ? `<span class="tag border border-amber-800 bg-amber-950/40 text-amber-300">Not on Roaming network</span>` : ''}
                         </div>
                         <div class="flex items-center gap-2 mt-0.5 flex-wrap">
@@ -3652,7 +3652,7 @@ const HTML_CONTENT: &str = concat!(r##"
         // ===== Secured Link Banner & First-Run Setup Modal (#77, #93, #94) =====
         let seclinkPrompted = false;
         function securityBanner() {
-            const sec = roamingData.security;
+            const sec = roamingData.status?.security;
             if (!sec) return "";
             if (sec.state === "invalid_config") {
                 return `<div class="bg-rose-950/40 rounded-2xl border border-rose-800/80 shadow-xl px-5 py-4 mb-4">
@@ -3779,7 +3779,7 @@ const HTML_CONTENT: &str = concat!(r##"
                 + updatesBanner()
                 + gatewaysCard(dongles)
                 + sensorsCard(dongles, orphans);
-            if (!seclinkPrompted && roamingData.security?.needs_setup && !document.getElementById("modal-backdrop")?.classList.contains("flex")) {
+            if (!seclinkPrompted && roamingData.status?.security?.needs_setup && !document.getElementById("modal-backdrop")?.classList.contains("flex")) {
                 openSecLinkModal();
             }
         }
