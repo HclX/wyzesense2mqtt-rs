@@ -7,7 +7,7 @@ A high-performance, lightweight, asynchronous USB-to-MQTT gateway for **Wyze Sen
 ---
 
 > [!NOTE]
-> **Branches and images.** This is the `ows` branch: the daemon with [OpenWyzeSense](https://github.com/HclX/openwyzesense) support (roaming between gateways, firmware install, relay and sensor updates). Its image is `ghcr.io/hclx/wyzesense2mqtt-rs:ows`. The `main` branch is the same daemon without OpenWyzeSense (images `dev`, and `latest` / version tags from `release`).
+> **Branches and images.** `main` is the unified daemon with full [OpenWyzeSense](https://github.com/HclX/openwyzesense) support (multi-gateway roaming, Secured Link AES-CCM, remote cross-PAN sensor migration, dongle/relay/sensor OTA, and over-the-air sensor config). Docker images are published from `main` to `ghcr.io/hclx/wyzesense2mqtt-rs` (`dev` / `latest` / version tags, plus `:ows` alias). Stock Wyze dongles work out of the box and are never modified unless you opt in.
 
 ## ✨ Features
 
@@ -17,11 +17,11 @@ A high-performance, lightweight, asynchronous USB-to-MQTT gateway for **Wyze Sen
 *   **🔄 Auto-Pairing & Disconnect Detection**: Sensors are automatically associated with their dongle, and re-pairing a sensor onto another dongle removes its stale entry from the old one (immediately if online, or when it next reconnects). Disconnected dongles are detected instantly and sensors become unassociated until the dongle reconnects.
 *   **🏠 Home Assistant Auto-Discovery**: Automatically registers sensors with Home Assistant showing battery states, signal strength (RSSI), and active/inactive telemetry states.
 *   **🎨 Premium Embedded Web UI Dashboard**: An elegant, dark-mode control panel with per-dongle sensor cards, per-dongle scan/pair actions, and real-time disconnect indicators.
-*   **🤝 Trait-Based Sensor Polymorphism**: Safe, type-secure modelling for Contact (V1/V2), Motion (V1/V2), Leak (V2), and Climate (V2) sensors.
+*   **🤝 Type-Safe Sensor Modeling**: Unified `WyzeSensor` / `SensorState` state machine for Contact (V1/V2), Motion (V1/V2), Leak (V2), Climate (V2), and Keypad sensors.
 *   **⌨️ Keypad Support**: The Wyze Sense keypad works without the Wyze Hub. The gateway answers the keypad the way the Hub does, with Home Assistant (e.g. Alarmo) holding the alarm state and checking PINs. See the Keypad section below and the Alarmo section for setup.
 *   **💻 Lock-Free CLI Subcommands**: Control pairing, trigger chimes, list sensors, or inject raw packets directly from your terminal *without stopping the background daemon* using automatic REST fallback routing.
-*   **🔒 Safe Persistence**: Stores sensor database mappings persistently using atomic write operations to guarantee zero corruption during power losses.
-*   **🧪 Comprehensive E2E Test Suite**: 14 full-stack integration tests using an in-process `VirtualDongle` simulator — no hardware required.
+*   **🔒 Safe Persistence & Secured Link**: Atomic state persistence, plus AES-CCM link-layer security (`openwyzesense.network_key` / passphrase PBKDF2 setup modal / zero-touch `0x2A` remote enrollment).
+*   **🧪 Comprehensive Test Suite**: 268+ unit, integration, and full-stack E2E tests (including 16 HTTP+SSE E2E tests in `full_e2e_test.rs`) using in-process `VirtualDongle` / `SimDongle` simulators — no hardware required.
 
 ---
 
@@ -153,14 +153,16 @@ mqtt:
   self_topic_root: "wyzesense2mqtt"      # State publish root
   hass_topic_root: "homeassistant"      # Auto-Discovery root
 
-# OpenWyzeSense gateway & OTA settings (`announce` and roaming are automatic;
+# OpenWyzeSense gateway, Secured Link & OTA settings (`announce` and roaming are automatic;
 # stock dongles are detected and never touched).
-# Env: OWS_DEDUP, OWS_FIX_ZERO_MAC, OWS_ANNOUNCE, OWS_ROAM,
-#      OWS_OTA_ENABLED, OWS_OTA_CHANNEL, OWS_OTA_CATALOG_URL, OWS_OTA_AUTO_DOWNLOAD
+# Env: OWS_DEDUP, OWS_FIX_ZERO_MAC, OWS_ANNOUNCE, OWS_ROAM, OWS_NETWORK_KEY,
+#      OWS_FIRMWARE_SOURCE, OWS_OTA_ENABLED, OWS_OTA_CHANNEL, OWS_OTA_CATALOG_URL,
+#      OWS_OTA_CHECK_INTERVAL_HOURS, OWS_OTA_AUTO_DOWNLOAD, OWS_OTA_OVERRIDES_FILE
 openwyzesense:
   dedup: false                          # Forward each sensor resend once
   fix_zero_mac: false                   # Give v1 contacts' zero-MAC reports their real MAC
   announce: true                        # Advertise OWS capabilities (enables sensor version info)
+  # network_key: ""                     # Optional 32-hex AES-128 Secured Link key (or set via Web UI passphrase modal)
   # roam: true                          # Roaming between gateways sharing one network identity:
                                         # automatic when unset; false keeps a gateway out
   roam_hysteresis_db: 10                # How much stronger another gateway must hear a sensor to take it
@@ -365,7 +367,11 @@ The bridge is a transparent byte-level relay (~200 lines) with automatic reconne
 
 ## 🛰️ OpenWyzeSense Gateways & Roaming
 
-On every connect the daemon checks whether a gateway runs [OpenWyzeSense](https://github.com/HclX/openwyzesense) firmware (a stock dongle ignores the check). For ours, the dashboard and `GET /api/dongles` show the firmware version and its supported and enabled feature flags. The features in the `openwyzesense` config section are off unless you turn them on, either for all gateways or per gateway, except roaming (below), which is automatic. They are applied after the handshake, and re-applied whenever a gateway loses them (they reset when the gateway restarts).
+On every connect the daemon checks whether a gateway runs [OpenWyzeSense](https://github.com/HclX/openwyzesense) firmware (a stock dongle ignores the check). For ours, the dashboard and `GET /api/dongles` show the firmware version and its supported and enabled feature flags. `announce` defaults to `true` and `roam` turns on automatically once gateways share a network identity; other flags (`dedup`, `fix_zero_mac`) are opt-in globally or per gateway. Flags are applied after the handshake and re-applied whenever a gateway restarts.
+
+*   **Guided Roaming Onboarding & Cross-PAN Migration.** The first OWS gateway establishes the primary Roaming network (`state/roaming.yaml`). Additional OWS gateways on different PANs show a **Join Roaming Network…** banner (`POST /api/roaming/join` / `POST /api/roaming/set-primary`). Before wiping a non-primary gateway, click **Migrate OWS Sensors** (`POST /api/roaming/migrate-sensors`) to move existing OWS sensors remotely to the primary Roaming PAN via `OWS_CMD_SET_NETWORK (0x08)` with automatic rollback if the target PAN is unreachable.
+*   **Secured Link (AES-CCM) & Zero-Touch Enrollment.** Configure a 128-bit network key via `OWS_NETWORK_KEY`, `openwyzesense.network_key`, or the first-run Web UI Passphrase modal (PBKDF2-HMAC-SHA256 → `state/network_key` `0600` + `state/network_key.fp` mismatch guard). The daemon pushes the key to every OWS gateway on connect and `GW_BOOT (0x27)`. Existing unsecured OWS sensors can be enrolled remotely without pressing any button via **Enroll** / **Enroll All Unsecured** (`POST /api/roaming/enroll-secured`, `0x2A`).
+*   **Sensor OTA, Remote Config & MQTT Downlink Commands.** Dual-slot sensor OTA supports multi-sensor waves, battery-defer cooldowns, stale-version pre-checks, idle-wave rotation, local artifact uploads, and per-MAC overrides. OWS sensors also support over-the-air TLV configuration (`GET/POST /api/firmware/sensors/:mac/config`), live `sensor_type` updates on `0xC4`, Home Assistant **Identify** buttons, and MQTT commands on `<root>/<MAC>/cmd/<ping|identify|reboot|req_info>` (with `REBOOT` safety guards during active OTA or unconfirmed probation).
 
 Gateways can share one network identity (for example, several migrated from the same stock dongle, or a relay set up with the dongle's identity). A sensor is then heard by every gateway in range without re-pairing. Roaming turns on by itself once two of our gateways carry the same identity: without it, every one of them would answer every sensor of the network and report every join. `roam: true` turns it on for a gateway regardless; `roam: false` (for all gateways or one) keeps a gateway out. With roaming on:
 
@@ -377,7 +383,7 @@ Gateways can share one network identity (for example, several migrated from the 
 
 ### Installing OpenWyzeSense on a USB dongle
 
-The dashboard can install OpenWyzeSense on a local USB dongle, update it, and put the stock firmware back: open the dongle's **Actions** dialog and use the **Firmware** section. The firmware comes from the [OpenWyzeSense release](https://github.com/HclX/openwyzesense/releases) this build is pinned to, and is checked against the release's SHA-256 before it is used.
+The dashboard can install OpenWyzeSense on a local USB dongle, update it, and put the stock firmware back: open the dongle's **Actions** dialog and use the **Firmware** section. Firmware images come from the OpenWyzeSense OTA catalog (`ota-catalog.json`, supporting `stable`/`prerelease` channels, local artifact uploads, and per-device overrides) and are verified against SHA-256 before flashing.
 
 1.  **Backup.** The whole chip is read and saved under `state/backups/<dongle MAC>-<time>/`. A backup taken while the dongle runs stock firmware is the only way back to stock, so keep it. The dongle is offline for about a minute and then comes back by itself.
 2.  **Review.** The dashboard lists the sensors that carry over and any that don't (for example, two sensors sharing one address in the stock table): those need pairing again afterwards. Nothing has been written yet; **Cancel** leaves the dongle as it was.
@@ -399,7 +405,7 @@ The project includes a comprehensive E2E test suite using in-process `VirtualDon
 # Run all tests (unit + integration + E2E)
 cargo test
 
-# Run only the 14 full-stack E2E tests
+# Run only the 16 full-stack E2E tests
 cargo test --test full_e2e_test
 ```
 

@@ -2,7 +2,7 @@
 
 This document serves as the definitive, low-level serial protocol specification for the **Wyze Sense USB HID Dongle (WHSB1 / CH554 bridge)**.
 
-All data structures, byte layouts, and packet frames documented below are verified against the Python reference implementation ([wyzesense.py](scratch/wyzesense2mqtt/wyzesense2mqtt/wyzesense.py)) and corroborated with live production hex captures from the sub-GHz RF dongle interface.
+All stock data structures, byte layouts, and packet frames documented below are verified against the Wyze Sense protocol and corroborated with live production hex captures from the sub-GHz RF dongle interface. For OpenWyzeSense `0x53F0`/`0x53F1` gateway extensions (roaming, Secured Link, OTA, sensor downlink commands), see [docs/roaming.md](roaming.md) and `src/protocol/ows.rs`.
 
 ---
 
