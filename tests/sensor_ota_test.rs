@@ -773,3 +773,60 @@ async fn idle_wave_rotates_so_waiting_sensors_get_staged() {
     drop(exit_tx);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn remote_seclink_enroll_defers_during_probation_stages_0x2a_and_clears_when_secured() {
+    use wyzesense2mqtt_rs::roaming::NetworkKeyAction;
+
+    let c = ctx("remote_enroll", true).await;
+    // Configure an active network key and hot-push it to GW.
+    c.roaming
+        .configure_network_key(NetworkKeyAction::Passphrase {
+            passphrase: "enroll-test-pass".into(),
+            confirm_overwrite: false,
+        })
+        .await
+        .unwrap();
+
+    // 1. Sensor is on unconfirmed probation -> enrollment queues in state/seclink_enroll.yaml but defers 0x2A.
+    {
+        let mut sm = c.sm.lock().unwrap();
+        let s = sm.get_sensors_mut().get_mut(S).unwrap();
+        s.ows_info = Some(ows::SensorInfo {
+            mac: S.into(),
+            schema: 1,
+            slot: Some(0),
+            confirmed: false,
+            gw_ours: true,
+            ota_window: false,
+            secured: false,
+            sensor_type: 0x01,
+            version_u32: 0x0002_1100,
+            board_id: 0x1234_5678,
+            rssi: -50,
+            reported_at: 1_700_000_000,
+        });
+    }
+    let res = c.firmware.enroll_secured_sensors(Some(S)).await.unwrap();
+    assert_eq!(res["queued"], 1);
+    assert_eq!(res["staged"], 0, "must defer 0x2A while sensor is on unconfirmed probation");
+    assert!(c.gw.ows().provisioned_macs.is_empty());
+    assert_eq!(c.firmware.enrolling_sensors(), vec![S.to_string()]);
+
+    // 2. Once confirmed, reconciling stages OWS_SUB_PROVISION_KEY (0x2A) on the gateway.
+    {
+        let mut sm = c.sm.lock().unwrap();
+        sm.get_sensors_mut().get_mut(S).unwrap().ows_info.as_mut().unwrap().confirmed = true;
+    }
+    let res2 = c.firmware.enroll_secured_sensors(None).await.unwrap();
+    assert_eq!(res2["staged"], 1);
+    assert_eq!(c.gw.ows().provisioned_macs, vec![S.to_string()]);
+
+    // 3. Once sensor reports secured=true (0xC4 bit 5), enrollment clears automatically.
+    {
+        let mut sm = c.sm.lock().unwrap();
+        sm.get_sensors_mut().get_mut(S).unwrap().ows_info.as_mut().unwrap().secured = true;
+    }
+    let _ = c.firmware.enroll_secured_sensors(None).await.unwrap();
+    assert!(c.firmware.enrolling_sensors().is_empty());
+}

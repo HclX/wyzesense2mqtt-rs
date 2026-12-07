@@ -195,6 +195,7 @@ fn router(shared_state: Arc<WebState>) -> Router {
         .route("/api/roaming/join", post(roaming_join))
         .route("/api/roaming/set-primary", post(roaming_set_primary))
         .route("/api/roaming/network-key", post(roaming_network_key))
+        .route("/api/roaming/enroll-secured", post(roaming_enroll_secured))
         .route("/api/firmware", get(firmware_status))
         .route("/api/firmware/check", post(firmware_check))
         .route("/api/firmware/plan", post(firmware_plan))
@@ -937,6 +938,31 @@ async fn roaming_network_key(
         );
     };
     match r.configure_network_key(action).await {
+        Ok(res) => (StatusCode::OK, Json(res)),
+        Err(msg) => (StatusCode::BAD_REQUEST, Json(json!({ "error": msg }))),
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct EnrollSecuredRequest {
+    #[serde(default)]
+    mac: Option<String>,
+}
+
+// --- POST /api/roaming/enroll-secured {mac?} ---
+async fn roaming_enroll_secured(
+    State(state): State<Arc<WebState>>,
+    body: axum::body::Bytes,
+) -> impl IntoResponse {
+    let req: EnrollSecuredRequest = if body.iter().all(|b| b.is_ascii_whitespace()) {
+        EnrollSecuredRequest::default()
+    } else {
+        serde_json::from_slice(&body).unwrap_or_default()
+    };
+    let Some(f) = &state.firmware else {
+        return firmware_unavailable();
+    };
+    match f.enroll_secured_sensors(req.mac.as_deref()).await {
         Ok(res) => (StatusCode::OK, Json(res)),
         Err(msg) => (StatusCode::BAD_REQUEST, Json(json!({ "error": msg }))),
     }
@@ -2158,6 +2184,7 @@ const HTML_CONTENT: &str = concat!(r##"
                         <div class="font-mono text-[11px] text-teal-500/80">${emac}</div>
                     </div>
                     <div class="shrink-0 flex items-center gap-1.5">
+                        ${s.ows_info && !s.ows_info.secured && roamingData.status?.security?.state === "active" && !(fwData.enrolling_secured || []).includes(s.mac) ? `<button onclick="enrollSecured('${emac}')" class="inline-flex items-center gap-1.5 py-1.5 px-3 bg-emerald-950/50 hover:bg-emerald-900/60 text-emerald-300 text-xs font-semibold rounded-lg border border-emerald-800/60 transition">🔒 Enroll</button>` : ""}
                         ${s.ows_info ? `<button onclick="openSensorCfg('${emac}')" class="inline-flex items-center gap-1.5 py-1.5 px-3 bg-teal-950/40 hover:bg-teal-900/60 text-teal-300 text-xs font-semibold rounded-lg border border-teal-800/60 transition">⚙️ Config</button>` : ""}
                         <button onclick="openRename('${emac}')" class="inline-flex items-center gap-1.5 py-1.5 px-3 bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold rounded-lg border border-slate-700 transition">✏️ Rename</button>
                         <button onclick="deleteSensor('${emac}')" class="inline-flex items-center gap-1.5 py-1.5 px-3 bg-rose-950/40 hover:bg-rose-900/60 text-rose-300 text-xs font-semibold rounded-lg border border-rose-900/50 transition">🗑️ Delete</button>
@@ -2217,8 +2244,11 @@ const HTML_CONTENT: &str = concat!(r##"
             if (s.ows_info.secured) {
                 return `<span class="tag border border-emerald-900 bg-emerald-950/20 text-emerald-400" title="Secured link active (AES-CCM)">🔒 Secured</span>`;
             }
+            if ((fwData.enrolling_secured || []).includes(s.mac)) {
+                return `<span class="tag border border-sky-900 bg-sky-950/30 text-sky-300" title="Remote Secured Link enrollment staged — waiting for sensor check-in">⏳ Enrolling…</span>`;
+            }
             if (roamingData.status?.security?.state === "active") {
-                return `<span class="tag border border-amber-900 bg-amber-950/20 text-amber-300" title="Gateway has network key, but sensor is not enrolled yet — re-pair once to enable AES-CCM">🔓 Unsecured</span>`;
+                return `<span class="tag border border-amber-900 bg-amber-950/20 text-amber-300" title="Gateway has network key, but sensor is not enrolled yet — click Enroll or re-pair once to enable AES-CCM">🔓 Unsecured</span>`;
             }
             return '';
         }
@@ -3681,7 +3711,36 @@ const HTML_CONTENT: &str = concat!(r##"
                     </div>
                 </div>`;
             }
+            if (sec.state === "active") {
+                const allSensors = [
+                    ...(donglesData.dongles || []).flatMap(d => d.sensors || []),
+                    ...(donglesData.unassociated_sensors || []),
+                ];
+                const enrolling = new Set(fwData.enrolling_secured || []);
+                const unsecured = allSensors.filter(s => s.ows_info && !s.ows_info.secured && !enrolling.has(s.mac));
+                if (unsecured.length > 0) {
+                    return `<div class="bg-emerald-950/20 rounded-2xl border border-emerald-900/60 shadow-xl px-5 py-3 mb-4 flex flex-wrap items-center justify-between gap-3">
+                        <div class="text-xs text-emerald-200">🔒 <strong>${unsecured.length}</strong> OpenWyzeSense sensor${unsecured.length > 1 ? "s are" : " is"} not yet enrolled in Secured Link. Enroll remotely over the air on next check-in (no button press needed).</div>
+                        <button onclick="enrollSecured(null)" class="shrink-0 py-1.5 px-3.5 bg-emerald-700 hover:bg-emerald-600 text-white text-xs font-semibold rounded-lg">🔒 Enroll All Unsecured (${unsecured.length})</button>
+                    </div>`;
+                }
+            }
             return "";
+        }
+        async function enrollSecured(mac) {
+            const msg = mac
+                ? `Remotely enroll ${sensorName(mac)} into Secured Link on its next check-in?`
+                : `Remotely enroll all unsecured OpenWyzeSense sensors into Secured Link on their next check-in?`;
+            if (!confirm(msg)) return;
+            const r = await fetch(`${API}/api/roaming/enroll-secured`, {
+                method: "POST",
+                headers: {"Content-Type": "application/json"},
+                body: JSON.stringify(mac ? {mac} : {}),
+            });
+            const data = await r.json().catch(() => ({}));
+            if (!r.ok) { toast(data.error || "Failed to queue enrollment", "error"); return; }
+            toast(mac ? `Queued Secured Link enrollment for ${sensorName(mac)}` : `Queued Secured Link enrollment for ${data.queued || 0} sensor(s)`, "ok");
+            await loadDongles();
         }
         async function confirmSecLinkOverwrite() {
             if (!confirm("Overwrite the stored Secured Link key fingerprint and push the new key? Existing secured sensors will be cut off until re-paired.")) return;

@@ -15,6 +15,40 @@ use crate::protocol::ows::{self, SensorCmdRsp, TlvValue};
 /// leaving headroom in the gateway's `PEND_DOWNLINK` pool for pairing & keypad traffic.
 const MAX_IN_FLIGHT_CFG_PER_GW: usize = 4;
 
+/// Maximum sensors with an active remote Secured Link enrollment per gateway at once.
+const MAX_IN_FLIGHT_ENROLL_PER_GW: usize = 4;
+/// Refresh staged `OWS_SUB_PROVISION_KEY` before the gateway's 6 h downlink TTL expires.
+const ENROLL_RESTAGE_INTERVAL_SECS: u64 = 5 * 3600;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingEnroll {
+    pub mac: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub staged_gateway: Option<String>,
+    pub queued_at: u64,
+    #[serde(default)]
+    pub last_staged_at: u64,
+}
+
+pub fn load_pending_enrollments(path: &Path) -> BTreeMap<String, PendingEnroll> {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_yaml::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_pending_enrollments(path: &Path, map: &BTreeMap<String, PendingEnroll>) {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let tmp = path.with_extension("tmp");
+    if let Ok(yaml) = serde_yaml::to_string(map) {
+        if std::fs::write(&tmp, yaml).is_ok() {
+            let _ = std::fs::rename(&tmp, path);
+        }
+    }
+}
+
 /// Default parameter IDs queried on `refresh_sensor_config` when `CFG_LIST` hasn't returned yet.
 const DEFAULT_QUERY_IDS: &[u8] = &[
     ows::CFG_TYPE,
@@ -580,6 +614,205 @@ impl Firmware {
                 }
             }
         }
+    }
+
+    /// MACs currently queued for zero-touch remote Secured Link enrollment.
+    pub fn enrolling_sensors(&self) -> Vec<String> {
+        self.pending_enrollments.lock().unwrap().keys().cloned().collect()
+    }
+
+    /// Enqueue one (`Some(mac)`) or all unsecured OWS sensors (`None`) for zero-touch
+    /// remote Secured Link provisioning (`OWS_SUB_PROVISION_KEY`, `0x2A`).
+    pub async fn enroll_secured_sensors(&self, mac: Option<&str>) -> Result<serde_json::Value, String> {
+        let has_active_key = self
+            .roaming
+            .as_ref()
+            .is_some_and(|r| r.active_network_key().is_some());
+        if !has_active_key {
+            return Err("Secured Link network key is not active; configure a network key first".into());
+        }
+
+        let candidates: Vec<String> = {
+            let mgr = self.local.sensor_manager.lock().unwrap();
+            if let Some(m) = mac {
+                let up = m.to_ascii_uppercase();
+                let sensor = mgr
+                    .get_sensors()
+                    .get(&up)
+                    .ok_or_else(|| format!("sensor {} not found", up))?;
+                let info = sensor
+                    .ows_info
+                    .as_ref()
+                    .ok_or_else(|| format!("sensor {} is not an OpenWyzeSense sensor", up))?;
+                if info.secured {
+                    return Err(format!("sensor {} is already enrolled in Secured Link", up));
+                }
+                vec![up]
+            } else {
+                mgr.get_sensors()
+                    .values()
+                    .filter(|s| s.ows_info.as_ref().is_some_and(|i| !i.secured))
+                    .map(|s| s.mac.clone())
+                    .collect()
+            }
+        };
+
+        let now = unix_now();
+        let mut added = 0usize;
+        {
+            let mut map = self.pending_enrollments.lock().unwrap();
+            for m in &candidates {
+                if !map.contains_key(m) {
+                    map.insert(
+                        m.clone(),
+                        PendingEnroll {
+                            mac: m.clone(),
+                            staged_gateway: None,
+                            queued_at: now,
+                            last_staged_at: 0,
+                        },
+                    );
+                    added += 1;
+                }
+            }
+            if added > 0 {
+                save_pending_enrollments(&self.enroll_path, &map);
+            }
+        }
+        let _ = self.broadcast_tx.send(());
+        let staged = self.reconcile_pending_enrollments().await;
+        Ok(serde_json::json!({
+            "ok": true,
+            "queued": candidates.len(),
+            "added": added,
+            "staged": staged,
+            "enrolling": self.enrolling_sensors(),
+        }))
+    }
+
+    /// Reconcile host-owned remote Secured Link enrollments:
+    /// - Prune sensors that now report `ows_info.secured == true` (completed!).
+    /// - Defer sensors with active OTA or unconfirmed probation images.
+    /// - Stage up to `MAX_IN_FLIGHT_ENROLL_PER_GW` per gateway, re-staging across gateway
+    ///   restarts, roaming handovers, or before the 6 h downlink TTL expires.
+    pub(super) async fn reconcile_pending_enrollments(&self) -> usize {
+        if !self.roaming.as_ref().is_some_and(|r| r.active_network_key().is_some()) {
+            return 0;
+        }
+        let now = unix_now();
+        let mut completed: Vec<String> = Vec::new();
+        let entries: Vec<PendingEnroll> = {
+            let mgr = self.local.sensor_manager.lock().unwrap();
+            let mut map = self.pending_enrollments.lock().unwrap();
+            map.retain(|mac, _| match mgr.get_sensors().get(mac) {
+                Some(s) if s.ows_info.as_ref().is_some_and(|i| i.secured) => {
+                    completed.push(mac.clone());
+                    false
+                }
+                None => false,
+                Some(_) => true,
+            });
+            if !completed.is_empty() {
+                save_pending_enrollments(&self.enroll_path, &map);
+            }
+            map.values().cloned().collect()
+        };
+        if !completed.is_empty() {
+            info!("Remote Secured Link enrollment completed for: {:?}", completed);
+            let _ = self.broadcast_tx.send(());
+        }
+        if entries.is_empty() {
+            return 0;
+        }
+
+        // Count currently-staged enrollments per gateway (excluding ones due for refresh).
+        let mut in_flight_per_gw: HashMap<String, usize> = HashMap::new();
+        for e in &entries {
+            if let Some(gw) = &e.staged_gateway {
+                if now.saturating_sub(e.last_staged_at) < ENROLL_RESTAGE_INTERVAL_SECS {
+                    *in_flight_per_gw.entry(gw.clone()).or_insert(0) += 1;
+                }
+            }
+        }
+
+        let mut staged_now = 0usize;
+        for entry in entries {
+            // Defer while OTA is in progress or sensor is on unconfirmed probation.
+            let ota_busy = self
+                .pending_queue
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|q| q.mac == entry.mac && q.state.in_progress());
+            if ota_busy {
+                continue;
+            }
+            let unconfirmed = self
+                .local
+                .sensor_manager
+                .lock()
+                .unwrap()
+                .get_sensors()
+                .get(&entry.mac)
+                .and_then(|s| s.ows_info.as_ref())
+                .is_some_and(|i| !i.confirmed);
+            if unconfirmed {
+                continue;
+            }
+
+            let Ok(cur_gw) = self.resolve_gateway_for_sensor(&entry.mac) else {
+                continue;
+            };
+            let gw_has_key = self
+                .roaming
+                .as_ref()
+                .and_then(|r| r.gateway_json(&cur_gw))
+                .and_then(|g| g["net_key_loaded"].as_bool())
+                .unwrap_or(false);
+            if !gw_has_key {
+                continue;
+            }
+
+            let needs_stage = entry.staged_gateway.as_deref() != Some(cur_gw.as_str())
+                || now.saturating_sub(entry.last_staged_at) >= ENROLL_RESTAGE_INTERVAL_SECS;
+            if !needs_stage {
+                continue;
+            }
+            let count = in_flight_per_gw.entry(cur_gw.clone()).or_insert(0);
+            if *count >= MAX_IN_FLIGHT_ENROLL_PER_GW {
+                continue;
+            }
+
+            let engine = { self.engines.lock().await.get(&cur_gw).cloned() };
+            let Some(mut engine) = engine else {
+                continue;
+            };
+            match engine.ows_provision_sensor_key(&entry.mac).await {
+                Ok(true) => {
+                    *count += 1;
+                    staged_now += 1;
+                    let mut map = self.pending_enrollments.lock().unwrap();
+                    if let Some(e) = map.get_mut(&entry.mac) {
+                        e.staged_gateway = Some(cur_gw.clone());
+                        e.last_staged_at = now;
+                    }
+                    save_pending_enrollments(&self.enroll_path, &map);
+                }
+                Ok(false) => {
+                    warn!(
+                        "Gateway {} refused OWS_SUB_PROVISION_KEY for {} (already secured or not in table?)",
+                        cur_gw, entry.mac
+                    );
+                }
+                Err(e) => {
+                    warn!("Failed to stage OWS_SUB_PROVISION_KEY for {} on {}: {}", entry.mac, cur_gw, e);
+                }
+            }
+        }
+        if staged_now > 0 {
+            let _ = self.broadcast_tx.send(());
+        }
+        staged_now
     }
 }
 

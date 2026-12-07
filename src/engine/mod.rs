@@ -1036,6 +1036,22 @@ impl Engine {
         Ok(status == ows::STATUS_OK)
     }
 
+    /// Asks the gateway to derive `K_sensor` from its RAM `K_net` and queue `SL_KEY`
+    /// for plaintext sensor `mac` (`OWS_SUB_PROVISION_KEY`, `0x2A`).
+    pub async fn ows_provision_sensor_key(&mut self, mac: &str) -> Result<bool> {
+        let payload = ows::build_provision_key(mac).map_err(|e| Error::new(ErrorKind::InvalidInput, e))?;
+        let p = self.ows_command(payload, OWS_TIMEOUT).await?;
+        let status = ows::parse_provision_key(&p).map_err(|e| Error::new(ErrorKind::InvalidData, e))?;
+        info!(
+            "OWS provision secured-link key (0x2A) for {} via {}: status=0x{:02X} ({})",
+            mac.to_ascii_uppercase(),
+            self.dongle_mac.as_deref().unwrap_or("unknown"),
+            status,
+            if status == ows::STATUS_OK { "queued" } else { "refused" }
+        );
+        Ok(status == ows::STATUS_OK)
+    }
+
     /// Queues a generic `APP_OWS_CMD` (`0xC6`) downlink for `mac` via `OWS_SUB_SENSOR_CMD` (`0x28`).
     pub async fn ows_send_sensor_cmd(
         &mut self,
