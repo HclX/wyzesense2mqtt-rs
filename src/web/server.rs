@@ -196,6 +196,7 @@ fn router(shared_state: Arc<WebState>) -> Router {
         .route("/api/roaming/set-primary", post(roaming_set_primary))
         .route("/api/roaming/network-key", post(roaming_network_key))
         .route("/api/roaming/enroll-secured", post(roaming_enroll_secured))
+        .route("/api/roaming/migrate-sensors", post(roaming_migrate_sensors))
         .route("/api/firmware", get(firmware_status))
         .route("/api/firmware/check", post(firmware_check))
         .route("/api/firmware/plan", post(firmware_plan))
@@ -963,6 +964,36 @@ async fn roaming_enroll_secured(
         return firmware_unavailable();
     };
     match f.enroll_secured_sensors(req.mac.as_deref()).await {
+        Ok(res) => (StatusCode::OK, Json(res)),
+        Err(msg) => (StatusCode::BAD_REQUEST, Json(json!({ "error": msg }))),
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct MigrateSensorsRequest {
+    #[serde(default)]
+    gateway: Option<String>,
+    #[serde(default)]
+    mac: Option<String>,
+}
+
+// --- POST /api/roaming/migrate-sensors {gateway?, mac?} ---
+async fn roaming_migrate_sensors(
+    State(state): State<Arc<WebState>>,
+    body: axum::body::Bytes,
+) -> impl IntoResponse {
+    let req: MigrateSensorsRequest = if body.iter().all(|b| b.is_ascii_whitespace()) {
+        MigrateSensorsRequest::default()
+    } else {
+        serde_json::from_slice(&body).unwrap_or_default()
+    };
+    let Some(f) = &state.firmware else {
+        return firmware_unavailable();
+    };
+    match f
+        .migrate_sensors_to_roaming(req.gateway.as_deref(), req.mac.as_deref())
+        .await
+    {
         Ok(res) => (StatusCode::OK, Json(res)),
         Err(msg) => (StatusCode::BAD_REQUEST, Json(json!({ "error": msg }))),
     }
@@ -2241,16 +2272,19 @@ const HTML_CONTENT: &str = concat!(r##"
         }
         function securityBadge(s) {
             if (!s.ows_info) return '';
+            const migBadge = (fwData.migrating_roaming || []).includes(s.mac)
+                ? `<span class="tag border border-violet-800 bg-violet-950/30 text-violet-300" title="Remote cross-PAN Roaming migration staged — waiting for sensor check-in">⏳ Migrating…</span>`
+                : '';
             if (s.ows_info.secured) {
-                return `<span class="tag border border-emerald-900 bg-emerald-950/20 text-emerald-400" title="Secured link active (AES-CCM)">🔒 Secured</span>`;
+                return `${migBadge}<span class="tag border border-emerald-900 bg-emerald-950/20 text-emerald-400" title="Secured link active (AES-CCM)">🔒 Secured</span>`;
             }
             if ((fwData.enrolling_secured || []).includes(s.mac)) {
-                return `<span class="tag border border-sky-900 bg-sky-950/30 text-sky-300" title="Remote Secured Link enrollment staged — waiting for sensor check-in">⏳ Enrolling…</span>`;
+                return `${migBadge}<span class="tag border border-sky-900 bg-sky-950/30 text-sky-300" title="Remote Secured Link enrollment staged — waiting for sensor check-in">⏳ Enrolling…</span>`;
             }
             if (roamingData.status?.security?.state === "active") {
-                return `<span class="tag border border-amber-900 bg-amber-950/20 text-amber-300" title="Gateway has network key, but sensor is not enrolled yet — click Enroll or re-pair once to enable AES-CCM">🔓 Unsecured</span>`;
+                return `${migBadge}<span class="tag border border-amber-900 bg-amber-950/20 text-amber-300" title="Gateway has network key, but sensor is not enrolled yet — click Enroll or re-pair once to enable AES-CCM">🔓 Unsecured</span>`;
             }
-            return '';
+            return migBadge;
         }
         function gatewayLabel(s, d) {
             const mac = d?.mac || s.dongle_mac || null;
@@ -2557,13 +2591,17 @@ const HTML_CONTENT: &str = concat!(r##"
             const scanning = !!ss.active;
             const emac = esc(d.mac);
             const hasOwsGw = (donglesData.dongles || []).some(g => !!g.openwyzesense);
+            const owsOnGw = (d.sensors || []).filter(s => !!s.ows_info).length;
             const needsJoinBanner = d.openwyzesense && d.openwyzesense.roaming_status === "needs_join"
                 ? `<div class="mb-3 rounded-xl border border-amber-800/70 bg-amber-950/30 p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                     <div class="text-xs text-amber-200">
                         <div class="font-semibold">🔄 Not on the primary Roaming network</div>
-                        <div class="text-[11px] text-amber-300/80 mt-0.5">This gateway is on <span class="font-mono">${esc(d.openwyzesense.network || "")}</span> instead of <span class="font-mono">${esc(d.openwyzesense.primary_network || "")}</span>. Re-initialize it to enable seamless Roaming.</div>
+                        <div class="text-[11px] text-amber-300/80 mt-0.5">This gateway is on <span class="font-mono">${esc(d.openwyzesense.network || "")}</span> instead of <span class="font-mono">${esc(d.openwyzesense.primary_network || "")}</span>. ${owsOnGw > 0 ? `Migrate its ${owsOnGw} OWS sensor(s) first, or re-initialize it to join Roaming.` : "Re-initialize it to enable seamless Roaming."}</div>
                     </div>
-                    <button onclick="openRoamingJoinModal('${emac}')" class="shrink-0 py-2 px-3 bg-amber-600 hover:bg-amber-500 text-white text-xs font-semibold rounded-lg transition">Join Roaming Network…</button>
+                    <div class="flex flex-wrap items-center gap-2 shrink-0">
+                        ${owsOnGw > 0 ? `<button onclick="migrateRoamingSensors('${emac}')" class="py-2 px-3 bg-violet-600 hover:bg-violet-500 text-white text-xs font-semibold rounded-lg transition">📡 Migrate ${owsOnGw} OWS Sensor${owsOnGw === 1 ? '' : 's'}</button>` : ''}
+                        <button onclick="openRoamingJoinModal('${emac}')" class="py-2 px-3 bg-amber-600 hover:bg-amber-500 text-white text-xs font-semibold rounded-lg transition">Join Roaming Network…</button>
+                    </div>
                 </div>`
                 : (!d.openwyzesense && d.transport !== 'bridge' && hasOwsGw
                     ? `<div class="mb-3 rounded-xl border border-slate-700/80 bg-slate-900/60 p-2.5 text-[11px] text-slate-400">💡 Stock firmware cannot participate in Roaming. Install OpenWyzeSense firmware below to join the Roaming network.</div>`
@@ -3726,6 +3764,24 @@ const HTML_CONTENT: &str = concat!(r##"
                 }
             }
             return "";
+        }
+        async function migrateRoamingSensors(gateway, mac) {
+            const msg = mac
+                ? `Remotely migrate ${sensorName(mac)} to the primary Roaming network on its next check-in?`
+                : `Remotely migrate all OpenWyzeSense sensors on ${dongleName(gateway)} to the primary Roaming network on their next check-in? (Sensors automatically roll back if they cannot reach the primary network.)`;
+            if (!confirm(msg)) return;
+            const body = {};
+            if (gateway) body.gateway = gateway;
+            if (mac) body.mac = mac;
+            const r = await fetch(`${API}/api/roaming/migrate-sensors`, {
+                method: "POST",
+                headers: {"Content-Type": "application/json"},
+                body: JSON.stringify(body),
+            });
+            const data = await r.json().catch(() => ({}));
+            if (!r.ok) { toast(data.error || "Failed to queue migration", "error"); return; }
+            toast(`Queued Roaming migration for ${data.queued || 0} sensor(s) → ${data.target_network || "primary network"}`, "ok");
+            await loadDongles();
         }
         async function enrollSecured(mac) {
             const msg = mac

@@ -830,3 +830,112 @@ async fn remote_seclink_enroll_defers_during_probation_stages_0x2a_and_clears_wh
     let _ = c.firmware.enroll_secured_sensors(None).await.unwrap();
     assert!(c.firmware.enrolling_sensors().is_empty());
 }
+
+#[tokio::test]
+async fn remote_roaming_migration_preregisters_stages_cmd_and_cleans_source() {
+    let id = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let dir = std::env::temp_dir().join(format!("w2m_rmig_{}", id));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let (event_tx, event_rx) = mpsc::channel(256);
+    std::mem::forget(event_rx);
+    let (status_tx, status_rx) = mpsc::channel(64);
+    std::mem::forget(status_rx);
+    let (broadcast_tx, _) = tokio::sync::broadcast::channel(1024);
+    let engines: EnginesMap = Arc::new(tokio::sync::Mutex::new(Default::default()));
+    let sm = Arc::new(Mutex::new(SensorManager::new(
+        dir.join("sensors.yaml").to_string_lossy().to_string(),
+        dir.join("state.yaml").to_string_lossy().to_string(),
+    )));
+    let roaming = Roaming::new(
+        RoamingConfig {
+            probe_timeout: Duration::from_millis(300),
+            ..Default::default()
+        },
+        Arc::clone(&engines),
+        Arc::clone(&sm),
+        broadcast_tx.clone(),
+    );
+
+    const GW_PRIMARY: &str = "AA000001";
+    const GW_SECONDARY: &str = "BB000002";
+    const S_MIG: &str = "77MIG001";
+    const NET_PRIMARY: NetworkIdentity = NetworkIdentity { pan: 0x1111, short: 0x2222, ext: 0x0102030405060708 };
+    const NET_SECONDARY: NetworkIdentity = NetworkIdentity { pan: 0x3333, short: 0x4444, ext: 0x1112131415161718 };
+
+    // Primary gateway on NET_PRIMARY (holds S at 0x0001)
+    let gw_a = VirtualDongle::new(GW_PRIMARY, "OWS")
+        .with_ows(NET_PRIMARY, vec![NvSensor { mac: S.into(), short: 0x0001, sensor_type: 0x01 }]);
+    let mut eng_a = Engine::new(gw_a.transport(), event_tx.clone());
+    let _exit_a = eng_a.start();
+    eng_a.initialize_handshake().await.unwrap();
+    let list_a = eng_a.get_sensor_list().await.unwrap();
+    sm.lock().unwrap().assign_dongle(GW_PRIMARY, &list_a);
+    engines.lock().await.insert(GW_PRIMARY.into(), eng_a);
+    roaming.gateway_connected(GW_PRIMARY).await;
+
+    // Secondary gateway on NET_SECONDARY (holds S_MIG at 0x0005)
+    let gw_b = VirtualDongle::new(GW_SECONDARY, "OWS")
+        .with_ows(NET_SECONDARY, vec![NvSensor { mac: S_MIG.into(), short: 0x0005, sensor_type: 0x0E }]);
+    let mut eng_b = Engine::new(gw_b.transport(), event_tx.clone());
+    let _exit_b = eng_b.start();
+    eng_b.initialize_handshake().await.unwrap();
+    let list_b = eng_b.get_sensor_list().await.unwrap();
+    sm.lock().unwrap().assign_dongle(GW_SECONDARY, &list_b);
+    engines.lock().await.insert(GW_SECONDARY.into(), eng_b);
+    roaming.gateway_connected(GW_SECONDARY).await;
+
+    // Mark S_MIG as an OpenWyzeSense sensor (confirmed).
+    {
+        let mut mgr = sm.lock().unwrap();
+        let s = mgr.get_sensors_mut().get_mut(S_MIG).unwrap();
+        s.ows_info = Some(ows::SensorInfo {
+            mac: S_MIG.into(),
+            schema: 1,
+            slot: Some(0),
+            confirmed: true,
+            gw_ours: true,
+            ota_window: false,
+            secured: false,
+            sensor_type: 0x0E,
+            version_u32: 0x0002_1200,
+            board_id: 0x1234_5678,
+            rssi: -50,
+            reported_at: 1_700_000_000,
+        });
+    }
+
+    let local = LocalDongles::new(Arc::clone(&engines), Arc::clone(&sm), event_tx, status_tx, broadcast_tx.clone());
+    let firmware = Firmware::new(local, engines, Some(Arc::clone(&roaming)), broadcast_tx, &dir.join("state"), None);
+
+    // 1. Trigger migration for all OWS sensors on GW_SECONDARY.
+    let res = firmware.migrate_sensors_to_roaming(Some(GW_SECONDARY), None).await.unwrap();
+    assert_eq!(res["queued"], 1);
+    assert_eq!(res["staged"], 1);
+    assert_eq!(firmware.migrating_sensors(), vec![S_MIG.to_string()]);
+
+    // Verify S_MIG was pre-registered on GW_PRIMARY with a non-colliding short address (0x0002, since 0x0001 is taken).
+    let added = gw_a.ows().table.iter().find(|e| e.mac == S_MIG).cloned().expect("pre-registered on primary gw");
+    assert_eq!(added.short, 0x0002);
+
+    // Verify OWS_CMD_SET_NETWORK (0x08) was staged on GW_SECONDARY with [11, 11, 22, 22, 00, 02].
+    let cmds = gw_b.ows().sensor_cmds.clone();
+    assert_eq!(cmds.len(), 1);
+    assert_eq!(cmds[0].0, S_MIG);
+    assert_eq!(cmds[0].2, ows::CMD_SET_NETWORK);
+    assert_eq!(cmds[0].3, vec![0x11, 0x11, 0x22, 0x22, 0x00, 0x02]);
+
+    // 2. Simulate S_MIG checking in on GW_PRIMARY -> reconcile detects completion & removes S_MIG from GW_SECONDARY!
+    {
+        let mut mgr = sm.lock().unwrap();
+        mgr.get_sensors_mut().get_mut(S_MIG).unwrap().dongle_mac = Some(GW_PRIMARY.into());
+    }
+    let _ = firmware.migrate_sensors_to_roaming(None, None).await.unwrap();
+    assert!(firmware.migrating_sensors().is_empty());
+    assert!(
+        !gw_b.ows().table.iter().any(|e| e.mac == S_MIG),
+        "old gateway must have migrated sensor removed"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

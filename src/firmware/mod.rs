@@ -217,6 +217,8 @@ pub struct Firmware {
     /// Persistent zero-touch remote Secured Link enrollment queue (`state/seclink_enroll.yaml`).
     enroll_path: PathBuf,
     pending_enrollments: Arc<Mutex<std::collections::BTreeMap<String, sensor_cfg::PendingEnroll>>>,
+    migrate_path: PathBuf,
+    pending_migrations: Arc<Mutex<std::collections::BTreeMap<String, sensor_cfg::PendingMigration>>>,
 }
 
 fn default_opener() -> Opener {
@@ -285,6 +287,8 @@ impl Firmware {
         let sensor_configs = sensor_cfg::load_config_shadows(&sensor_configs_path);
         let enroll_path = state_dir.join("seclink_enroll.yaml");
         let pending_enrollments = sensor_cfg::load_pending_enrollments(&enroll_path);
+        let migrate_path = state_dir.join("roaming_migrate.yaml");
+        let pending_migrations = sensor_cfg::load_pending_migrations(&migrate_path);
 
         Arc::new(Self {
             local,
@@ -323,6 +327,8 @@ impl Firmware {
             sensor_configs: Arc::new(Mutex::new(sensor_configs)),
             enroll_path,
             pending_enrollments: Arc::new(Mutex::new(pending_enrollments)),
+            migrate_path,
+            pending_migrations: Arc::new(Mutex::new(pending_migrations)),
         })
     }
 
@@ -1098,6 +1104,7 @@ impl Firmware {
             "sensor_job": self.sensor_job(),
             "sensor_queue": queue,
             "enrolling_secured": self.enrolling_sensors(),
+            "migrating_roaming": self.migrating_sensors(),
             "history": self.history(),
             "dongles": out,
         })

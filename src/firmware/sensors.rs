@@ -852,6 +852,7 @@ impl Firmware {
             }
             self.reconcile_pending_configs().await;
             self.reconcile_pending_enrollments().await;
+            self.reconcile_pending_migrations().await;
 
             // Self-heal leaked FLAG_OTA on idle connected gateways (e.g. after gateway disconnect mid-wave).
             if let Some(roaming) = &self.roaming {
