@@ -1,6 +1,7 @@
 use wyzesense2mqtt_rs::engine::Engine;
 use wyzesense2mqtt_rs::transport::hidraw::HidrawTransport;
 use wyzesense2mqtt_rs::local_dongle::{self, DongleSource, LocalDongles};
+use wyzesense2mqtt_rs::firmware::Firmware;
 use wyzesense2mqtt_rs::transport::{AsyncTransport, GatewayTransport};
 use wyzesense2mqtt_rs::protocol::telemetry::{TelemetryData, DongleEvent, SensorType};
 use wyzesense2mqtt_rs::web::start_web_server;
@@ -8,6 +9,7 @@ use wyzesense2mqtt_rs::config::app_config::AppConfig;
 use wyzesense2mqtt_rs::gateway::mqtt::{MqttGateway, GatewayCommand, DongleStatus};
 use wyzesense2mqtt_rs::protocol::sensor::SensorManager;
 use wyzesense2mqtt_rs::config::monitor::AvailabilityMonitor;
+use wyzesense2mqtt_rs::roaming::{Roaming, RoamingConfig};
 use std::sync::Mutex;
 
 use std::time::Duration;
@@ -267,20 +269,73 @@ async fn run_daemon(
         }
     }
 
+    // OpenWyzeSense gateways: detected on connect, configured feature flags
+    // applied, and roaming between them. Engines report into it, and it
+    // forwards the merged stream (one copy of each report) to `event_tx`.
+    let ows = &config.openwyzesense;
+    let roaming = Some(Roaming::new(
+        RoamingConfig {
+            hysteresis_db: ows.roam_hysteresis_db,
+            default_flags: ows.defaults.flags(),
+            gateway_flags: ows.gateways.keys().map(|mac| (mac.to_ascii_uppercase(), ows.flags_for(mac))).collect(),
+            owners_path: Some(std::path::PathBuf::from("state/roaming.yaml")),
+            roam_default: ows.defaults.roam,
+            roam_gateways: ows
+                .gateways
+                .iter()
+                .filter_map(|(mac, f)| f.roam.map(|r| (mac.to_ascii_uppercase(), r)))
+                .collect(),
+            network_key: ows.parsed_network_key(),
+            ..RoamingConfig::default()
+        },
+        Arc::clone(&engines),
+        Arc::clone(&sensor_manager),
+        broadcast_tx.clone(),
+    ));
+    let engine_tx = match &roaming {
+        Some(r) => {
+            let (raw_tx, raw_rx) = mpsc::channel::<DongleEvent>(128);
+            r.spawn(raw_rx, event_tx.clone());
+            raw_tx
+        }
+        None => event_tx.clone(),
+    };
+
     // --- Local USB dongles: attached as they appear, detached when unplugged ---
+    // Local dongles come and go through a supervisor (unless usb.dongle is none);
+    // firmware jobs (USB flashing, relay updates) work either way.
+    let local = LocalDongles::new(
+        Arc::clone(&engines),
+        Arc::clone(&sensor_manager),
+        engine_tx.clone(),
+        dongle_status_tx.clone(),
+        broadcast_tx.clone(),
+    )
+    .with_roaming(roaming.clone());
+    let firmware = {
+        let fw = Firmware::new(
+            local.clone(),
+            Arc::clone(&engines),
+            roaming.clone(),
+            broadcast_tx.clone(),
+            std::path::Path::new("state"),
+            config.openwyzesense.firmware_source.clone(),
+        )
+        .with_ota_config(
+            &config.openwyzesense.ota,
+            config.openwyzesense.firmware_source.clone(),
+            std::path::Path::new("state"),
+        )
+        .with_bridge_token(config.bridge.auth_token.clone());
+        fw.spawn_background();
+        Some(fw)
+    };
     match dongle_source {
         None => {
             info!("No local USB dongle configured. Running in bridge-only mode.");
             info!("Waiting for remote dongles to connect via WebSocket at /ws/bridge");
         }
         Some(source) => {
-            let local = LocalDongles::new(
-                Arc::clone(&engines),
-                Arc::clone(&sensor_manager),
-                event_tx.clone(),
-                dongle_status_tx.clone(),
-                broadcast_tx.clone(),
-            );
             tokio::spawn(local.supervise(source, local_dongle::POLL_INTERVAL, local_dongle::RETRY_AFTER));
         }
     }
@@ -315,7 +370,7 @@ async fn run_daemon(
                 sensor_type: s_type,
                 event_type: 0x00,
                 data: TelemetryData::Offline,
-                dongle_mac: None,
+                dongle_mac: None, overheard_short: None,
             };
             let _ = event_tx_timeout.send(offline_evt).await;
         }
@@ -402,6 +457,7 @@ async fn run_daemon(
     // Spawn gateway callback command listener task (multi-engine aware)
     let engines_cmd = Arc::clone(&engines);
     let sensor_manager_cmd_clone = Arc::clone(&sensor_manager);
+    let roaming_cmd = roaming.clone();
     let broadcast_tx_cmd = broadcast_tx.clone();
     tokio::spawn(async move {
         while let Some(cmd) = gateway_cmd_rx.recv().await {
@@ -409,6 +465,7 @@ async fn run_daemon(
                 cmd,
                 &engines_cmd,
                 &sensor_manager_cmd_clone,
+                &roaming_cmd,
                 &broadcast_tx_cmd,
             )
             .await;
@@ -417,7 +474,7 @@ async fn run_daemon(
 
     // Route B: Web REST Control Server (if enabled)
     if config.web.enabled {
-        start_web_server(Arc::clone(&engines), Arc::clone(&sensor_manager), broadcast_tx.clone(), event_tx.clone(), config.web.port, config.bridge.auth_token.clone(), dongle_status_tx.clone(), "config/dongles.yaml".to_string()).await?;
+        start_web_server(Arc::clone(&engines), Arc::clone(&sensor_manager), broadcast_tx.clone(), engine_tx.clone(), config.web.port, config.bridge.auth_token.clone(), dongle_status_tx.clone(), roaming.clone(), firmware.clone(), "config/dongles.yaml".to_string()).await?;
     } else {
         info!("Web Panel is disabled. Running in headless daemon mode.");
         if let Some(handle) = mqtt_gateway_handle {
@@ -797,6 +854,8 @@ mod tests {
                 event_sequence: Some(3),
                 state: SensorState::Contact { is_open: false },
                 dongle_mac: Some("GWAAAAAA".to_string()),
+                heard: Default::default(),
+                ows_info: None,
             }],
         };
         let body = serde_json::to_value(resp).unwrap();

@@ -1,0 +1,590 @@
+//! Sensor updates over the air through an OpenWyzeSense gateway, against the
+//! virtual dongle's emulation of the gateway's update messages.
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use tokio::sync::mpsc;
+use wyzesense2mqtt_rs::engine::{Engine, EnginesMap};
+use wyzesense2mqtt_rs::firmware::{Firmware, SensorJob, SensorState};
+use wyzesense2mqtt_rs::local_dongle::LocalDongles;
+use wyzesense2mqtt_rs::protocol::ows::{self, NetworkIdentity, NvSensor};
+use wyzesense2mqtt_rs::protocol::sensor::SensorManager;
+use wyzesense2mqtt_rs::roaming::{Roaming, RoamingConfig};
+use wyzesense2mqtt_rs::transport::virtual_dongle::VirtualDongle;
+
+const GW: &str = "GWAAAAAA";
+const S: &str = "777B42DF";
+const NET: NetworkIdentity = NetworkIdentity { pan: 0x65FE, short: 0, ext: 0x00124B00E2E0000A };
+
+/// A slot image as tools/slot_image.py makes it: header, then code linked for the slot.
+fn slot_image(slot: u32, board: u32, version: u32, code_len: usize) -> Vec<u8> {
+    let base = [0x01000u32, 0x0F000][slot as usize];
+    let mut code: Vec<u8> = (0..code_len as u32).map(|i| (i * 31 + slot) as u8).collect();
+    code[0..4].copy_from_slice(&0x2000_5000u32.to_le_bytes());
+    code[4..8].copy_from_slice(&((base + 0x100 + 0x41) | 1).to_le_bytes());
+    let mut img = vec![0xFFu8; 0x100];
+    img[0..4].copy_from_slice(b"OWSI");
+    img[4..8].copy_from_slice(&board.to_le_bytes());
+    img[8..12].copy_from_slice(&version.to_le_bytes());
+    img[12..16].copy_from_slice(&(code.len() as u32).to_le_bytes());
+    img[16..20].copy_from_slice(&crc32fast::hash(&code).to_le_bytes());
+    img[20..24].copy_from_slice(&slot.to_le_bytes());
+    img.extend_from_slice(&code);
+    img
+}
+
+fn release_dir(root: &Path, a: &[u8], b: &[u8]) -> PathBuf {
+    let dir = root.join("release");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut files = Vec::new();
+    for (name, img) in [("ows-sensor-contact-v1-slot-a-v0.2.4.img", a), ("ows-sensor-contact-v1-slot-b-v0.2.4.img", b)] {
+        std::fs::write(dir.join(name), img).unwrap();
+        files.push(serde_json::json!({
+            "file": name, "device": "Wyze v1 contact", "what": "sensor", "board": "wyze_contact_v1",
+            "product": "sensor-contact-v1", "size": img.len(), "sha256": ows_host::manifest::sha256_hex(img),
+        }));
+    }
+    let manifest = serde_json::json!({ "format": "openwyzesense-release", "version": "v0.2.4", "files": files });
+    std::fs::write(dir.join("manifest.json"), manifest.to_string()).unwrap();
+    dir
+}
+
+struct Ctx {
+    firmware: Arc<Firmware>,
+    roaming: Arc<Roaming>,
+    sm: Arc<Mutex<SensorManager>>,
+    gw: VirtualDongle,
+    image_a: Vec<u8>,
+    dir: PathBuf,
+    _exit: tokio::sync::oneshot::Sender<()>,
+}
+
+impl Drop for Ctx {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+async fn ctx(tag: &str, ours: bool) -> Ctx {
+    ctx_ex(tag, ours, None).await
+}
+
+async fn ctx_ex(tag: &str, ours: bool, fast_stall: Option<Duration>) -> Ctx {
+    let id = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let dir = std::env::temp_dir().join(format!("w2m_sota_{}_{}", tag, id));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (a, b) = (slot_image(0, 0x1234_5678, 6, 1000), slot_image(1, 0x1234_5678, 6, 1000));
+    let source = release_dir(&dir, &a, &b);
+
+    let (event_tx, event_rx) = mpsc::channel(256);
+    std::mem::forget(event_rx);
+    let (status_tx, status_rx) = mpsc::channel(64);
+    std::mem::forget(status_rx);
+    let (broadcast_tx, _) = tokio::sync::broadcast::channel(1024);
+    let engines: EnginesMap = Arc::new(tokio::sync::Mutex::new(Default::default()));
+    let sm = Arc::new(Mutex::new(SensorManager::new(
+        dir.join("sensors.yaml").to_string_lossy().to_string(),
+        dir.join("state.yaml").to_string_lossy().to_string(),
+    )));
+    let roaming = Roaming::new(
+        RoamingConfig { probe_timeout: Duration::from_millis(300), ..Default::default() },
+        Arc::clone(&engines),
+        Arc::clone(&sm),
+        broadcast_tx.clone(),
+    );
+
+    let gw = if ours {
+        VirtualDongle::new(GW, "OWS").with_ows(NET, vec![NvSensor { mac: S.into(), short: 0x0003, sensor_type: 0x01 }])
+    } else {
+        VirtualDongle::new(GW, "0.0.0.47").with_sensors(vec![S.into()])
+    };
+    let mut engine = Engine::new(gw.transport(), event_tx.clone());
+    let exit = engine.start();
+    engine.initialize_handshake().await.unwrap();
+    let list = engine.get_sensor_list().await.unwrap();
+    {
+        let mut mgr = sm.lock().unwrap();
+        mgr.assign_dongle(GW, &list);
+    }
+    engines.lock().await.insert(GW.into(), engine);
+    roaming.gateway_connected(GW).await;
+
+    let local = LocalDongles::new(Arc::clone(&engines), Arc::clone(&sm), event_tx, status_tx, broadcast_tx.clone());
+    let mut firmware = Firmware::new(
+        local,
+        engines,
+        Some(Arc::clone(&roaming)),
+        broadcast_tx,
+        &dir.join("state"),
+        Some(source.to_string_lossy().to_string()),
+    );
+    if let Some(stall) = fast_stall {
+        firmware = firmware.with_retry_timings(stall, 1, 1, 1, Duration::from_millis(100));
+        firmware.spawn_background();
+    }
+    Ctx { firmware, roaming, sm, gw, image_a: a, dir, _exit: exit }
+}
+
+async fn wait(f: &Firmware, what: &str, cond: impl Fn(&SensorJob) -> bool) -> SensorJob {
+    for _ in 0..200 {
+        if let Some(j) = f.sensor_job() {
+            if cond(&j) {
+                return j;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("timed out waiting for {}: {:?}", what, f.sensor_job());
+}
+
+#[tokio::test]
+async fn a_sensor_takes_its_update_block_by_block() {
+    let c = ctx("ok", true).await;
+    c.firmware.start_sensor_update(GW, vec![S.into()], "contact-v1").await.unwrap();
+    let staged = wait(&c.firmware, "the offer", |j| j.sensors[0].state == SensorState::PendingCheckIn).await;
+    assert_eq!(staged.target, "v0.2.4");
+    assert_eq!(c.gw.ows().ota_offers, vec![S.to_string()]);
+    assert_ne!(c.gw.ows().flags & ows::FLAG_OTA, 0, "the update flag is on while it runs");
+
+    // The sensor (button pressed) asks for slot A block by block.
+    let mut off = 0u32;
+    while (off as usize) < c.image_a.len() {
+        let before = c.gw.ows().ota_data.len();
+        c.gw.inject_ota_need(S, 0, off, 96);
+        for _ in 0..100 {
+            if c.gw.ows().ota_data.len() > before {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        off += 96;
+    }
+    let j = wait(&c.firmware, "progress", |j| j.sensors[0].state == SensorState::Updating).await;
+    assert!(j.sensors[0].total > 0);
+    c.gw.inject_ota_done(S, 0);
+    let done = wait(&c.firmware, "the end", |j| !j.active()).await;
+    assert_eq!(done.sensors[0].state, SensorState::Done, "{:?}", done);
+
+    // What reached the gateway is slot A, whole.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let sim = c.gw.ows();
+    let mut got = vec![0u8; c.image_a.len()];
+    for (o, d) in &sim.ota_data {
+        let o = *o as usize;
+        got[o..o + d.len()].copy_from_slice(d);
+    }
+    assert_eq!(got, c.image_a);
+    // Afterwards: offers withdrawn, the update flag as it was.
+    assert!(sim.ota_cancels >= 1);
+    assert_eq!(sim.flags & ows::FLAG_OTA, 0);
+}
+
+#[tokio::test]
+async fn a_sensor_that_turns_it_down_is_reported() {
+    let c = ctx("refused", true).await;
+    c.firmware.start_sensor_update(GW, vec![S.into()], "contact-v1").await.unwrap();
+    wait(&c.firmware, "the offer", |j| j.sensors[0].state == SensorState::PendingCheckIn).await;
+    c.gw.inject_ota_done(S, 2); // refused: e.g. already on this version
+    let done = wait(&c.firmware, "the end", |j| !j.active()).await;
+    assert_eq!(done.sensors[0].state, SensorState::Refused);
+    assert!(done.sensors[0].message.as_deref().unwrap().contains("already runs this version"));
+}
+
+#[tokio::test]
+async fn stopping_withdraws_the_offers_and_restores_the_flag() {
+    let c = ctx("stop", true).await;
+    c.firmware.start_sensor_update(GW, vec![S.into()], "contact-v1").await.unwrap();
+    wait(&c.firmware, "the offer", |j| j.sensors[0].state == SensorState::PendingCheckIn).await;
+    c.firmware.cancel_sensor_update().unwrap();
+    let j = wait(&c.firmware, "the stop", |j| !j.active()).await;
+    assert_eq!(format!("{:?}", j.step), "Cancelled");
+    assert_eq!(j.sensors[0].state, SensorState::Stopped);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let sim = c.gw.ows();
+    assert!(sim.ota_offers.is_empty() && sim.ota_cancels >= 1);
+    assert_eq!(sim.flags & ows::FLAG_OTA, 0);
+}
+
+#[tokio::test]
+async fn only_through_our_gateway() {
+    let c = ctx("stock", false).await;
+    let err = c.firmware.start_sensor_update(GW, vec![S.into()], "contact-v1").await.unwrap_err();
+    assert!(err.contains("OpenWyzeSense"), "{}", err);
+}
+
+#[tokio::test]
+async fn a_sensor_heard_far_better_elsewhere_goes_through_that_gateway() {
+    let c = ctx("where", true).await;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    {
+        let mut sm = c.sm.lock().unwrap();
+        let s = sm.get_sensors_mut().get_mut(S).unwrap();
+        s.heard.insert("GWBEST00".into(), (-48, now));
+        s.heard.insert(GW.into(), (-94, now));
+    }
+    assert_eq!(c.firmware.gateway_for(GW, S), "GWBEST00");
+    // Started from GW, it goes to the better gateway (not connected here).
+    let err = c.firmware.start_sensor_update(GW, vec![S.into()], "contact-v1").await.unwrap_err();
+    assert!(err.contains("GWBEST00"), "{}", err);
+
+    // Heard about as well here: it stays here.
+    c.sm.lock().unwrap().get_sensors_mut().get_mut(S).unwrap().heard.insert(GW.into(), (-52, now));
+    assert_eq!(c.firmware.gateway_for(GW, S), GW);
+    c.firmware.start_sensor_update(GW, vec![S.into()], "contact-v1").await.unwrap();
+}
+
+#[tokio::test]
+async fn per_sensor_local_artifact_override_and_plan_hash_confirmation() {
+    use std::collections::HashMap;
+    use wyzesense2mqtt_rs::firmware::{DeviceOverride, PlanStatus};
+    use wyzesense2mqtt_rs::protocol::ows::{board_id_of, OwsVersion, SensorInfo};
+
+    let c = ctx("override", true).await;
+    let board_id = board_id_of("wyze_contact_v1");
+    let v024 = OwsVersion::new(0, 2, 4, 0).0;
+    let v029 = OwsVersion::new(0, 2, 9, 0).0;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+
+    // Mark sensor as confirmed OWS running v0.2.4 in Slot A
+    {
+        let mut sm = c.sm.lock().unwrap();
+        let s = sm.get_sensors_mut().get_mut(S).unwrap();
+        s.sensor_type = wyzesense2mqtt_rs::protocol::telemetry::SensorType::ContactV1;
+        s.ows_info = Some(SensorInfo {
+            mac: S.into(),
+            schema: 1,
+            slot: Some(0),
+            confirmed: true,
+            gw_ours: true,
+            ota_window: false,
+            sensor_type: 0x01,
+            version_u32: v024,
+            board_id,
+            rssi: -52,
+            reported_at: now,
+        });
+    }
+
+    // Without override, sensor on v0.2.4 against v0.2.4 catalog is up to date
+    let plan0 = c.firmware.plan_for_sensor(S, Some(GW)).await.unwrap();
+    assert_eq!(plan0.status, PlanStatus::UpToDate);
+
+    // Register a custom local hotfix artifact (v0.2.9) and bind it to sensor S via MAC override
+    let hotfix_a = slot_image(0, board_id, v029, 960);
+    let hotfix_b = slot_image(1, board_id, v029, 960);
+    let art = c
+        .firmware
+        .register_local_artifact(
+            "contact-hotfix-v0.2.9",
+            "sensor-contact-v1",
+            None,
+            Some("Targeted hotfix for sensor S".into()),
+            vec![
+                ("hotfix-slot-a.img".into(), hotfix_a.clone()),
+                ("hotfix-slot-b.img".into(), hotfix_b.clone()),
+            ],
+        )
+        .await
+        .unwrap();
+    assert_eq!(art.version, "v0.2.9");
+    assert_eq!(art.version_u32, Some(v029));
+
+    c.firmware
+        .set_device_override(
+            S,
+            DeviceOverride {
+                local_artifact: Some("contact-hotfix-v0.2.9".into()),
+                note: Some("Test targeted hotfix".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    let plan = c.firmware.plan_for_sensor(S, Some(GW)).await.unwrap();
+    assert_eq!(plan.status, PlanStatus::UpdateAvailable);
+    assert_eq!(plan.target_version.as_deref(), Some("v0.2.9"));
+    assert!(plan.rule_source.contains("Device override"));
+
+    // Wrong plan_hash or missing MAC in expected_plans is rejected
+    let bad_hash = HashMap::from([(S.to_string(), "wronghash".to_string())]);
+    assert!(c.firmware.enqueue_sensor_updates(vec![S.into()], Some(GW), Some(&bad_hash)).await.is_err());
+    let empty_hashes = HashMap::new();
+    assert!(c.firmware.enqueue_sensor_updates(vec![S.into()], Some(GW), Some(&empty_hashes)).await.is_err());
+
+    // Uploading a motion-v1 image under sensor-contact-v1 is rejected by board_id check
+    let motion_brd = board_id_of("wyze_motion_v1");
+    let wrong_a = slot_image(0, motion_brd, v029, 960);
+    let wrong_b = slot_image(1, motion_brd, v029, 960);
+    let err = c
+        .firmware
+        .register_local_artifact(
+            "wrong-board-test",
+            "sensor-contact-v1",
+            None,
+            None,
+            vec![("a.img".into(), wrong_a), ("b.img".into(), wrong_b)],
+        )
+        .await
+        .unwrap_err();
+    assert!(err.contains("board ID mismatch"), "unexpected error: {}", err);
+
+    // Matching plan_hash enqueues and serves the custom hotfix image
+    let good_hash = HashMap::from([(S.to_string(), plan.plan_hash.clone())]);
+    let queued = c.firmware
+        .enqueue_sensor_updates(vec![S.into()], Some(GW), Some(&good_hash))
+        .await
+        .unwrap();
+    assert_eq!(queued[0].from_version_u32, Some(v024));
+    wait(&c.firmware, "custom hotfix offer", |j| j.sensors[0].state == SensorState::PendingCheckIn).await;
+
+    let mut off = 0u32;
+    while (off as usize) < hotfix_b.len() {
+        let before = c.gw.ows().ota_data.len();
+        c.gw.inject_ota_need(S, 1, off, 96);
+        for _ in 0..100 {
+            if c.gw.ows().ota_data.len() > before {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        off += 96;
+    }
+    c.gw.inject_ota_done(S, 0);
+    let done = wait(&c.firmware, "custom hotfix done", |j| !j.active()).await;
+    assert_eq!(done.sensors[0].state, SensorState::Done);
+    assert!(!c.firmware.history().is_empty());
+    assert_eq!(c.firmware.history()[0].target_version.as_deref(), Some("v0.2.9"));
+}
+
+#[tokio::test]
+async fn launchpad_sensor_identified_by_board_id_and_updated_via_local_artifact() {
+    use wyzesense2mqtt_rs::firmware::{DeviceOverride, PlanStatus};
+    use wyzesense2mqtt_rs::protocol::ows::{board_id_of, OwsVersion, SensorInfo};
+
+    let c = ctx("launchpad", true).await;
+    let lp_brd = board_id_of("LAUNCHXL-CC1310");
+    assert_eq!(lp_brd, 0x8A28_DA17);
+    let v028 = OwsVersion::new(0, 2, 8, 0).0;
+    let v029 = OwsVersion::new(0, 2, 9, 0).0;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+
+    {
+        let mut sm = c.sm.lock().unwrap();
+        let s = sm.get_sensors_mut().get_mut(S).unwrap();
+        // LaunchPad defaults to sensor type 0x0E (v2 contact); must still resolve via board_id!
+        s.sensor_type = wyzesense2mqtt_rs::protocol::telemetry::SensorType::from(0x0E);
+        s.ows_info = Some(SensorInfo {
+            mac: S.into(),
+            schema: 1,
+            slot: Some(0),
+            confirmed: true,
+            gw_ours: true,
+            ota_window: false,
+            sensor_type: 0x0E,
+            version_u32: v028,
+            board_id: lp_brd,
+            rssi: -40,
+            reported_at: now,
+        });
+    }
+
+    let art = c
+        .firmware
+        .register_local_artifact(
+            "launchpad-v0.2.9",
+            "sensor-launchpad",
+            None,
+            Some("LaunchPad test build".into()),
+            vec![
+                ("lp-slot-a.img".into(), slot_image(0, lp_brd, v029, 960)),
+                ("lp-slot-b.img".into(), slot_image(1, lp_brd, v029, 960)),
+            ],
+        )
+        .await
+        .unwrap();
+    assert_eq!(art.files[0].board.as_deref(), Some("launchxl_cc1310"));
+
+    c.firmware
+        .set_device_override(
+            S,
+            DeviceOverride {
+                local_artifact: Some("launchpad-v0.2.9".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    let plan = c.firmware.plan_for_sensor(S, Some(GW)).await.unwrap();
+    assert_eq!(plan.product, "sensor-launchpad");
+    assert_eq!(plan.status, PlanStatus::UpdateAvailable);
+    assert_eq!(plan.target_version.as_deref(), Some("v0.2.9"));
+}
+
+async fn ctx_fast(tag: &str, stall: Duration) -> Ctx {
+    ctx_ex(tag, true, Some(stall)).await
+}
+
+async fn wait_queue(
+    f: &Firmware,
+    what: &str,
+    cond: impl Fn(&wyzesense2mqtt_rs::firmware::PendingSensorOta) -> bool,
+) -> wyzesense2mqtt_rs::firmware::PendingSensorOta {
+    for _ in 0..200 {
+        if let Some(q) = f.pending_sensor_queue().into_iter().find(|i| i.mac == S) {
+            if cond(&q) {
+                return q;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("timed out waiting for {}: {:?}", what, f.pending_sensor_queue());
+}
+
+#[tokio::test]
+async fn battery_defer_enters_cooldown_with_mv_and_resumes_after_cooldown() {
+    let c = ctx_fast("bat_defer", Duration::from_secs(60)).await;
+    c.firmware.start_sensor_update(GW, vec![S.into()], "contact-v1").await.unwrap();
+    wait_queue(&c.firmware, "first offer", |q| q.state == SensorState::PendingCheckIn).await;
+
+    c.gw.inject_ota_need(S, 0, 0, 80);
+    wait_queue(&c.firmware, "updating", |q| q.state == SensorState::Updating).await;
+
+    // Sensor defers with status 5 (OTA_DEFERRED_BATTERY) and 1968 mV detail
+    c.gw.inject_ota_done_detail(S, 5, 1968);
+    let cd = wait_queue(&c.firmware, "cooling down", |q| q.state == SensorState::CoolingDown).await;
+    assert_eq!(cd.retry_count, 1);
+    assert_eq!(cd.last_outcome.as_deref(), Some("deferred_battery"));
+    assert_eq!(cd.last_detail_mv, Some(1968));
+    assert!(cd.message.as_deref().unwrap().contains("1.97 V"), "{:?}", cd.message);
+
+    // While cooling down, FLAG_OTA must be cleared so other waves aren't blocked
+    for _ in 0..40 {
+        if c.gw.ows().flags & ows::FLAG_OTA == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(c.gw.ows().flags & ows::FLAG_OTA, 0);
+
+    // After 1s cooldown, supervisor re-queues and re-stages the same target version
+    wait_queue(&c.firmware, "re-staged", |q| q.state == SensorState::PendingCheckIn).await;
+
+    // Sensor resumes at non-zero offset (e.g. 512 inside our 1256 B test image)
+    c.gw.inject_ota_need(S, 0, 512, 80);
+    let res = wait_queue(&c.firmware, "resumed updating", |q| q.state == SensorState::Updating).await;
+    assert_eq!(res.resumed_offset, Some(512));
+
+    c.gw.inject_ota_done(S, 0);
+    let done = wait_queue(&c.firmware, "done", |q| q.state == SensorState::Done).await;
+    assert_eq!(done.retry_count, 1);
+}
+
+#[tokio::test]
+async fn flash_failure_does_not_auto_retry_and_bad_crc_retries_once() {
+    // Status 4 (flash write failure): terminal Failed immediately, no cooldown
+    let c = ctx_fast("flash_fail", Duration::from_secs(60)).await;
+    c.firmware.start_sensor_update(GW, vec![S.into()], "contact-v1").await.unwrap();
+    wait_queue(&c.firmware, "offer", |q| q.state == SensorState::PendingCheckIn).await;
+    c.gw.inject_ota_done(S, 4);
+    let failed = wait_queue(&c.firmware, "flash failed", |q| q.state == SensorState::Failed).await;
+    assert_eq!(failed.retry_count, 0);
+    assert_eq!(failed.last_outcome.as_deref(), Some("flash_failed"));
+
+    // Status 1 (bad CRC): retried at most once
+    let c2 = ctx_fast("bad_crc", Duration::from_secs(60)).await;
+    c2.firmware.start_sensor_update(GW, vec![S.into()], "contact-v1").await.unwrap();
+    wait_queue(&c2.firmware, "offer 1", |q| q.state == SensorState::PendingCheckIn).await;
+    c2.gw.inject_ota_done(S, 1);
+    let cd = wait_queue(&c2.firmware, "crc cooldown", |q| q.state == SensorState::CoolingDown).await;
+    assert_eq!(cd.retry_count, 1);
+    assert!(cd.bad_crc_retried);
+    wait_queue(&c2.firmware, "offer 2", |q| q.state == SensorState::PendingCheckIn).await;
+    c2.gw.inject_ota_done(S, 1);
+    let f2 = wait_queue(&c2.firmware, "crc terminal fail", |q| q.state == SensorState::Failed).await;
+    assert_eq!(f2.retry_count, 1);
+}
+
+#[tokio::test]
+async fn mid_transfer_stall_triggers_cooldown_and_clears_flag_ota() {
+    let c = ctx_fast("stall", Duration::from_millis(300)).await;
+    c.firmware.start_sensor_update(GW, vec![S.into()], "contact-v1").await.unwrap();
+    wait_queue(&c.firmware, "offer", |q| q.state == SensorState::PendingCheckIn).await;
+
+    // Sensor requests one block then disappears (OTA_DONE lost)
+    c.gw.inject_ota_need(S, 0, 0, 80);
+    wait_queue(&c.firmware, "updating", |q| q.state == SensorState::Updating).await;
+
+    let cd = wait_queue(&c.firmware, "stalled -> cooling down", |q| q.state == SensorState::CoolingDown).await;
+    assert_eq!(cd.retry_count, 1);
+    assert_eq!(cd.last_outcome.as_deref(), Some("stalled"));
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(c.gw.ows().flags & ows::FLAG_OTA, 0);
+}
+
+#[tokio::test]
+async fn multi_sensor_wave_stages_all_without_dropping_offer_acks() {
+    // Regression for #90: multiple identical 53F1 [10, 00] replies in one wave must NOT be dropped by is_resend().
+    let c = ctx("multi_stage", true).await;
+    let macs = vec![S.to_string(), "777B42E0".to_string(), "777B42E1".to_string()];
+    c.firmware.start_sensor_update(GW, macs.clone(), "contact-v1").await.unwrap();
+    for m in &macs {
+        for _ in 0..200 {
+            if c.firmware
+                .pending_sensor_queue()
+                .iter()
+                .any(|q| &q.mac == m && q.state == SensorState::PendingCheckIn)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let item = c
+            .firmware
+            .pending_sensor_queue()
+            .into_iter()
+            .find(|q| &q.mac == m)
+            .expect("sensor in queue");
+        assert_eq!(
+            item.state,
+            SensorState::PendingCheckIn,
+            "sensor {} stuck in {:?} (53F1 [10, 00] dropped?)",
+            m,
+            item.state
+        );
+    }
+    assert_eq!(c.gw.ows().ota_offers.len(), 3);
+}
+
+#[tokio::test]
+async fn mid_wave_gateway_restart_re_stages_remaining_sensors() {
+    // Regression for #90: if the gateway restarts mid-wave and loses FLAG_OTA/RAM offers, run_wave() must
+    // exit cleanly and re-stage the remaining sensors automatically.
+    let c = ctx_fast("gw_restart", Duration::from_secs(60)).await;
+    c.firmware.start_sensor_update(GW, vec![S.into()], "contact-v1").await.unwrap();
+    wait_queue(&c.firmware, "initial stage", |q| q.state == SensorState::PendingCheckIn).await;
+    let offers_before = c.gw.ows().ota_offers.len();
+    assert_eq!(offers_before, 1);
+
+    // Simulate gateway rebooting and roaming restoring flags without FLAG_OTA (0x18 instead of 0x1C)
+    c.gw.ows().flags = ows::FLAG_ANNOUNCE | ows::FLAG_ROAM;
+    c.gw.ows().ota_offers.clear();
+    c.roaming.update_gateway_flags(GW, ows::FLAG_ANNOUNCE | ows::FLAG_ROAM);
+
+    // Worker must detect lost FLAG_OTA, re-enable FLAG_OTA, and re-stage the offer automatically
+    for _ in 0..120 {
+        let sim = c.gw.ows();
+        if (sim.flags & ows::FLAG_OTA != 0) && sim.ota_offers.contains(&S.to_string()) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let sim = c.gw.ows();
+    panic!(
+        "wave did not recover after gateway lost FLAG_OTA: flags={:08X} offers={:?} queue={:?}",
+        sim.flags,
+        sim.ota_offers,
+        c.firmware.pending_sensor_queue()
+    );
+}

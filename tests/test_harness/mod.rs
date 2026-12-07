@@ -132,7 +132,7 @@ impl TestHarness {
         tokio::spawn(async move {
             if let Err(e) = start_web_server(
                 engines_server, sm_server, broadcast_server, event_tx_server, port, None,
-                tokio::sync::mpsc::channel(1).0, dongle_config_path,
+                tokio::sync::mpsc::channel(1).0, None, None, dongle_config_path,
             ).await {
                 panic!("Web server failed: {}", e);
             }

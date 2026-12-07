@@ -78,6 +78,8 @@ pub struct WyzeSensor {
     /// event (NOT per reboot). Wraps at 0xFFFF (§6.6 correction #3).
     pub event_sequence: Option<u16>,
     pub sw_version: String,
+    /// OpenWyzeSense sensor identity/version info reported via `0x53F1` sub `0x24`.
+    pub ows_info: Option<crate::protocol::ows::SensorInfo>,
     pub is_online: bool,
     pub last_seen: u64,
 
@@ -86,6 +88,33 @@ pub struct WyzeSensor {
 
     // --- Dongle assignment ---
     pub dongle_mac: Option<String>, // Which dongle owns this sensor (None = unassociated)
+    /// How strongly each gateway heard it last, and when (unix seconds); not
+    /// persisted. Gateways sharing a network all hear a sensor.
+    pub heard: std::collections::HashMap<String, (i8, u64)>,
+}
+
+/// The gateway that heard a sensor best within the last 10 minutes before `now`.
+pub fn best_recent(heard: &std::collections::HashMap<String, (i8, u64)>, now: u64) -> Option<String> {
+    heard
+        .iter()
+        .filter(|(_, (_, at))| now.saturating_sub(*at) <= 600)
+        .max_by(|a, b| (a.1).0.cmp(&(b.1).0).then_with(|| b.0.cmp(a.0)))
+        .map(|(g, _)| g.clone())
+}
+
+/// The signal strength a report carries, if any.
+pub fn report_rssi(data: &TelemetryData) -> Option<i8> {
+    match data {
+        TelemetryData::Heartbeat { rssi, .. }
+        | TelemetryData::Alarm { rssi, .. }
+        | TelemetryData::AlarmData { rssi, .. }
+        | TelemetryData::Climate { rssi, .. }
+        | TelemetryData::Leak { rssi, .. }
+        | TelemetryData::Keypad { rssi, .. } => Some(*rssi),
+        TelemetryData::OwsInfo(info) => Some(info.rssi),
+        TelemetryData::OwsDebug(dbg) => Some(dbg.rssi),
+        _ => None,
+    }
 }
 
 // Helper to build standard Home Assistant discovery device metadata
@@ -236,6 +265,7 @@ impl WyzeSensor {
             die_temperature_c: None,
             event_sequence: None,
             sw_version: "unknown".to_string(),
+            ows_info: None,
             is_online: true,
             last_seen: SystemTime::now()
                 .duration_since(SystemTime::UNIX_EPOCH)
@@ -243,6 +273,7 @@ impl WyzeSensor {
                 .as_secs(),
             state,
             dongle_mac: None,
+            heard: Default::default(),
         }
     }
 
@@ -280,6 +311,11 @@ impl WyzeSensor {
             self.event_sequence = Some(seq);
         }
         self.rssi_dbm = cached.signal;
+        self.heard = cached.heard.iter().map(|(g, h)| (g.clone(), (h.rssi, h.at))).collect();
+        if let Some(info) = &cached.ows_info {
+            self.sw_version = format!("OWS {}", info.version_string());
+            self.ows_info = Some(info.clone());
+        }
         self.last_seen = cached.last_seen;
         self.state = cached.state.clone();
         self.is_online = now.saturating_sub(self.last_seen) <= self.timeout_sec;
@@ -318,6 +354,19 @@ impl WyzeSensor {
             TelemetryData::Keypad { battery, rssi, sequence, .. } =>
                 (Some(*battery), Some(*rssi), None, Some(*sequence as u16)),
             TelemetryData::Scanned { .. } => (Some(100), Some(0), None, None),
+            TelemetryData::OwsInfo(info) => {
+                self.sw_version = format!("OWS {}", info.version_string());
+                self.ows_info = Some(info.clone());
+                self.rssi_dbm = info.rssi;
+                (None, None, None, None)
+            }
+            TelemetryData::OwsDebug(dbg) => {
+                self.rssi_dbm = dbg.rssi;
+                if dbg.data.first() == Some(&0x01) && dbg.data.len() >= 13 {
+                    self.die_temperature_c = Some(dbg.data[11] as i8);
+                }
+                (None, None, None, None)
+            }
             _ => (None, None, None, None),
         };
 
@@ -392,6 +441,7 @@ impl WyzeSensor {
             // Common events handled by all sensor types (including Unknown that couldn't be upgraded)
             (_, TelemetryData::Heartbeat { .. } | TelemetryData::AlarmData { .. }
                | TelemetryData::Scanned { .. } | TelemetryData::Paired { .. }
+               | TelemetryData::OwsInfo(_) | TelemetryData::OwsDebug(_)
                | TelemetryData::Offline | TelemetryData::UnknownEvent(_)) => Ok(()),
             (state, other) => {
                 warn!("Sensor (MAC={}) with state {:?} received unexpected telemetry event: {:?}",
@@ -729,6 +779,9 @@ pub struct SensorManager {
     /// Invalid MACs already warned about, so a sensor reporting one every few
     /// minutes doesn't fill the log.
     warned_macs: std::collections::HashSet<String>,
+    /// Authoritative roaming owner per sensor MAC when managed by `Roaming`.
+    /// Prevents `best_recent` from overriding the roaming coordinator's owner.
+    roaming_owners: HashMap<String, String>,
 }
 
 /// Whether `mac` can name a sensor: 8 printable ASCII characters, as Wyze
@@ -746,7 +799,27 @@ impl SensorManager {
             config_path,
             state_path,
             warned_macs: Default::default(),
+            roaming_owners: Default::default(),
         }
+    }
+
+    /// Records that `gateway` heard `mac` at `rssi` (`at` in UNIX seconds), and
+    /// marks `owner` as the authoritative roaming owner for `mac`.
+    pub fn record_roaming_heard(&mut self, mac: &str, gateway: &str, rssi: Option<i8>, at: u64, owner: &str) {
+        self.roaming_owners.insert(mac.to_string(), owner.to_string());
+        if let (Some(rssi), Some(sensor)) = (rssi, self.sensors.get_mut(mac)) {
+            sensor.heard.insert(gateway.to_string(), (rssi, at));
+        }
+    }
+
+    /// Updates the authoritative roaming owner for `mac`.
+    pub fn set_roaming_owner(&mut self, mac: &str, owner: &str) {
+        self.roaming_owners.insert(mac.to_string(), owner.to_string());
+    }
+
+    /// Clears the roaming owner for `mac` when roaming no longer manages it.
+    pub fn clear_roaming_owner(&mut self, mac: &str) {
+        self.roaming_owners.remove(mac);
     }
 
     pub fn get_sensors(&self) -> &HashMap<String, WyzeSensor> {
@@ -987,6 +1060,12 @@ impl SensorManager {
                 event_sequence: sensor.event_sequence,
                 state: sensor.state.clone(),
                 dongle_mac: sensor.dongle_mac.clone(),
+                heard: sensor
+                    .heard
+                    .iter()
+                    .map(|(g, (rssi, at))| (g.clone(), crate::config::state::HeardBy { rssi: *rssi, at: *at }))
+                    .collect(),
+                ows_info: sensor.ows_info.clone(),
             });
         }
         system_state.save_to_yaml_atomic(&self.state_path)?;
@@ -1052,6 +1131,11 @@ impl SensorManager {
             custom_timeout = Some(sensor.timeout_sec);
         }
 
+        if let Some(prev) = self.sensors.get(&mac) {
+            sensor.heard = prev.heard.clone();
+            sensor.dongle_mac = prev.dongle_mac.clone();
+        }
+
         // 4. Update metadata in config (name + timeout only, no type)
         config.sensors.insert(mac.clone(), SensorMetadata {
             name,
@@ -1104,6 +1188,7 @@ impl SensorManager {
     pub fn delete_and_persist_sensor(&mut self, mac: &str) -> Result<(), Box<dyn std::error::Error>> {
         // 1. Remove from memory
         self.sensors.remove(mac);
+        self.roaming_owners.remove(mac);
 
         // 2. Remove from sensors.yaml
         if let Ok(mut config) = SensorsConfig::load_from_yaml(&self.config_path) {
@@ -1122,11 +1207,11 @@ impl SensorManager {
     pub fn dispatch_event(&mut self, event: &DongleEvent) -> bool {
         if !is_valid_mac(&event.mac) {
             if self.warned_macs.insert(event.mac.clone()) {
-                if event.mac.bytes().all(|b| b == 0) || event.mac == "00000000" {
+                if crate::protocol::ows::is_zero_mac(&event.mac) {
                     warn!(
                         "Ignoring reports from a sensor with an all-zero MAC{}: a v1 contact that lost its MAC (a stock \
-                         firmware bug, when its battery ran down). It can't be told apart from other such sensors; \
-                         take its battery out, or replace it.",
+                         firmware bug). With an OpenWyzeSense gateway, set `openwyzesense.fix_zero_mac: true` and the \
+                         gateway names it by the MAC it was paired with.",
                         event.dongle_mac.as_deref().map(|d| format!(" via {}", d)).unwrap_or_default()
                     );
                 } else {
@@ -1171,11 +1256,32 @@ impl SensorManager {
         }
 
         // Associate sensor with its source dongle (if the event carries dongle identity)
+        let roaming_owner = self.roaming_owners.get(&event.mac).cloned();
         if let Some(ref dmac) = event.dongle_mac {
             if let Some(sensor) = self.sensors.get_mut(&event.mac) {
-                if sensor.dongle_mac.as_ref() != Some(dmac) {
-                    info!("Associating sensor {} with dongle {}", event.mac, dmac);
-                    sensor.dongle_mac = Some(dmac.clone());
+                let at = event.timestamp.duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_secs();
+                let home = if let Some(owner) = roaming_owner {
+                    // Roaming already records `heard` per receiving gateway and
+                    // decides the owner; only populate `heard` here if the sensor
+                    // was just auto-discovered on a direct report.
+                    if event.overheard_short.is_none() && !sensor.heard.contains_key(dmac) {
+                        if let Some(rssi) = report_rssi(&event.data) {
+                            sensor.heard.insert(dmac.clone(), (rssi, at));
+                        }
+                    }
+                    owner
+                } else {
+                    if let Some(rssi) = report_rssi(&event.data) {
+                        sensor.heard.insert(dmac.clone(), (rssi, at));
+                    }
+                    // Gateways sharing a network each pass the report on: the sensor
+                    // belongs with the one that hears it best lately, not with
+                    // whichever copy came last.
+                    best_recent(&sensor.heard, at).unwrap_or_else(|| dmac.clone())
+                };
+                if sensor.dongle_mac.as_ref() != Some(&home) {
+                    info!("Associating sensor {} with dongle {}", event.mac, home);
+                    sensor.dongle_mac = Some(home);
                 }
             }
         }
@@ -1189,6 +1295,36 @@ impl SensorManager {
             }
         }
         if success {
+            if let TelemetryData::OwsDebug(ref dbg) = event.data {
+                if dbg.data.first() == Some(&0x01) && dbg.data.len() >= 13 {
+                    let idle_mv = u16::from_be_bytes([dbg.data[1], dbg.data[2]]);
+                    let tx_min_mv = u16::from_be_bytes([dbg.data[3], dbg.data[4]]);
+                    let tx_post_mv = u16::from_be_bytes([dbg.data[5], dbg.data[6]]);
+                    let flash_min_mv = u16::from_be_bytes([dbg.data[7], dbg.data[8]]);
+                    let tx_count = u16::from_be_bytes([dbg.data[9], dbg.data[10]]);
+                    let temp_c = dbg.data[11] as i8;
+                    let flags = dbg.data[12];
+                    let delta_mv = idle_mv as i32 - tx_min_mv as i32;
+                    let ts_s = event.timestamp.duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_secs();
+                    info!(
+                        "Battery debug {}: idle={}mV tx_min={}mV tx_post={}mV delta={}mV flash_min={}mV tx_count={} temp={}C flags=0x{:02x} rssi={}",
+                        dbg.mac, idle_mv, tx_min_mv, tx_post_mv, delta_mv, flash_min_mv, tx_count, temp_c, flags, dbg.rssi
+                    );
+                    let csv_path = std::path::Path::new(&self.state_path).with_file_name("bat-debug.csv");
+                    let needs_header = !csv_path.exists();
+                    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&csv_path) {
+                        use std::io::Write;
+                        if needs_header {
+                            let _ = writeln!(f, "ts_s,mac,idle_mv,tx_min_mv,tx_post_mv,delta_mv,flash_min_mv,tx_count,temp_c,flags,rssi");
+                        }
+                        let _ = writeln!(
+                            f,
+                            "{},{},{},{},{},{},{},{},{},0x{:02x},{}",
+                            ts_s, dbg.mac, idle_mv, tx_min_mv, tx_post_mv, delta_mv, flash_min_mv, tx_count, temp_c, flags, dbg.rssi
+                        );
+                    }
+                }
+            }
             let _ = self.save_state_to_disk();
         }
         success
@@ -1251,7 +1387,7 @@ mod tests {
             sensor_type: SensorType::Unknown(0),
             event_type: DongleEvent::EVENT_TYPE_ALARM,
             data: TelemetryData::Alarm { battery: 90, rssi: -40, state, die_temperature_c: 22, event_sequence: 0 },
-            dongle_mac: None,
+            dongle_mac: None, overheard_short: None,
         }
     }
 
@@ -1298,7 +1434,7 @@ mod tests {
             sensor_type: SensorType::Unknown(0),
             event_type: DongleEvent::EVENT_TYPE_CLIMATE,
             data: TelemetryData::Climate { battery: 95, rssi: -50, temperature: temp, humidity: hum, die_temperature_c: 22, event_sequence: 0 },
-            dongle_mac: None,
+            dongle_mac: None, overheard_short: None,
         }
     }
 
@@ -1309,7 +1445,7 @@ mod tests {
             sensor_type: SensorType::Unknown(0),
             event_type: DongleEvent::EVENT_TYPE_ALARM,
             data: TelemetryData::Leak { battery: 96, rssi: -60, state, probe_state, probe_available },
-            dongle_mac: None,
+            dongle_mac: None, overheard_short: None,
         }
     }
 
@@ -1320,7 +1456,7 @@ mod tests {
             sensor_type: SensorType::Unknown(0),
             event_type: DongleEvent::EVENT_TYPE_HEARTBEAT,
             data: TelemetryData::Heartbeat { battery: 90, rssi: -40, die_temperature_c: 22, event_sequence: 0 },
-            dongle_mac: None,
+            dongle_mac: None, overheard_short: None,
         }
     }
 
@@ -1440,6 +1576,29 @@ mod tests {
     }
 
     #[test]
+    fn rename_updates_memory_and_sensors_yaml() {
+        let dir = std::env::temp_dir().join(format!("wyze-rename-{}", std::process::id()));
+        let config_path = dir.join("sensors.yaml");
+        let state_path = dir.join("state.yaml");
+        let mut manager = SensorManager::new(
+            config_path.to_string_lossy().to_string(),
+            state_path.to_string_lossy().to_string(),
+        );
+        manager
+            .get_sensors_mut()
+            .insert("AABBCCDD".to_string(), make_sensor(SensorType::ContactV1));
+
+        manager.rename_sensor("AABBCCDD", "Front Door").unwrap();
+        assert_eq!(manager.get_sensors()["AABBCCDD"].friendly_name, "Front Door");
+
+        let config = SensorsConfig::load_from_yaml(&config_path).unwrap();
+        assert_eq!(config.sensors["AABBCCDD"].name, "Front Door");
+
+        assert!(manager.rename_sensor("NOPE0000", "x").is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn timed_out_sensor_loads_offline_and_stays_offline_on_discovery_event() {
         let dir = std::env::temp_dir().join(format!("wyze-offline-{}", std::process::id()));
         let config_path = dir.join("sensors.yaml");
@@ -1463,6 +1622,8 @@ mod tests {
                 event_sequence: Some(42),
                 state: SensorState::Leak { is_wet: false, probe_is_wet: None },
                 dongle_mac: Some("778B5F63".to_string()),
+                heard: Default::default(),
+                ows_info: None,
             },
         );
         state.sensors.insert(
@@ -1478,6 +1639,8 @@ mod tests {
                 event_sequence: None,
                 state: SensorState::Leak { is_wet: false, probe_is_wet: None },
                 dongle_mac: Some("778B5F63".to_string()),
+                heard: Default::default(),
+                ows_info: None,
             },
         );
         state.save_to_yaml_atomic(&state_path).unwrap();
@@ -1509,6 +1672,7 @@ mod tests {
             event_type: 0xFF,
             data: TelemetryData::UnknownEvent(Vec::new()),
             dongle_mac: None,
+            overheard_short: None,
         };
         assert!(manager.dispatch_event(&discovery_evt));
         assert!(
@@ -1516,29 +1680,6 @@ mod tests {
             "synthetic UnknownEvent must not mark a timed-out sensor online"
         );
 
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn rename_updates_memory_and_sensors_yaml() {
-        let dir = std::env::temp_dir().join(format!("wyze-rename-{}", std::process::id()));
-        let config_path = dir.join("sensors.yaml");
-        let state_path = dir.join("state.yaml");
-        let mut manager = SensorManager::new(
-            config_path.to_string_lossy().to_string(),
-            state_path.to_string_lossy().to_string(),
-        );
-        manager
-            .get_sensors_mut()
-            .insert("AABBCCDD".to_string(), make_sensor(SensorType::ContactV1));
-
-        manager.rename_sensor("AABBCCDD", "Front Door").unwrap();
-        assert_eq!(manager.get_sensors()["AABBCCDD"].friendly_name, "Front Door");
-
-        let config = SensorsConfig::load_from_yaml(&config_path).unwrap();
-        assert_eq!(config.sensors["AABBCCDD"].name, "Front Door");
-
-        assert!(manager.rename_sensor("NOPE0000", "x").is_err());
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1567,6 +1708,7 @@ mod tests {
             event_type: 0xA3,
             data: TelemetryData::Scanned { version: 25 },
             dongle_mac: Some("DONGLE_B".to_string()),
+            overheard_short: None,
         };
         assert!(!manager.dispatch_event(&scan_evt));
         assert_eq!(
@@ -1583,6 +1725,7 @@ mod tests {
             event_type: 0xFE,
             data: TelemetryData::Paired { version: 25 },
             dongle_mac: Some("DONGLE_B".to_string()),
+            overheard_short: None,
         };
         assert!(manager.dispatch_event(&paired_evt));
         let sensor = &manager.get_sensors()["SHARED01"];
@@ -1622,6 +1765,7 @@ mod tests {
                 event_sequence: 1,
             },
             dongle_mac: Some("DONGLE_A".to_string()),
+            overheard_short: None,
         };
         assert!(manager.dispatch_event(&evt));
         assert_eq!(manager.get_sensors()["77BD514D"].timeout_sec, 14400);

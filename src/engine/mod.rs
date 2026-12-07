@@ -1,4 +1,5 @@
 use crate::protocol::packet::{Packet, CommandType, PacketPayload, commands};
+use crate::protocol::ows;
 use crate::protocol::keypad::KeypadReply;
 use crate::protocol::sensor::SensorManager;
 use crate::protocol::telemetry::{DongleEvent, SensorType, TelemetryData};
@@ -25,9 +26,17 @@ type PeerContext = (
 /// Overall time allowed for `initialize_handshake`, Inquiry retries included.
 pub const HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
+/// How long a byte-identical async packet counts as the dongle's resend of
+/// one already received. The OpenWyzeSense gateway re-sends after 160 ms;
+/// distinct packets (sensor retries, new replies) differ or come later.
+pub const RESEND_WINDOW: std::time::Duration = std::time::Duration::from_millis(300);
+
 /// How many times the handshake sends the Inquiry before giving up. One lost
 /// packet on a serial line should not cost the whole handshake.
 const INQUIRY_ATTEMPTS: u32 = 3;
+
+/// How long an OpenWyzeSense command waits for its 0x53F1 reply.
+const OWS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
 type PendingRequests = Arc<Mutex<HashMap<u16, oneshot::Sender<Packet>>>>;
 
@@ -59,6 +68,14 @@ pub struct Engine {
     pub disconnect_notify: Arc<tokio::sync::Notify>,
     /// Shared dongle MAC for the reader loop to stamp onto DongleEvents.
     shared_dongle_mac: Arc<Mutex<Option<String>>>,
+    /// Where the reader loop passes OpenWyzeSense sensor-update packets
+    /// (0x53F1 subs 0x10, 0x11, 0x13), while a sensor update runs.
+    ota_listener: OtaListener,
+    /// When the dongle's radio chip last sent anything (an async `0x53xx`
+    /// packet: report, ACK, reply, even a resend). The USB chip of a Wyze
+    /// dongle answers the sync `0x43xx` commands on its own, so those prove
+    /// nothing about the radio chip.
+    last_radio_rx: Arc<Mutex<std::time::Instant>>,
     /// Sensor MACs currently stored in this dongle's NVRAM.
     paired_sensors: Arc<Mutex<HashSet<String>>>,
     /// Set once `get_sensor_list` has completed for this session.
@@ -68,6 +85,8 @@ pub struct Engine {
     peer_context: Arc<Mutex<Option<PeerContext>>>,
 }
 
+type OtaListener = Arc<Mutex<Option<mpsc::UnboundedSender<Packet>>>>;
+
 impl Engine {
     pub fn new(transport: GatewayTransport, event_tx: mpsc::Sender<DongleEvent>) -> Self {
         let pending_requests = Arc::new(Mutex::new(HashMap::new()));
@@ -76,32 +95,56 @@ impl Engine {
         let sensor_list_tx = Arc::new(Mutex::new(None));
         let is_scanning = Arc::new(AtomicBool::new(false));
         let disconnect_notify = Arc::new(tokio::sync::Notify::new());
+        let ota_listener: OtaListener = Arc::new(Mutex::new(None));
         let shared_dongle_mac = Arc::new(Mutex::new(None));
+        let last_radio_rx = Arc::new(Mutex::new(std::time::Instant::now()));
         let paired_sensors = Arc::new(Mutex::new(HashSet::new()));
         let sensor_list_loaded = Arc::new(AtomicBool::new(false));
         let peer_context = Arc::new(Mutex::new(None));
 
         Self {
-            transport: transport.clone(),
-            pending_requests: Arc::clone(&pending_requests),
-            cmd_lock: Arc::clone(&cmd_lock),
-            event_tx: event_tx.clone(),
+            transport,
+            pending_requests,
+            cmd_lock,
+            event_tx,
             dongle_mac: None,
             dongle_version: None,
             exit_tx: None,
-            auto_verify: Arc::clone(&auto_verify),
-            sensor_list_tx: Arc::clone(&sensor_list_tx),
-            is_scanning: Arc::clone(&is_scanning),
+            auto_verify,
+            sensor_list_tx,
+            is_scanning,
             transport_label: "local".to_string(),
             device_path: None,
             remote_addr: None,
             inquiry_timeout: std::time::Duration::from_secs(2),
-            disconnect_notify: Arc::clone(&disconnect_notify),
-            shared_dongle_mac: Arc::clone(&shared_dongle_mac),
+            disconnect_notify,
+            shared_dongle_mac,
+            ota_listener,
+            last_radio_rx,
             paired_sensors,
             sensor_list_loaded,
             peer_context,
         }
+    }
+
+    /// How long since the dongle's radio chip last sent anything.
+    pub fn radio_quiet_for(&self) -> std::time::Duration {
+        self.last_radio_rx.lock().unwrap().elapsed()
+    }
+
+    /// Whether a sensor update is using this gateway right now.
+    pub fn ota_active(&self) -> bool {
+        self.ota_listener.lock().unwrap().is_some()
+    }
+
+    /// Asks the radio chip for its version (0x5316), which stock and
+    /// OpenWyzeSense firmware both answer. True if it answered, or sent
+    /// anything else (an ACK, a report) while we waited.
+    pub async fn probe_radio(&mut self, timeout: std::time::Duration) -> bool {
+        let start = std::time::Instant::now();
+        let pkt = Packet::new_async((commands::CMD_GET_VERSION & 0xFF) as u8, vec![]);
+        let answered = self.do_command_with_timeout(pkt, commands::CMD_GET_VERSION + 1, timeout).await.is_ok();
+        answered || self.radio_quiet_for() < start.elapsed()
     }
 
     pub fn dongle_mac(&self) -> Option<&str> {
@@ -149,15 +192,19 @@ impl Engine {
         let (exit_tx, mut exit_rx) = oneshot::channel();
         self.exit_tx = Some(exit_tx);
 
-        // The auto-verify worker lives as long as the reader loop below, which
-        // holds the only sender: when the engine stops, it ends too (and drops
-        // its transport clone).
         let (auto_verify_tx, mut auto_verify_rx) = mpsc::channel::<(String, SensorType, u8)>(32);
         let mut engine_clone = self.clone();
         engine_clone.transport_label = "worker".to_string();
+
         tokio::spawn(async move {
             while let Some((mac, s_type, version)) = auto_verify_rx.recv().await {
                 if !engine_clone.auto_verify.load(Ordering::SeqCst) {
+                    continue;
+                }
+                // Only the gateway the user put into pairing mode pairs: gateways
+                // sharing a network identity also report the join.
+                if !engine_clone.is_scanning() {
+                    info!("Auto-Pairing: {} joined, but this gateway isn't pairing; ignored", mac);
                     continue;
                 }
                 info!("Auto-Pairing: Scanned sensor {} detected (type={:?}, version={}). Exchanging R1 token...", mac, s_type, version);
@@ -177,7 +224,7 @@ impl Engine {
                 info!("Auto-Pairing: Turning off scan mode...");
                 let _ = engine_clone.set_scan(false).await;
                 tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-                
+
                 // Step 3: Verify and bind sensor to NVRAM
                 info!("Auto-Pairing: Committing verification for sensor {} to NVRAM...", mac);
                 if let Err(e) = engine_clone.verify_sensor(&mac, s_type).await {
@@ -205,6 +252,7 @@ impl Engine {
                         event_type: 0xFE, // synthetic
                         data: TelemetryData::Paired { version },
                         dongle_mac,
+                        overheard_short: None,
                     };
                     let _ = engine_clone.event_tx.send(paired_evt).await;
                 }
@@ -216,6 +264,8 @@ impl Engine {
         let event_tx = self.event_tx.clone();
         let sensor_list_tx = Arc::clone(&self.sensor_list_tx);
         let shared_dongle_mac = Arc::clone(&self.shared_dongle_mac);
+        let ota_listener = Arc::clone(&self.ota_listener);
+        let last_radio_rx = Arc::clone(&self.last_radio_rx);
  
         // Duplicate self references for local callbacks
         let mut tx_transport = self.transport.clone();
@@ -225,6 +275,7 @@ impl Engine {
         tokio::spawn(async move {
             let mut buffer = Vec::new();
             let mut read_buf = [0u8; 1024];
+            let mut recent: std::collections::VecDeque<(Vec<u8>, std::time::Instant)> = Default::default();
 
             loop {
                 tokio::select! {
@@ -251,6 +302,13 @@ impl Engine {
                                     match Packet::parse(&buffer) {
                                         Ok((pkt, consumed)) => {
                                             buffer.drain(..consumed);
+                                            if pkt.cmd() >> 8 == 0x53 {
+                                                *last_radio_rx.lock().unwrap() = std::time::Instant::now();
+                                            }
+                                            if Self::is_resend(&mut recent, &pkt, &pending_requests) {
+                                                debug!("Dropping a resend of {} (already handled and ACKed)", pkt);
+                                                continue;
+                                            }
                                             Self::handle_packet(
                                                 pkt,
                                                 &pending_requests,
@@ -259,6 +317,7 @@ impl Engine {
                                                 &auto_verify_tx,
                                                 &sensor_list_tx,
                                                 &shared_dongle_mac,
+                                                &ota_listener,
                                             ).await;
                                         }
                                         Err(e) => {
@@ -294,6 +353,66 @@ impl Engine {
         self.exit_tx.take().unwrap()
     }
 
+    /// The pending-request key a packet completes, if any.
+    fn pending_key(pkt: &Packet) -> Option<u16> {
+        let cmd = match &pkt.payload {
+            PacketPayload::Ack(ack_cmd) => *ack_cmd,
+            _ => pkt.cmd(),
+        };
+        // OpenWyzeSense replies all share 0x53F1 and are told apart by sub-ID.
+        // Unsolicited notifications (overheard, sensor info/debug, gateway boot) complete nothing.
+        match (cmd, pkt.payload_bytes().and_then(|b| b.first())) {
+            (
+                ows::CMD_OWS_RESPONSE,
+                Some(&(ows::SUB_OVERHEARD | ows::SUB_SENSOR_INFO | ows::SUB_SENSOR_DEBUG | ows::SUB_GW_BOOT)),
+            ) => None,
+            (ows::CMD_OWS_RESPONSE, Some(&sub)) => Some(ows::response_key(sub)),
+            _ => Some(cmd),
+        }
+    }
+
+    /// Whether `pkt` is the dongle re-sending a reply it already sent, because
+    /// it hadn't seen our ACK yet: a byte-identical copy of a reply received in
+    /// the last [`RESEND_WINDOW`], with no request waiting for it. The first
+    /// copy was handled and ACKed. ACKing the copy too would be harmful: an
+    /// ACK names only the command, so the dongle takes the second ACK for its
+    /// next packet of that command (a newer reply) and stops re-sending it.
+    ///
+    /// Sensor reports are never dropped here: their copies are the sensor's
+    /// own retries, which roaming counts.
+    fn is_resend(
+        recent: &mut std::collections::VecDeque<(Vec<u8>, std::time::Instant)>,
+        pkt: &Packet,
+        pending: &PendingRequests,
+    ) -> bool {
+        if pkt.cmd_type != CommandType::Async || pkt.command_id == (commands::CMD_ASYNC_ACK & 0xFF) as u8 {
+            return false;
+        }
+        let Some(key) = Self::pending_key(pkt) else { return false };
+        if matches!(pkt.cmd(), commands::CMD_ALARM1 | commands::CMD_ALARM2) {
+            return false;
+        }
+        // Multiple OWS OTA offers/needs/dones in one wave produce identical 53F1 [10, 00] replies (#90).
+        if pkt.cmd() == ows::CMD_OWS_RESPONSE
+            && matches!(
+                pkt.payload_bytes().and_then(|b| b.first()),
+                Some(&(ows::SUB_OTA_OFFER | ows::SUB_OTA_NEED | ows::SUB_OTA_DONE))
+            )
+        {
+            return false;
+        }
+        let now = std::time::Instant::now();
+        while recent.front().is_some_and(|(_, t)| now.duration_since(*t) > RESEND_WINDOW) {
+            recent.pop_front();
+        }
+        let bytes = pkt.to_bytes();
+        if recent.iter().any(|(b, _)| *b == bytes) && !pending.lock().unwrap().contains_key(&key) {
+            return true;
+        }
+        recent.push_back((bytes, now));
+        false
+    }
+
     fn find_magic_prefix(buf: &[u8]) -> Option<usize> {
         for i in 0..buf.len().saturating_sub(1) {
             let val = ((buf[i] as u16) << 8) | (buf[i+1] as u16);
@@ -312,6 +431,7 @@ impl Engine {
         auto_verify_tx: &mpsc::Sender<(String, SensorType, u8)>,
         sensor_list_tx: &Arc<Mutex<Option<mpsc::Sender<String>>>>,
         shared_dongle_mac: &Arc<Mutex<Option<String>>>,
+        ota_listener: &OtaListener,
     ) {
         debug!("<=== Received packet: {}", pkt);
 
@@ -320,9 +440,16 @@ impl Engine {
             PacketPayload::Ack(ack_cmd) => *ack_cmd,
             _ => pkt.cmd(),
         };
-        {
+        if let Some(key) = Self::pending_key(&pkt) {
             let mut pending_map = pending.lock().unwrap();
-            if let Some(tx) = pending_map.remove(&pkt_cmd) {
+            if let Some(tx) = pending_map.remove(&key) {
+                let _ = tx.send(pkt.clone());
+            }
+        }
+        if pkt_cmd == ows::CMD_OWS_RESPONSE
+            && matches!(pkt.payload_bytes().and_then(|b| b.first()), Some(&(ows::SUB_OTA_OFFER | ows::SUB_OTA_NEED | ows::SUB_OTA_DONE)))
+        {
+            if let Some(tx) = ota_listener.lock().unwrap().as_ref() {
                 let _ = tx.send(pkt.clone());
             }
         }
@@ -376,6 +503,81 @@ impl Engine {
                             let _ = event_tx.send(evt).await;
                         }
                         Err(e) => warn!("Failed to parse alarm2 telemetry event: {}", e),
+                    }
+                }
+            }
+            ows::CMD_OWS_RESPONSE => {
+                // Unsolicited OpenWyzeSense gateway reports (overheard roaming traffic, sensor info/debug, gw boot).
+                if let Some(bytes) = pkt.payload_bytes() {
+                    match bytes.first().copied() {
+                        Some(ows::SUB_OVERHEARD) => {
+                            match ows::parse_overheard(bytes)
+                                .and_then(|(short, alarm)| Ok((short, DongleEvent::parse_alarm1(alarm).map_err(|e| e.to_string())?)))
+                            {
+                                Ok((short, mut evt)) => {
+                                    evt.dongle_mac = shared_dongle_mac.lock().unwrap().clone();
+                                    evt.overheard_short = Some(short);
+                                    let _ = event_tx.send(evt).await;
+                                }
+                                Err(e) => warn!("Failed to parse overheard report: {}", e),
+                            }
+                        }
+                        Some(ows::SUB_SENSOR_INFO) => match ows::parse_sensor_info(bytes) {
+                            Ok(info) => {
+                                let gw_mac = shared_dongle_mac.lock().unwrap().clone();
+                                info!(
+                                    "OWS sensor info (0x24) from {} via {}: {} slot={} confirmed={} board={} ({:08X}) rssi={}dBm",
+                                    info.mac,
+                                    gw_mac.as_deref().unwrap_or("unknown"),
+                                    info.version_string(),
+                                    info.slot_label(),
+                                    info.confirmed,
+                                    info.board_name().unwrap_or("unknown"),
+                                    info.board_id,
+                                    info.rssi,
+                                );
+                                let evt = DongleEvent {
+                                    mac: info.mac.clone(),
+                                    timestamp: SystemTime::now(),
+                                    sensor_type: SensorType::from(info.sensor_type),
+                                    event_type: 0xC4,
+                                    data: TelemetryData::OwsInfo(info),
+                                    dongle_mac: gw_mac,
+                                    overheard_short: None,
+                                };
+                                let _ = event_tx.send(evt).await;
+                            }
+                            Err(e) => warn!("Failed to parse OWS sensor info: {}", e),
+                        },
+                        Some(ows::SUB_SENSOR_DEBUG) => match ows::parse_sensor_debug(bytes) {
+                            Ok(dbg) => {
+                                let evt = DongleEvent {
+                                    mac: dbg.mac.clone(),
+                                    timestamp: SystemTime::now(),
+                                    sensor_type: SensorType::Unknown(0),
+                                    event_type: 0xC5,
+                                    data: TelemetryData::OwsDebug(dbg),
+                                    dongle_mac: shared_dongle_mac.lock().unwrap().clone(),
+                                    overheard_short: None,
+                                };
+                                let _ = event_tx.send(evt).await;
+                            }
+                            Err(e) => warn!("Failed to parse OWS sensor debug: {}", e),
+                        },
+                        Some(ows::SUB_GW_BOOT) => match ows::parse_gw_boot(bytes) {
+                            Ok((src, radio_ok)) => {
+                                let gw_mac = shared_dongle_mac.lock().unwrap().clone();
+                                warn!(
+                                    "Gateway {} booted/reset: source={} ({}), radio_ok={}",
+                                    gw_mac.as_deref().unwrap_or("unknown"),
+                                    src,
+                                    ows::reset_source_name(src),
+                                    radio_ok
+                                );
+                            }
+                            Err(e) => warn!("Failed to parse OWS gw boot: {}", e),
+                        },
+                        _ => {}
                     }
                 }
             }
@@ -707,6 +909,147 @@ impl Engine {
         Ok(sensors)
     }
 
+    // --- OpenWyzeSense extensions (0x53F0 / 0x53F1) ---
+
+    /// Sends `0x53F0 [sub, payload...]` and returns the `0x53F1` reply payload
+    /// (sub-ID included). A stock dongle never answers, so this times out.
+    pub async fn ows_command(&mut self, payload: Vec<u8>, timeout: std::time::Duration) -> Result<Vec<u8>> {
+        let sub = *payload.first().ok_or_else(|| Error::new(ErrorKind::InvalidInput, "empty 0x53F0 payload"))?;
+        let pkt = Packet::new_async((ows::CMD_OWS & 0xFF) as u8, payload);
+        let resp = self.do_command_with_timeout(pkt, ows::response_key(sub), timeout).await?;
+        match resp.payload {
+            PacketPayload::Bytes(bytes) => Ok(bytes),
+            PacketPayload::Ack(_) => Err(Error::new(ErrorKind::InvalidData, "0x53F1 reply without payload")),
+        }
+    }
+
+    /// Reads the gateway's feature flags. `None` means the gateway did not
+    /// answer in time: a stock dongle, which ignores 0x53F0.
+    pub async fn ows_probe(&mut self, timeout: std::time::Duration) -> Result<Option<ows::Flags>> {
+        match self.ows_command(vec![ows::SUB_FLAGS], timeout).await {
+            Ok(p) => ows::parse_flags(&p).map(Some).map_err(|e| Error::new(ErrorKind::InvalidData, e)),
+            Err(e) if e.kind() == ErrorKind::TimedOut => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Reads what the gateway says about its firmware.
+    pub async fn ows_build_info(&mut self) -> Result<ows::BuildInfo> {
+        let p0 = self.ows_command(vec![ows::SUB_BUILD_INFO, 0], OWS_TIMEOUT).await?;
+        let p1 = self.ows_command(vec![ows::SUB_BUILD_INFO, 1], OWS_TIMEOUT).await?;
+        // Older builds have no page 2.
+        let p2 = self.ows_command(vec![ows::SUB_BUILD_INFO, 2], OWS_TIMEOUT).await.ok();
+        ows::parse_build_info(&p0, &p1, p2.as_deref()).map_err(|e| Error::new(ErrorKind::InvalidData, e))
+    }
+
+    /// Sets the gateway's feature flags; returns what it reports back.
+    /// Receives the gateway's sensor-update packets until dropped or replaced.
+    pub fn subscribe_ota(&self) -> mpsc::UnboundedReceiver<Packet> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        *self.ota_listener.lock().unwrap() = Some(tx);
+        rx
+    }
+
+    /// Stops passing sensor-update packets on.
+    pub fn unsubscribe_ota(&self) {
+        self.ota_listener.lock().unwrap().take();
+    }
+
+    /// Writes a complete host packet as it is (e.g. built by `ows-host`).
+    pub async fn write_raw(&self, bytes: &[u8]) -> Result<()> {
+        let mut t = self.transport.clone();
+        t.write(bytes).await
+    }
+
+    pub async fn ows_set_flags(&mut self, flags: u32) -> Result<ows::Flags> {
+        let mut payload = vec![ows::SUB_FLAGS];
+        payload.extend_from_slice(&flags.to_be_bytes());
+        let p = self.ows_command(payload, OWS_TIMEOUT).await?;
+        ows::parse_flags(&p).map_err(|e| Error::new(ErrorKind::InvalidData, e))
+    }
+
+    /// Pushes (if `Some`) or queries (if `None`) the gateway's RAM-only secured-link
+    /// network key (`OWS_SUB_NET_KEY`, `0x07`). Returns whether the gateway holds a key.
+    pub async fn ows_net_key(&mut self, key: Option<[u8; 16]>) -> Result<bool> {
+        let p = self.ows_command(ows::build_net_key(key), OWS_TIMEOUT).await?;
+        ows::parse_net_key(&p).map_err(|e| Error::new(ErrorKind::InvalidData, e))
+    }
+
+    /// Asks the gateway to request an `APP_OWS_INFO` (`0xC4`) check-in from `mac`
+    /// (8 ASCII chars) on its next poll (`OWS_SUB_REQ_SENSOR_INFO`, `0x25`).
+    pub async fn ows_request_sensor_info(&mut self, mac: &str) -> Result<bool> {
+        let payload = ows::build_req_sensor_info(mac).map_err(|e| Error::new(ErrorKind::InvalidInput, e))?;
+        let p = self.ows_command(payload, OWS_TIMEOUT).await?;
+        let status = ows::parse_req_sensor_info(&p).map_err(|e| Error::new(ErrorKind::InvalidData, e))?;
+        info!(
+            "OWS request sensor info (0x25) for {} via {}: status=0x{:02X} ({})",
+            mac.to_ascii_uppercase(),
+            self.dongle_mac.as_deref().unwrap_or("unknown"),
+            status,
+            if status == ows::STATUS_OK { "queued" } else { "refused" }
+        );
+        Ok(status == ows::STATUS_OK)
+    }
+
+    /// Reads the network identity the gateway presents to sensors.
+    pub async fn ows_network(&mut self) -> Result<ows::NetworkIdentity> {
+        let p = self.ows_command(vec![ows::SUB_NETWORK], OWS_TIMEOUT).await?;
+        ows::parse_network(&p).map_err(|e| Error::new(ErrorKind::InvalidData, e))
+    }
+
+    /// Reads the gateway's whole sensor table (MAC, short address, type).
+    pub async fn ows_sensor_table(&mut self) -> Result<Vec<ows::NvSensor>> {
+        let mut table = Vec::new();
+        let mut index: u8 = 0;
+        loop {
+            // A late resend of the previous reply would carry the wrong index:
+            // ask again rather than take it.
+            let mut reply = None;
+            for _ in 0..2 {
+                let p = self.ows_command(ows::build_get_sensor(index), OWS_TIMEOUT).await?;
+                let parsed = ows::parse_get_sensor(&p).map_err(|e| Error::new(ErrorKind::InvalidData, e))?;
+                if parsed.1 == index {
+                    reply = Some(parsed);
+                    break;
+                }
+            }
+            let (count, _, entry) = reply
+                .ok_or_else(|| Error::new(ErrorKind::InvalidData, format!("sensor table index {} kept mismatching", index)))?;
+            match entry {
+                Some(s) => table.push(s),
+                None => break,
+            }
+            if table.len() >= count as usize || index == u8::MAX {
+                break;
+            }
+            index += 1;
+        }
+        Ok(table)
+    }
+
+    /// Adds a sensor to the gateway's table under a given short address (a
+    /// roaming handover: the sensor keeps its address and notices nothing).
+    pub async fn ows_add_sensor(&mut self, mac: &str, short: u16, sensor_type: u8) -> Result<()> {
+        let payload = ows::build_add_sensor(mac, short, sensor_type).map_err(|e| Error::new(ErrorKind::InvalidInput, e))?;
+        let p = self.ows_command(payload, OWS_TIMEOUT).await?;
+        match ows::parse_add_sensor(&p).map_err(|e| Error::new(ErrorKind::InvalidData, e))? {
+            ows::STATUS_OK => Ok(()),
+            status => Err(Error::new(ErrorKind::Other, format!("gateway refused to add {} at {:04X} (status {:02X})", mac, short, status))),
+        }
+    }
+
+    /// Sets the range the gateway hands new sensors' short addresses from.
+    pub async fn ows_set_addr_range(&mut self, first: u16, last: u16) -> Result<()> {
+        let p = self.ows_command(ows::build_addr_range(first, last), OWS_TIMEOUT).await?;
+        match ows::parse_addr_range(&p).map_err(|e| Error::new(ErrorKind::InvalidData, e))? {
+            (ows::STATUS_OK, f, l) if (f, l) == (first, last) => Ok(()),
+            (status, f, l) => Err(Error::new(
+                ErrorKind::Other,
+                format!("gateway refused address range {:04X}-{:04X} (status {:02X}, has {:04X}-{:04X})", first, last, status, f, l),
+            )),
+        }
+    }
+
     /// Requests chime/alarm execution on a device.
     pub async fn play_chime(&mut self, mac: &str) -> Result<()> {
         info!("Playing chime on: {}", mac);
@@ -753,6 +1096,8 @@ impl Clone for Engine {
             inquiry_timeout: self.inquiry_timeout,
             disconnect_notify: Arc::clone(&self.disconnect_notify),
             shared_dongle_mac: Arc::clone(&self.shared_dongle_mac),
+            ota_listener: Arc::clone(&self.ota_listener),
+            last_radio_rx: Arc::clone(&self.last_radio_rx),
             paired_sensors: Arc::clone(&self.paired_sensors),
             sensor_list_loaded: Arc::clone(&self.sensor_list_loaded),
             peer_context: Arc::clone(&self.peer_context),
@@ -1028,6 +1373,7 @@ mod tests {
             event_type: 0xA3,
             data: TelemetryData::Scanned { version: 25 },
             dongle_mac: Some("DONGLE_B".to_string()),
+            overheard_short: None,
         };
         manager.lock().unwrap().dispatch_event(&scan_evt);
         assert_eq!(

@@ -155,6 +155,10 @@ pub enum TelemetryData {
     /// Synthetic event emitted by the engine after a sensor has been successfully
     /// paired and committed to NVRAM. Triggers auto-discovery in SensorManager.
     Paired { version: u8 },
+    /// OpenWyzeSense sensor identity/version report (`0x53F1` sub `0x24`).
+    OwsInfo(crate::protocol::ows::SensorInfo),
+    /// OpenWyzeSense sensor debug uplink (`0x53F1` sub `0x26`, e.g. `OWS_BAT_DEBUG=1`).
+    OwsDebug(crate::protocol::ows::SensorDebug),
     Offline,
 }
 
@@ -168,6 +172,10 @@ pub struct DongleEvent {
     /// Which dongle generated this event (set by the engine's reader loop).
     /// Used to associate newly discovered sensors with the correct dongle.
     pub dongle_mac: Option<String>,
+    /// Set when the report was not the reporting gateway's own but one it
+    /// overheard (OpenWyzeSense roaming, `0x53F1` sub `0x20`): the sensor's
+    /// short address, which names it when the report carries a zero MAC.
+    pub overheard_short: Option<u16>,
 }
 
 impl DongleEvent {
@@ -182,6 +190,8 @@ impl DongleEvent {
     pub const EVENT_TYPE_EXTENDED_DATA: u8 = 0xD1;
     pub const EVENT_TYPE_EXTENDED_EVENT: u8 = 0xE1;
     pub const EVENT_TYPE_EXTENDED_STATUS: u8 = 0xE3;
+    pub const EVENT_TYPE_OWS_INFO: u8 = 0xC4;
+    pub const EVENT_TYPE_OWS_DEBUG: u8 = 0xC5;
 
     /// Parses a scan event from the payload of a NOTIFY_SENSOR_SCAN (0x5320) packet.
     pub fn parse_scan(payload: &[u8]) -> Result<Self, &'static str> {
@@ -203,7 +213,7 @@ impl DongleEvent {
             sensor_type,
             event_type,
             data: TelemetryData::Scanned { version },
-            dongle_mac: None,
+            dongle_mac: None, overheard_short: None,
         })
     }
 
@@ -333,7 +343,7 @@ impl DongleEvent {
             sensor_type,
             event_type,
             data,
-            dongle_mac: None,
+            dongle_mac: None, overheard_short: None,
         })
     }
 
@@ -375,6 +385,7 @@ impl DongleEvent {
                 event_type,
                 data: TelemetryData::Keypad { event: KeypadEvent::parse(subtype, data), rssi, battery, sequence },
                 dongle_mac: None,
+                overheard_short: None,
             });
         }
 
@@ -405,7 +416,7 @@ impl DongleEvent {
             sensor_type,
             event_type,
             data,
-            dongle_mac: None,
+            dongle_mac: None, overheard_short: None,
         })
     }
 }

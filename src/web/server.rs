@@ -44,6 +44,10 @@ pub struct WebState {
     /// Optional auth token required for WebSocket bridge connections.
     pub bridge_auth_token: Option<String>,
     pub bridge: BridgeSettings,
+    /// Roaming coordinator, when roaming is enabled.
+    pub roaming: Option<Arc<crate::roaming::Roaming>>,
+    /// OpenWyzeSense firmware install/update/restore for local USB dongles.
+    pub firmware: Option<Arc<crate::firmware::Firmware>>,
 }
 
 /// Timing for `/ws/bridge` connections.
@@ -139,6 +143,8 @@ pub async fn start_web_server(
     port: u16,
     bridge_auth_token: Option<String>,
     dongle_status_tx: tokio::sync::mpsc::Sender<DongleStatus>,
+    roaming: Option<Arc<crate::roaming::Roaming>>,
+    firmware: Option<Arc<crate::firmware::Firmware>>,
     dongle_config_path: String,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let dongle_names = DonglesConfig::load_from_yaml(&dongle_config_path).unwrap_or_default();
@@ -152,6 +158,8 @@ pub async fn start_web_server(
         dongle_status_tx,
         bridge_auth_token,
         bridge: BridgeSettings::default(),
+        roaming,
+        firmware,
     });
 
     let addr = SocketAddr::from(([0, 0, 0, 0], port));
@@ -183,6 +191,28 @@ fn router(shared_state: Arc<WebState>) -> Router {
         .route("/api/fix", post(fix_sensors))
         .route("/api/raw", post(send_raw_packet))
         .route("/api/events", get(sse_handler))
+        .route("/api/roaming", get(roaming_status))
+        .route("/api/firmware", get(firmware_status))
+        .route("/api/firmware/check", post(firmware_check))
+        .route("/api/firmware/plan", post(firmware_plan))
+        .route("/api/firmware/install", post(firmware_install))
+        .route("/api/firmware/confirm", post(firmware_confirm))
+        .route("/api/firmware/cancel", post(firmware_cancel))
+        .route("/api/firmware/restore", post(firmware_restore))
+        .route("/api/firmware/relay", post(firmware_relay))
+        .route("/api/firmware/sensors", post(firmware_sensors))
+        .route("/api/firmware/sensors/cancel", post(firmware_sensors_cancel))
+        .route("/api/firmware/sensors/:mac/refresh-info", post(firmware_sensor_refresh_info))
+        .route("/api/firmware/overrides", get(firmware_overrides_get))
+        .route("/api/firmware/overrides/device", post(firmware_overrides_set_device))
+        .route("/api/firmware/overrides/device/:mac", delete(firmware_overrides_delete_device))
+        .route("/api/firmware/overrides/rule", post(firmware_overrides_upsert_rule))
+        .route("/api/firmware/overrides/rule/:id", delete(firmware_overrides_delete_rule))
+        .route(
+            "/api/firmware/local",
+            post(firmware_local_upload).layer(axum::extract::DefaultBodyLimit::max(4 * 1024 * 1024)),
+        )
+        .route("/api/firmware/local/:id", delete(firmware_local_delete))
         .route("/ws/bridge", get(ws_bridge_handler))
         .layer(cors)
         .with_state(shared_state)
@@ -290,6 +320,11 @@ async fn handle_bridge_connection(
     state.engines.lock().await.insert(mac.clone(), engine);
     let _ = state.dongle_status_tx.try_send(DongleStatus { mac: mac.clone(), online: true, version });
     let _ = state.broadcast_tx.send(());
+    if let Some(r) = &state.roaming {
+        // In the background: the heartbeat below must start right away.
+        let (r, mac) = (Arc::clone(r), mac.clone());
+        tokio::spawn(async move { r.gateway_connected(&mac).await });
+    }
 
     // Wait for the transport to die (WebSocket close / broken pipe; the reader
     // loop fires disconnect_notify) or for the client to stop answering pings,
@@ -318,6 +353,10 @@ async fn handle_bridge_connection(
     if !still_ours {
         info!("Bridge dongle {} already re-registered by a newer connection", mac);
         return;
+    }
+
+    if let Some(r) = &state.roaming {
+        r.gateway_disconnected(&mac);
     }
 
     // Cleanup: unassign sensors from disconnected dongle
@@ -406,7 +445,7 @@ fn inject_discovery_events(
                 sensor_type: sensor.sensor_type,
                 event_type: 0xFF,
                 data: crate::protocol::telemetry::TelemetryData::UnknownEvent(Vec::new()),
-                dongle_mac: None,
+                dongle_mac: None, overheard_short: None,
             };
             let _ = event_tx.try_send(dummy);
         }
@@ -454,16 +493,29 @@ async fn get_dongle_state(
 async fn list_dongles(
     State(state): State<Arc<WebState>>,
 ) -> impl IntoResponse {
+    // Sensors sharing a short address with another (they can't roam; pair them again)
+    let conflicts = state.roaming.as_ref().map(|r| r.status_json()["address_conflicts"].clone()).unwrap_or_default();
+    let with_conflict = |mut j: serde_json::Value| {
+        if let Some(c) = j["mac"].as_str().and_then(|m| conflicts.get(m)).cloned() {
+            j["address_conflict"] = c;
+        }
+        j
+    };
     let engines = state.engines.lock().await;
+    // Roaming's view of each gateway, asked before the sensor manager is locked:
+    // roaming takes its own lock and then the sensors', so never the reverse.
+    let ows: std::collections::HashMap<String, Option<serde_json::Value>> = engines
+        .keys()
+        .map(|mac| (mac.clone(), state.roaming.as_ref().and_then(|r| r.gateway_json(mac))))
+        .collect();
     let manager = state.sensor_manager.lock().unwrap();
     let names = state.dongle_names.lock().unwrap();
 
     // Group sensors by dongle_mac from the single source of truth (SensorManager)
     let mut dongles: Vec<serde_json::Value> = engines.iter().map(|(mac, engine)| {
-        // Unsorted: the dashboard sorts the sensors of every gateway together.
         let sensors: Vec<serde_json::Value> = manager.get_sensors().values()
             .filter(|s| s.dongle_mac.as_deref() == Some(mac.as_str()))
-            .map(|s| sensor_info_to_json(s))
+            .map(|s| with_conflict(sensor_info_to_json(s)))
             .collect();
         let sensor_count = sensors.len();
 
@@ -477,6 +529,8 @@ async fn list_dongles(
             "remote_addr": engine.remote_addr,
             "sensors": sensors,
             "sensor_count": sensor_count,
+            // OpenWyzeSense firmware details, null for a stock dongle
+            "openwyzesense": ows.get(mac).cloned().flatten(),
         })
     }).collect();
     dongles.sort_by_key(|d| {
@@ -488,7 +542,7 @@ async fn list_dongles(
     // Unassociated or offline-gateway sensors: dongle_mac is None or points to a gateway not in `engines`
     let unassociated: Vec<serde_json::Value> = manager.get_sensors().values()
         .filter(|s| s.dongle_mac.as_deref().is_none_or(|m| !engines.contains_key(m)))
-        .map(|s| sensor_info_to_json(s))
+        .map(|s| with_conflict(sensor_info_to_json(s)))
         .collect();
 
     let dongle_names: std::collections::HashMap<String, String> = names
@@ -505,11 +559,36 @@ async fn list_dongles(
 }
 
 fn sensor_info_to_json(s: &crate::protocol::sensor::WyzeSensor) -> serde_json::Value {
+    let mut heard: Vec<serde_json::Value> = s
+        .heard
+        .iter()
+        .map(|(mac, (rssi, at))| serde_json::json!({ "mac": mac, "rssi": rssi, "at": at }))
+        .collect();
+    // Strongest first, so the dashboard can show the useful ones without sorting.
+    heard.sort_by_key(|h| std::cmp::Reverse(h["rssi"].as_i64().unwrap_or(i64::MIN)));
+
+    let ows_info = s.ows_info.as_ref().map(|info| {
+        serde_json::json!({
+            "version": info.version_string(),
+            "version_u32": info.version_u32,
+            "board": info.board_name(),
+            "board_display": info.board_display_name(),
+            "product": info.product_name(),
+            "board_id": format!("{:08X}", info.board_id),
+            "slot": info.slot_label(),
+            "confirmed": info.confirmed,
+            "gw_ours": info.gw_ours,
+            "ota_window": info.ota_window,
+            "reported_at": info.reported_at,
+        })
+    });
+
     serde_json::json!({
         "mac": s.mac,
         "name": s.friendly_name,
         "sensor_type": s.sensor_type.as_str(),
         "sw_version": s.sw_version,
+        "ows_info": ows_info,
         "last_seen": s.last_seen,
         "battery": s.battery_pct,
         "battery_raw": s.battery_raw,
@@ -518,6 +597,7 @@ fn sensor_info_to_json(s: &crate::protocol::sensor::WyzeSensor) -> serde_json::V
         "event_sequence": s.event_sequence,
         "state": s.state,
         "dongle_mac": s.dongle_mac,
+        "heard": heard,
         // Offline = not heard from within its timeout (see WyzeSensor::is_online).
         // Matches `online` in the MQTT state payload; derived live, not persisted.
         "online": s.is_online,
@@ -543,6 +623,8 @@ async fn list_sensors(
             event_sequence: sensor.event_sequence,
             state: sensor.state.clone(),
             dongle_mac: sensor.dongle_mac.clone(),
+            heard: Default::default(),
+            ows_info: sensor.ows_info.clone(),
         })
         .collect();
     sensors.sort_by(|a, b| {
@@ -569,6 +651,8 @@ async fn list_cached_sensors(
             event_sequence: sensor.event_sequence,
             state: sensor.state.clone(),
             dongle_mac: sensor.dongle_mac.clone(),
+            heard: Default::default(),
+            ows_info: sensor.ows_info.clone(),
         }
     }).collect();
     sensors.sort_by(|a, b| {
@@ -591,8 +675,13 @@ async fn unpair_sensor(
     for mut engine in engine_clones {
         let _ = engine.delete_sensor(&mac).await;
     }
-    let mut manager = state.sensor_manager.lock().unwrap();
-    let _ = manager.delete_and_persist_sensor(&mac);
+    {
+        let mut manager = state.sensor_manager.lock().unwrap();
+        let _ = manager.delete_and_persist_sensor(&mac);
+    }
+    if let Some(r) = &state.roaming {
+        r.remove_sensor(&mac);
+    }
     let _ = state.broadcast_tx.send(());
     (
         StatusCode::OK,
@@ -702,6 +791,14 @@ async fn toggle_scan(
             }
         }
     };
+    if let (true, Some(r)) = (payload.enable, &state.roaming) {
+        if let Err(e) = r.prepare_pairing(&dongle_mac).await {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({ "error": format!("Cannot pair on dongle {}: {}", dongle_mac, e) })),
+            ).into_response();
+        }
+    }
     match engine.set_scan(payload.enable).await {
         Ok(_) => {
             let _ = state.broadcast_tx.send(());
@@ -714,6 +811,373 @@ async fn toggle_scan(
                 .into_response()
         },
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+// --- GET /api/roaming ---
+async fn roaming_status(State(state): State<Arc<WebState>>) -> impl IntoResponse {
+    match &state.roaming {
+        Some(r) => (StatusCode::OK, Json(json!({ "enabled": true, "status": r.status_json() }))),
+        None => (StatusCode::OK, Json(json!({ "enabled": false }))),
+    }
+}
+
+// --- OpenWyzeSense firmware for local USB dongles ---
+
+#[derive(Deserialize)]
+struct FirmwareRequest {
+    dongle: String,
+    /// A relay's admin password, when it has one (never stored).
+    #[serde(default)]
+    password: Option<String>,
+    /// Plan hash returned by `POST /api/firmware/plan`, ensuring confirmed target matches.
+    #[serde(default)]
+    plan_hash: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct FirmwarePlanRequest {
+    /// `"dongle"`, `"relay"`, or `"sensors"`.
+    kind: String,
+    #[serde(default)]
+    mac: Option<String>,
+    #[serde(default)]
+    macs: Vec<String>,
+    #[serde(default)]
+    gateway: Option<String>,
+}
+
+fn firmware_result(r: Result<crate::firmware::Job, String>) -> (StatusCode, Json<serde_json::Value>) {
+    match r {
+        Ok(job) => (StatusCode::OK, Json(json!({ "job": job }))),
+        Err(e) => (StatusCode::CONFLICT, Json(json!({ "error": e }))),
+    }
+}
+
+fn firmware_unavailable() -> (StatusCode, Json<serde_json::Value>) {
+    (StatusCode::NOT_FOUND, Json(json!({ "error": "firmware updates are not available here" })))
+}
+
+// GET /api/firmware
+async fn firmware_status(State(state): State<Arc<WebState>>) -> impl IntoResponse {
+    match &state.firmware {
+        Some(f) => (StatusCode::OK, Json(f.status().await)),
+        None => (StatusCode::OK, Json(json!({ "release": crate::firmware::RELEASE_VERSION, "job": null, "dongles": {} }))),
+    }
+}
+
+// POST /api/firmware/check: trigger an immediate catalog refresh & optional pre-cache
+async fn firmware_check(State(state): State<Arc<WebState>>) -> impl IntoResponse {
+    match &state.firmware {
+        Some(f) => match f.sync_catalog().await {
+            Ok(catalog) => (StatusCode::OK, Json(json!({ "catalog": catalog }))),
+            Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({ "error": e }))),
+        },
+        None => firmware_unavailable(),
+    }
+}
+
+// POST /api/firmware/plan: resolve fresh pre-flight plan(s) for explicit confirmation dialog
+async fn firmware_plan(
+    State(state): State<Arc<WebState>>,
+    Json(req): Json<FirmwarePlanRequest>,
+) -> impl IntoResponse {
+    let Some(f) = &state.firmware else { return firmware_unavailable() };
+    match req.kind.as_str() {
+        "dongle" => {
+            let Some(mac) = req.mac else {
+                return (StatusCode::BAD_REQUEST, Json(json!({ "error": "mac is required" })));
+            };
+            match f.plan_for_dongle(&mac).await {
+                Ok(plan) => (StatusCode::OK, Json(json!({ "plans": [plan] }))),
+                Err(e) => (StatusCode::CONFLICT, Json(json!({ "error": e }))),
+            }
+        }
+        "relay" => {
+            let Some(mac) = req.mac else {
+                return (StatusCode::BAD_REQUEST, Json(json!({ "error": "mac is required" })));
+            };
+            match f.plan_for_relay(&mac).await {
+                Ok(plan) => (StatusCode::OK, Json(json!({ "plans": [plan] }))),
+                Err(e) => (StatusCode::CONFLICT, Json(json!({ "error": e }))),
+            }
+        }
+        "sensors" => {
+            let mut macs = req.macs;
+            if let Some(m) = req.mac {
+                if !macs.contains(&m) {
+                    macs.push(m);
+                }
+            }
+            if macs.is_empty() {
+                return (StatusCode::BAD_REQUEST, Json(json!({ "error": "choose at least one sensor" })));
+            }
+            let gw = req.gateway.as_deref();
+            let mut plans = Vec::new();
+            for m in &macs {
+                match f.plan_for_sensor(m, gw).await {
+                    Ok(p) => plans.push(p),
+                    Err(e) => return (StatusCode::CONFLICT, Json(json!({ "error": e }))),
+                }
+            }
+            (StatusCode::OK, Json(json!({ "plans": plans })))
+        }
+        other => (StatusCode::BAD_REQUEST, Json(json!({ "error": format!("unknown plan kind {:?}", other) }))),
+    }
+}
+
+// POST /api/firmware/install {dongle, plan_hash?}: download, back up, then wait for confirm
+async fn firmware_install(State(state): State<Arc<WebState>>, Json(req): Json<FirmwareRequest>) -> impl IntoResponse {
+    match &state.firmware {
+        Some(f) => firmware_result(f.start_install_confirmed(&req.dongle.to_uppercase(), req.plan_hash.as_deref()).await),
+        None => firmware_unavailable(),
+    }
+}
+
+// POST /api/firmware/confirm: flash the job in review
+async fn firmware_confirm(State(state): State<Arc<WebState>>) -> impl IntoResponse {
+    match &state.firmware {
+        Some(f) => firmware_result(f.confirm().await),
+        None => firmware_unavailable(),
+    }
+}
+
+// POST /api/firmware/cancel: drop the job in review
+async fn firmware_cancel(State(state): State<Arc<WebState>>) -> impl IntoResponse {
+    match &state.firmware {
+        Some(f) => match f.cancel() {
+            Ok(()) => (StatusCode::OK, Json(json!({ "job": f.job() }))),
+            Err(e) => (StatusCode::CONFLICT, Json(json!({ "error": e }))),
+        },
+        None => firmware_unavailable(),
+    }
+}
+
+// POST /api/firmware/restore {dongle}: stock firmware back from its backup
+async fn firmware_restore(State(state): State<Arc<WebState>>, Json(req): Json<FirmwareRequest>) -> impl IntoResponse {
+    match &state.firmware {
+        Some(f) => firmware_result(f.start_restore(&req.dongle.to_uppercase()).await),
+        None => firmware_unavailable(),
+    }
+}
+
+// POST /api/firmware/relay {dongle, password?, plan_hash?}: a bridged relay's own firmware
+async fn firmware_relay(State(state): State<Arc<WebState>>, Json(req): Json<FirmwareRequest>) -> impl IntoResponse {
+    match &state.firmware {
+        Some(f) => firmware_result(
+            f.start_relay_update_confirmed(&req.dongle.to_uppercase(), req.password, req.plan_hash.as_deref()).await,
+        ),
+        None => firmware_unavailable(),
+    }
+}
+
+#[derive(Deserialize)]
+struct SensorUpdateRequest {
+    #[serde(default)]
+    gateway: Option<String>,
+    sensors: Vec<String>,
+    #[serde(default)]
+    board: Option<String>,
+    #[serde(default)]
+    expected_plans: Option<std::collections::HashMap<String, String>>,
+    #[serde(default, alias = "confirm")]
+    confirmed: Option<bool>,
+}
+
+// POST /api/firmware/sensors: enqueue confirmed sensor OTA updates into persistent pending queue
+async fn firmware_sensors(State(state): State<Arc<WebState>>, Json(req): Json<SensorUpdateRequest>) -> impl IntoResponse {
+    let Some(f) = &state.firmware else { return firmware_unavailable() };
+    let gw_up = req.gateway.as_deref().map(|g| g.to_ascii_uppercase());
+    if req.confirmed == Some(false) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "explicit user confirmation (confirmed: true) is required to start sensor OTA" })),
+        );
+    }
+    if req.confirmed == Some(true) {
+        let expected = req.expected_plans.as_ref().map(|m| {
+            m.iter()
+                .map(|(k, v)| (k.to_ascii_uppercase(), v.clone()))
+                .collect::<std::collections::HashMap<String, String>>()
+        });
+        match f.enqueue_sensor_updates(req.sensors, gw_up.as_deref(), expected.as_ref()).await {
+            Ok(queued) => (StatusCode::OK, Json(json!({ "queued": queued, "sensor_job": f.sensor_job() }))),
+            Err(e) => (StatusCode::CONFLICT, Json(json!({ "error": e }))),
+        }
+    } else if let Some(board) = req.board {
+        let gw = gw_up.unwrap_or_default();
+        match f.start_sensor_update(&gw, req.sensors, &board).await {
+            Ok(job) => (StatusCode::OK, Json(json!({ "sensor_job": job }))),
+            Err(e) => (StatusCode::CONFLICT, Json(json!({ "error": e }))),
+        }
+    } else {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "explicit user confirmation (confirmed: true) is required to start sensor OTA" })),
+        )
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct SensorCancelRequest {
+    #[serde(default)]
+    mac: Option<String>,
+}
+
+// POST /api/firmware/sensors/cancel {mac?}
+async fn firmware_sensors_cancel(
+    State(state): State<Arc<WebState>>,
+    body: axum::body::Bytes,
+) -> impl IntoResponse {
+    let req: SensorCancelRequest = if body.iter().all(|b| b.is_ascii_whitespace()) {
+        SensorCancelRequest::default()
+    } else {
+        serde_json::from_slice(&body).unwrap_or_default()
+    };
+    match &state.firmware {
+        Some(f) => match f.cancel_pending_sensor(req.mac.as_deref()) {
+            Ok(()) => (StatusCode::OK, Json(json!({ "ok": true }))),
+            Err(e) => (StatusCode::CONFLICT, Json(json!({ "error": e }))),
+        },
+        None => firmware_unavailable(),
+    }
+}
+
+// POST /api/firmware/sensors/:mac/refresh-info: request OWS_SUB_REQ_SENSOR_INFO (0x25, 8-byte MAC)
+async fn firmware_sensor_refresh_info(
+    Path(mac): Path<String>,
+    State(state): State<Arc<WebState>>,
+) -> impl IntoResponse {
+    match &state.firmware {
+        Some(f) => match f.request_sensor_info(&mac).await {
+            Ok(queued) => (StatusCode::OK, Json(json!({ "ok": queued }))),
+            Err(e) => (StatusCode::CONFLICT, Json(json!({ "error": e }))),
+        },
+        None => firmware_unavailable(),
+    }
+}
+
+// GET /api/firmware/overrides
+async fn firmware_overrides_get(State(state): State<Arc<WebState>>) -> impl IntoResponse {
+    match &state.firmware {
+        Some(f) => (StatusCode::OK, Json(json!({ "overrides": f.overrides() }))),
+        None => firmware_unavailable(),
+    }
+}
+
+#[derive(Deserialize)]
+struct DeviceOverrideRequest {
+    mac: String,
+    #[serde(flatten)]
+    override_cfg: crate::firmware::DeviceOverride,
+}
+
+// POST /api/firmware/overrides/device
+async fn firmware_overrides_set_device(
+    State(state): State<Arc<WebState>>,
+    Json(req): Json<DeviceOverrideRequest>,
+) -> impl IntoResponse {
+    match &state.firmware {
+        Some(f) => match f.set_device_override(&req.mac, req.override_cfg) {
+            Ok(overrides) => (StatusCode::OK, Json(json!({ "overrides": overrides }))),
+            Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))),
+        },
+        None => firmware_unavailable(),
+    }
+}
+
+// DELETE /api/firmware/overrides/device/:mac
+async fn firmware_overrides_delete_device(
+    Path(mac): Path<String>,
+    State(state): State<Arc<WebState>>,
+) -> impl IntoResponse {
+    match &state.firmware {
+        Some(f) => match f.delete_device_override(&mac) {
+            Ok(overrides) => (StatusCode::OK, Json(json!({ "overrides": overrides }))),
+            Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))),
+        },
+        None => firmware_unavailable(),
+    }
+}
+
+// POST /api/firmware/overrides/rule
+async fn firmware_overrides_upsert_rule(
+    State(state): State<Arc<WebState>>,
+    Json(rule): Json<crate::firmware::CatalogRule>,
+) -> impl IntoResponse {
+    match &state.firmware {
+        Some(f) => match f.upsert_local_rule(rule) {
+            Ok(overrides) => (StatusCode::OK, Json(json!({ "overrides": overrides }))),
+            Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))),
+        },
+        None => firmware_unavailable(),
+    }
+}
+
+// DELETE /api/firmware/overrides/rule/:id
+async fn firmware_overrides_delete_rule(
+    Path(id): Path<String>,
+    State(state): State<Arc<WebState>>,
+) -> impl IntoResponse {
+    match &state.firmware {
+        Some(f) => match f.delete_local_rule(&id) {
+            Ok(overrides) => (StatusCode::OK, Json(json!({ "overrides": overrides }))),
+            Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))),
+        },
+        None => firmware_unavailable(),
+    }
+}
+
+#[derive(Deserialize)]
+struct LocalArtifactUploadFile {
+    filename: String,
+    data_b64: String,
+}
+
+#[derive(Deserialize)]
+struct LocalArtifactUploadRequest {
+    id: String,
+    product: String,
+    #[serde(default)]
+    version: Option<String>,
+    #[serde(default)]
+    note: Option<String>,
+    files: Vec<LocalArtifactUploadFile>,
+}
+
+// POST /api/firmware/local: upload & validate a custom/hotfix local firmware artifact
+async fn firmware_local_upload(
+    State(state): State<Arc<WebState>>,
+    Json(req): Json<LocalArtifactUploadRequest>,
+) -> impl IntoResponse {
+    let Some(f) = &state.firmware else { return firmware_unavailable() };
+    let mut decoded = Vec::with_capacity(req.files.len());
+    for file in req.files {
+        match crate::firmware::catalog::decode_base64(&file.data_b64) {
+            Ok(bytes) => decoded.push((file.filename, bytes)),
+            Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({ "error": format!("{}: {}", file.filename, e) }))),
+        }
+    }
+    match f
+        .register_local_artifact(&req.id, &req.product, req.version.as_deref(), req.note, decoded)
+        .await
+    {
+        Ok(artifact) => (StatusCode::OK, Json(json!({ "artifact": artifact }))),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))),
+    }
+}
+
+// DELETE /api/firmware/local/:id
+async fn firmware_local_delete(
+    Path(id): Path<String>,
+    State(state): State<Arc<WebState>>,
+) -> impl IntoResponse {
+    match &state.firmware {
+        Some(f) => match f.delete_local_artifact(&id).await {
+            Ok(()) => (StatusCode::OK, Json(json!({ "ok": true }))),
+            Err(e) => (StatusCode::NOT_FOUND, Json(json!({ "error": e }))),
+        },
+        None => firmware_unavailable(),
     }
 }
 
@@ -766,6 +1230,7 @@ async fn verify_scanned_sensor(
                 event_type: 0xFE,
                 data: crate::protocol::telemetry::TelemetryData::Paired { version: 0 },
                 dongle_mac: Some(payload.dongle_mac.clone()),
+                overheard_short: None,
             };
             let _ = state.event_tx.send(paired_evt).await;
             let _ = state.broadcast_tx.send(());
@@ -850,10 +1315,15 @@ async fn fix_sensors(
                 for mac in sensors {
                     let is_invalid = mac.chars().any(|c| !c.is_alphanumeric()) || invalid_ghosts.contains(&mac.as_str());
                     if is_invalid {
-                        if let Ok(_) = engine.delete_sensor(&mac).await {
+                        if engine.delete_sensor(&mac).await.is_ok() {
                             purged.push(mac.clone());
-                            let mut manager = state.sensor_manager.lock().unwrap();
-                            let _ = manager.delete_and_persist_sensor(&mac);
+                            {
+                                let mut manager = state.sensor_manager.lock().unwrap();
+                                let _ = manager.delete_and_persist_sensor(&mac);
+                            }
+                            if let Some(r) = &state.roaming {
+                                r.remove_sensor(&mac);
+                            }
                         }
                     }
                 }
@@ -900,10 +1370,11 @@ async fn send_raw_packet(
     // Attempt to parse the raw packet to identify what response packet ID we should wait for
     match Packet::parse(&payload.bytes) {
         Ok((pkt, _)) => {
-            let expected_response = match pkt.cmd() {
-                crate::protocol::packet::commands::CMD_GET_SENSOR_LIST
-                | crate::protocol::packet::commands::CMD_SEND_KEYPAD => pkt.cmd(),
-                cmd => cmd + 1,
+            let expected_response = match (pkt.cmd(), pkt.payload_bytes().and_then(|b| b.first())) {
+                (crate::protocol::ows::CMD_OWS, Some(&sub)) => crate::protocol::ows::response_key(sub),
+                (crate::protocol::packet::commands::CMD_GET_SENSOR_LIST, _)
+                | (crate::protocol::packet::commands::CMD_SEND_KEYPAD, _) => pkt.cmd(),
+                (cmd, _) => cmd + 1,
             };
             match engine.do_command(pkt, expected_response).await {
                 Ok(resp) => (
@@ -951,6 +1422,7 @@ const HTML_CONTENT: &str = concat!(r##"
         .modal-backdrop { position: fixed; inset: 0; background: rgba(0, 0, 0, .6); backdrop-filter: blur(4px); z-index: 100; display: none; align-items: center; justify-content: center; }
         .modal-backdrop.open { display: flex; }
         .modal-panel { background: #0f172a; border: 1px solid #1e293b; border-radius: 1rem; width: 90%; max-width: 460px; max-height: 85vh; overflow-y: auto; box-shadow: 0 25px 50px rgba(0, 0, 0, .5); }
+        .modal-panel.wide { max-width: 760px; }
         /* Touch: keep controls at least 40px tall on phones. */
         @media (max-width: 639px) {
             button { min-height: 40px; }
@@ -966,7 +1438,10 @@ const HTML_CONTENT: &str = concat!(r##"
                 <h1 class="text-lg sm:text-xl font-bold tracking-tight text-teal-400 truncate">Wyze Sense Bridge</h1>
                 <span class="hidden sm:inline text-xs text-slate-600 font-mono">v"##, env!("CARGO_PKG_VERSION"), r##"</span>
             </div>
-            <div class="flex items-center gap-3 shrink-0">
+            <div class="flex items-center gap-2 sm:gap-3 shrink-0">
+                <button id="updates-btn" onclick="openOtaManager('updates')" class="inline-flex items-center gap-1.5 bg-slate-800 hover:bg-slate-700 border border-slate-700 px-3 py-1.5 rounded-full text-xs font-semibold text-slate-300 transition">
+                    <span>⬆️</span><span id="updates-btn-text">OTA</span>
+                </button>
                 <div class="flex items-center space-x-2 bg-slate-800 px-3 py-1.5 rounded-full text-xs font-semibold text-slate-400" id="header-badge">
                     <span class="w-2 h-2 rounded-full bg-slate-600" id="status-dot"></span>
                     <span id="status-text">Connecting...</span>
@@ -1008,6 +1483,34 @@ const HTML_CONTENT: &str = concat!(r##"
         </div>
     </div>
 
+    <div id="ota-confirm-modal" class="modal-backdrop" style="z-index:60" onclick="if(event.target===this)closeOtaConfirm()">
+        <div class="modal-panel wide p-5">
+            <div class="flex items-center justify-between mb-2">
+                <h3 id="ota-confirm-title" class="font-bold text-base text-emerald-400">⬆️ Confirm Firmware Update</h3>
+                <button onclick="closeOtaConfirm()" class="text-slate-500 hover:text-slate-300 text-xl leading-none px-2">✕</button>
+            </div>
+            <div id="ota-confirm-body" class="text-xs text-slate-300 space-y-3"></div>
+            <div id="ota-confirm-actions" class="flex flex-wrap justify-end gap-2 mt-5"></div>
+        </div>
+    </div>
+
+    <div id="ota-manager-modal" class="modal-backdrop" onclick="if(event.target===this)closeOtaManager()">
+        <div class="modal-panel wide p-5">
+            <div class="flex items-center justify-between gap-2 mb-3">
+                <div>
+                    <h3 class="font-bold text-base text-teal-400">⬆️ Firmware &amp; OTA Manager</h3>
+                    <div id="ota-manager-sub" class="text-[11px] text-slate-500 mt-0.5"></div>
+                </div>
+                <div class="flex items-center gap-2 shrink-0">
+                    <button onclick="fwCheckCatalog()" class="py-1.5 px-3 bg-slate-800 hover:bg-slate-700 text-teal-300 text-xs font-semibold rounded-lg border border-slate-700 transition">↻ Check updates</button>
+                    <button onclick="closeOtaManager()" class="text-slate-500 hover:text-slate-300 text-xl leading-none px-2">✕</button>
+                </div>
+            </div>
+            <div class="flex flex-wrap gap-1.5 border-b border-slate-800 pb-3 mb-4 text-xs" id="ota-manager-tabs"></div>
+            <div id="ota-manager-body" class="space-y-4"></div>
+        </div>
+    </div>
+
     <div id="pair-confirm-modal" class="modal-backdrop" onclick="if(event.target===this)closePairConfirm()">
         <div class="modal-panel p-5">
             <div class="flex items-center justify-between mb-1">
@@ -1025,11 +1528,19 @@ const HTML_CONTENT: &str = concat!(r##"
     <script>
         const API = "";
         let donglesData = { dongles: [], unassociated_sensors: [] };
+        let fwData = { release: null, catalog: null, overrides: { devices: {}, rules: [] }, plans: { dongles: {}, relays: {}, sensors: {} }, summary: {}, job: null, sensor_job: null, sensor_queue: [], history: [], dongles: {} };
+        let roamingData = { enabled: false };
+        let fwDismissed = null;
+        let sensorDismissed = new Set();
+        let otaManagerTab = "updates";
+        let otaSelectedSensors = new Set();
+        let otaConfirmCtx = null;
         let scanState = {};
         let openSensors = new Set();
         let openDongles = new Set();
         let gatewaysFolderOpen = false;
         let sensorsFolderOpen = true;
+        let heardExpanded = new Set();
         let hexLogs = {};
         let renameTarget = null;
         let pendingRender = false;
@@ -1171,6 +1682,180 @@ const HTML_CONTENT: &str = concat!(r##"
                 <div class="mt-0.5 text-xs text-slate-300 break-words">${value}${sub ? `<span class="text-slate-600"> · ${sub}</span>` : ''}</div>
             </div>`;
         }
+        function conflictText(c) {
+            const gw = dongleName(c.gateway);
+            return c.held_by
+                ? `It uses short address ${c.short}, which ${sensorName(c.held_by)} holds on ${gw}`
+                : `Gateway ${gw} answers it without holding it in its table`;
+        }
+
+        // ===== OTA / firmware state =====
+        function fwBusy() {
+            return !!(fwData.job && ["download","backup","review","flash","replug","restart"].includes(fwData.job.step));
+        }
+        function sensorPlan(mac) {
+            return fwData.plans?.sensors?.[mac] || null;
+        }
+        function sensorQueueItem(mac) {
+            const list = fwData.sensor_queue || [];
+            const item = [...list].reverse().find(q => q.mac === mac);
+            if (!item || sensorDismissed.has(item.id)) return null;
+            return item;
+        }
+        function sensorOtaSection(s, d) {
+            const emac = esc(s.mac);
+            const q = sensorQueueItem(s.mac);
+            if (q) {
+                const active = ["queued", "pending_check_in", "updating", "cooling_down"].includes(q.state);
+                const verifying = q.state === "verifying";
+                const pct = q.total ? Math.floor(q.done * 100 / q.total) : null;
+                const barPct = ["done", "verified", "verifying"].includes(q.state) ? 100 : (pct ?? 0);
+                const label = {
+                    queued: "Queued (waiting for wave slot)",
+                    pending_check_in: q.legacy_button_hint
+                        ? "Staged — legacy firmware: short-press button (< 1 s) once to start"
+                        : "Staged — will start on next sensor check-in (or short-press button to start now)",
+                    updating: q.resumed_offset ? `Resuming firmware transfer (from ${Math.floor(q.resumed_offset / 1024)} KB)` : "Transferring firmware",
+                    cooling_down: `Cooling down (retry ${q.retry_count || 1}/4)`,
+                    verifying: "Rebooting into new slot — waiting for confirmation…",
+                    done: "Transfer completed",
+                    verified: "Verified",
+                    rolled_back: "Rolled back to previous firmware",
+                    refused: "Turned down by sensor",
+                    failed: "Failed",
+                    timed_out: "Timed out waiting for check-in",
+                    stopped: "Cancelled",
+                };
+                const color = {
+                    pending_check_in: "text-teal-300 font-semibold",
+                    updating: "text-emerald-300 font-semibold",
+                    cooling_down: "text-amber-300 font-semibold",
+                    verifying: "text-sky-300 font-semibold",
+                    done: "text-emerald-400",
+                    verified: "text-emerald-400 font-semibold",
+                    rolled_back: "text-rose-400 font-semibold",
+                    refused: "text-amber-400",
+                    failed: "text-rose-400",
+                    timed_out: "text-amber-400",
+                    stopped: "text-slate-400",
+                };
+                const statusText = `${label[q.state] || esc(q.state)}${q.state === "updating" && pct !== null ? ` ${pct}%` : ""}${q.message ? ` — ${esc(q.message)}` : ""}`;
+                const showBar = active || verifying || q.state === "done" || q.state === "verified";
+                const bar = showBar
+                    ? `<div class="w-full bg-slate-800 rounded-full h-1.5 mt-2"><div class="${q.state === "verifying" ? "bg-sky-500 animate-pulse" : "bg-emerald-500"} h-1.5 rounded-full transition-all" style="width:${barPct}%"></div></div>`
+                    : "";
+                const btn = active
+                    ? `<button onclick="fwCancelSensor('${emac}')" class="shrink-0 py-1.5 px-3 bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold rounded-lg border border-slate-700 transition">Cancel</button>`
+                    : (!verifying ? `<button onclick="sensorDismissed.add(${q.id});render()" class="shrink-0 py-1.5 px-3 bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold rounded-lg border border-slate-700 transition">Dismiss</button>` : "");
+                return `<div data-sensor-ota="${emac}" class="mt-3 rounded-xl border border-emerald-900/60 bg-emerald-950/20 px-3 py-2.5">
+                    <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+                        <div class="text-xs min-w-0">
+                            <div class="font-semibold text-emerald-400">📶 ${esc(q.board)} → ${esc(q.target_version)} · gateway ${esc(dongleName(q.gateway))} <span class="text-slate-500 font-normal">(${esc(q.rule_source)})</span></div>
+                            <div class="mt-0.5 break-words ${color[q.state] || "text-slate-300"}">${statusText}</div>
+                        </div>
+                        ${btn}
+                    </div>
+                    ${bar}
+                </div>`;
+            }
+            const plan = sensorPlan(s.mac);
+            if (!plan) return "";
+            const gwMac = d?.mac || s.dongle_mac || "";
+            if (plan.status === "update_available") {
+                return `<div data-sensor-ota="${emac}" class="mt-3 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 rounded-xl border border-emerald-900/60 bg-emerald-950/20 px-3 py-2.5">
+                    <div class="text-xs min-w-0">
+                        <div class="font-semibold text-emerald-400">⬆️ OpenWyzeSense ${esc(plan.target_version)} available</div>
+                        <div class="text-slate-400 mt-0.5">Current ${esc(plan.current_version || s.sw_version || "unknown")} · ${esc(plan.rule_source)}${plan.reason ? ` · ${esc(plan.reason)}` : ""}</div>
+                    </div>
+                    <div class="flex items-center gap-2 shrink-0">
+                        <button onclick="openOtaManager('overrides', '${emac}')" class="py-2 px-3 bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold rounded-lg border border-slate-700 transition">Override</button>
+                        <button onclick="openOtaConfirm('sensors', {macs:['${emac}'], gateway:'${esc(gwMac)}'})" class="ota-btn-${emac} py-2 px-4 bg-emerald-700 hover:bg-emerald-600 text-white text-xs font-semibold rounded-lg transition">⬆️ Update…</button>
+                    </div>
+                </div>`;
+            }
+            if (plan.status === "blocked") {
+                return `<div data-sensor-ota="${emac}" class="mt-3 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 rounded-xl border border-amber-900/50 bg-amber-950/20 px-3 py-2.5 text-xs">
+                    <div class="min-w-0">
+                        <div class="font-semibold text-amber-400">⚠️ OTA blocked (${esc(plan.rule_source)})</div>
+                        <div class="text-amber-200/80 mt-0.5">${(plan.blockers || []).map(esc).join(" · ")}</div>
+                    </div>
+                    <button onclick="openOtaManager('overrides', '${emac}')" class="shrink-0 py-1.5 px-3 bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold rounded-lg border border-slate-700 transition">Override</button>
+                </div>`;
+            }
+            if (plan.status === "held") {
+                return `<div data-sensor-ota="${emac}" class="mt-3 flex items-center justify-between gap-2 rounded-xl border border-slate-800 bg-slate-900/40 px-3 py-2 text-xs">
+                    <span class="text-slate-400">⏸️ OTA held by override${plan.reason ? `: ${esc(plan.reason)}` : ""}</span>
+                    <button onclick="openOtaManager('overrides', '${emac}')" class="shrink-0 py-1 px-2.5 bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold rounded-lg border border-slate-700 transition">Manage</button>
+                </div>`;
+            }
+            if (plan.status === "legacy_manual") {
+                return `<details class="mt-3 rounded-xl border border-slate-800/80 bg-slate-900/30 px-3 py-2 text-xs">
+                    <summary class="cursor-pointer text-slate-500 hover:text-slate-300 select-none">Legacy pre-v0.2.8 OpenWyzeSense sensor? Manual OTA / Override…</summary>
+                    <div class="mt-2 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 text-slate-400">
+                        <div>No OpenWyzeSense version info received yet (stock sensors ignore OTA). If this sensor already runs legacy OWS firmware, you can offer ${esc(plan.target_version || "latest")} manually.</div>
+                        <div class="flex items-center gap-2 shrink-0">
+                            <button onclick="openOtaManager('overrides', '${emac}')" class="py-1.5 px-3 bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold rounded-lg border border-slate-700 transition">Override</button>
+                            <button onclick="openOtaConfirm('sensors', {macs:['${emac}'], gateway:'${esc(gwMac)}'})" class="py-1.5 px-3 bg-emerald-800 hover:bg-emerald-700 text-white text-xs font-semibold rounded-lg transition">Offer ${esc(plan.target_version || "")}…</button>
+                        </div>
+                    </div>
+                </details>`;
+            }
+            if (plan.status === "up_to_date") {
+                return `<div class="mt-3 flex items-center justify-between gap-2 rounded-xl border border-slate-800/70 bg-slate-900/30 px-3 py-2 text-xs">
+                    <span class="text-slate-400">✓ Firmware up to date (${esc(plan.current_version || s.sw_version)}) · ${esc(plan.rule_source)}</span>
+                    <button onclick="openOtaManager('overrides', '${emac}')" class="shrink-0 py-1 px-2.5 bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold rounded-lg border border-slate-700 transition">Override</button>
+                </div>`;
+            }
+            return "";
+        }
+
+        // ===== Heard-by gateways =====
+        function heardBlock(s) {
+            if (!roamingData.enabled) return '';
+            const rows = [...(s.heard || [])].sort((a, b) => b.rssi - a.rssi);
+            if (!rows.length) return '';
+            const n = rows.length;
+            const best = rows[0].rssi;
+            const open = heardExpanded.has(s.mac);
+            const emac = esc(s.mac);
+            const visible = open ? rows : rows.slice(0, 3);
+            const items = rows.map((h, i) => {
+                const hidden = !open && i >= 3;
+                const owner = s.dongle_mac === h.mac;
+                const cls = sigText(h.rssi).cls;
+                const hName = dongleName(h.mac);
+                const hNamed = hName && hName !== h.mac;
+                return `<div data-heard-extra="${emac}" class="${hidden ? 'hidden ' : ''}flex items-center justify-between gap-2 rounded-lg border ${owner ? 'border-teal-800/60 bg-teal-950/20' : 'border-slate-800 bg-slate-900/40'} px-3 py-1.5 text-xs">
+                    <div class="flex items-center gap-2 min-w-0">
+                        <span class="w-1.5 h-1.5 rounded-full ${owner ? 'bg-teal-400' : 'bg-slate-600'} shrink-0"></span>
+                        <span class="${hNamed ? 'font-semibold text-slate-200' : 'font-mono text-slate-300'} truncate" title="${esc(h.mac)}">${esc(hName)}</span>
+                        ${owner ? '<span class="tag border border-teal-900 bg-teal-950/30 text-teal-400">owner</span>' : (h.rssi === best ? '<span class="tag border border-emerald-900 bg-emerald-950/20 text-emerald-400">best</span>' : '')}
+                    </div>
+                    <div class="flex items-center gap-2 shrink-0">
+                        ${signalInline(h.rssi)}
+                        <span class="text-slate-600">${relSeen(h.at)}</span>
+                    </div>
+                </div>`;
+            }).join('');
+            return `<div class="mt-4">
+                <div class="flex items-center gap-2 mb-1.5 flex-wrap">
+                    <div class="text-[10px] uppercase tracking-wide text-slate-600">Heard by ${n} gateway${n !== 1 ? 's' : ''}</div>
+                    <span class="tag border border-teal-900 bg-teal-950/20 text-teal-400">roaming${n > 1 ? ` · best ${best} dBm` : ''}</span>
+                </div>
+                <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-1.5">${items}</div>
+                ${n > 3 ? `<button type="button" data-heard-btn="${emac}" data-total="${n}" onclick="toggleHeardList('${emac}', this)" class="mt-2 text-[11px] font-semibold text-teal-400 hover:text-teal-300 px-1">${open ? 'Show less' : `Show all ${n}`}</button>` : ''}
+            </div>`;
+        }
+        function toggleHeardList(mac, btn) {
+            const extras = document.querySelectorAll(`[data-heard-extra="${CSS.escape(mac)}"]`);
+            const hidden = [...extras].some(el => el.classList.contains('hidden'));
+            extras.forEach(el => el.classList.toggle('hidden', !hidden));
+            const total = btn ? btn.dataset.total : "";
+            document.querySelectorAll(`[data-heard-btn="${CSS.escape(mac)}"]`).forEach(b => {
+                b.textContent = hidden ? "Show less" : `Show all ${b.dataset.total || total}`;
+            });
+            if (hidden) heardExpanded.add(mac); else heardExpanded.delete(mac);
+        }
 
         // ===== Sensor detail =====
         function detailCard(s, d) {
@@ -1182,6 +1867,7 @@ const HTML_CONTENT: &str = concat!(r##"
                 : "—";
             const gatewaySub = gatewayNamed ? `<span class="font-mono">${esc(gatewayMac)}</span>` : null;
             const volts = s.battery_raw != null ? (s.battery_raw / 32).toFixed(2) + " V" : null;
+            const conflict = s.address_conflict;
             const emac = esc(s.mac);
             return `<div class="rounded-xl border border-slate-800 bg-slate-950/70 p-3 sm:p-4">
                 <div class="flex items-center justify-between gap-2 mb-3">
@@ -1196,7 +1882,13 @@ const HTML_CONTENT: &str = concat!(r##"
                 </div>
                 <div class="grid grid-cols-2 sm:grid-cols-4 gap-x-4 gap-y-3">
                     ${detailCell("Sensor type", esc(typeLabel(s.sensor_type)))}
-                    ${detailCell("Firmware", esc(s.sw_version || "Unknown"))}
+                    ${detailCell(
+                        "Firmware",
+                        s.ows_info
+                            ? `${esc(s.sw_version)} <button onclick="fwRefreshSensorInfo('${emac}')" title="Request version check-in on next poll" class="ml-1 text-teal-400 hover:text-teal-300">↻</button>`
+                            : esc(s.sw_version || "Unknown"),
+                        s.ows_info ? `Slot ${esc(s.ows_info.slot)} · ${s.ows_info.confirmed ? "confirmed" : "probation"}${s.ows_info.board ? ` · ${esc(s.ows_info.board)}` : ""}` : null
+                    )}
                     ${detailCell("MAC", `<span class="font-mono">${emac}</span>`)}
                     ${detailCell("Gateway", gatewayValue, gatewaySub)}
                     ${detailCell("Status", isOffline(s) ? `<span class="text-rose-400 font-bold text-xs" title="${esc(offlineReason(s))}">● Offline</span>` : `<span class="text-emerald-400 font-bold text-xs">● Online</span>`)}
@@ -1207,9 +1899,36 @@ const HTML_CONTENT: &str = concat!(r##"
                     ${detailCell("Event sequence", s.event_sequence == null ? "—" : `#${esc(s.event_sequence)}`)}
                     ${detailCell("State", stateTag(s))}
                 </div>
+                ${sensorOtaSection(s, d)}
+                ${heardBlock(s)}
+                ${conflict ? `<div class="mt-3 text-xs text-amber-400 bg-amber-950/20 border border-amber-900/40 rounded-lg px-3 py-2">
+                    This sensor ${esc(conflictText(conflict))}. It shares a short address with another sensor and can't roam — pair it again.
+                </div>` : ''}
             </div>`;
         }
 
+        function updateBadge(s, d) {
+            const q = sensorQueueItem(s.mac);
+            if (q && ["queued", "pending_check_in", "updating", "cooling_down", "verifying"].includes(q.state)) {
+                const pct = q.total ? ` ${Math.floor(q.done * 100 / q.total)}%` : "";
+                const txt = q.state === "updating" ? `🔄 ${pct.trim() ? `OTA ${pct.trim()}` : "OTA"}` : q.state === "verifying" ? "🔍 verifying" : "⏳ OTA pending";
+                return `<span class="tag border border-sky-900 bg-sky-950/30 text-sky-300">${txt}</span>`;
+            }
+            const plan = sensorPlan(s.mac);
+            if (!plan) return '';
+            if (plan.status === "update_available") {
+                return `<span class="tag border border-emerald-900 bg-emerald-950/20 text-emerald-400" title="${esc(plan.rule_source)}">⬆️ ${esc(plan.target_version || "update")}</span>`;
+            }
+            if (plan.status === "blocked") {
+                return `<span class="tag border border-amber-900 bg-amber-950/30 text-amber-400" title="${esc((plan.blockers || []).join('; '))}">⚠️ OTA</span>`;
+            }
+            return '';
+        }
+        function conflictBadge(s) {
+            return s.address_conflict
+                ? `<span class="tag border border-amber-900 bg-amber-950/30 text-amber-400" title="${esc(conflictText(s.address_conflict))}">⚠ address</span>`
+                : '';
+        }
         function gatewayLabel(s, d) {
             const mac = d?.mac || s.dongle_mac || null;
             if (!d && !mac) return "Unassociated";
@@ -1321,7 +2040,7 @@ const HTML_CONTENT: &str = concat!(r##"
                         ${isOffline(s) ? `<div class="mt-1">${offlineTag(s)}</div>` : ""}
                     </td>
                     <td class="py-2.5 px-2">${gatewayTag(s, d)}</td>
-                    <td class="py-2.5 px-2">${typeTag(s)}</td>
+                    <td class="py-2.5 px-2">${typeTag(s)}${updateBadge(s, d)}${conflictBadge(s)}</td>
                     <td class="py-2.5 px-2">${stateTag(s)}</td>
                     <td class="py-2.5 px-2">${batteryTag(s.battery)}</td>
                     <td class="py-2.5 px-2">${signalInline(s.signal)}</td>
@@ -1348,7 +2067,7 @@ const HTML_CONTENT: &str = concat!(r##"
                             </div>
                             <div class="shrink-0">${stateTag(s)}</div>
                         </div>
-                        <div class="mt-2 flex flex-wrap items-center gap-1.5">${typeTag(s)}${gatewayTag(s, d)}${batteryTag(s.battery)}${offlineTag(s)}</div>
+                        <div class="mt-2 flex flex-wrap items-center gap-1.5">${typeTag(s)}${gatewayTag(s, d)}${updateBadge(s, d)}${conflictBadge(s)}${batteryTag(s.battery)}${offlineTag(s)}</div>
                         <div class="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-slate-500">
                             ${signalInline(s.signal)}
                             <span>Seen ${relSeen(s.last_seen)}</span>
@@ -1425,6 +2144,7 @@ const HTML_CONTENT: &str = concat!(r##"
 
         // ===== Dongle =====
         function dongleDetails(d) {
+            const o = d.openwyzesense;
             const conn = d.transport === "bridge" ? (d.remote_addr || "—") : (d.device_path || "—");
             const emac = esc(d.mac);
             return `<div class="border-t border-slate-800/50 bg-slate-950/40 px-4 sm:px-5 py-4">
@@ -1440,12 +2160,74 @@ const HTML_CONTENT: &str = concat!(r##"
                     ${detailCell("Transport", d.transport === "bridge" ? "🌐 Bridge" : "🔌 Local")}
                     ${detailCell("Connection", `<span class="font-mono break-all">${esc(conn)}</span>`)}
                     ${detailCell("Firmware", esc(d.version || "Unknown"))}
+                    ${detailCell("OpenWyzeSense", o ? `${esc(o.version || "—")} <span class="text-slate-600">· ${esc(o.build?.product || "")}</span>` : "Stock")}
+                    ${detailCell("Network", `<span class="font-mono text-[11px] break-all">${esc(o?.network || "—")}</span>`)}
+                    ${detailCell("Roaming", o ? (o.roaming ? "On" : "Off") : "Not supported")}
+                    ${detailCell("Flags", o ? `<span class="font-mono text-[11px]">${esc(o.flags_supported || "—")} / ${esc(o.flags_enabled || "—")}</span>` : "—", o ? "supported / enabled" : null)}
+                    ${detailCell("Build ID", `<span class="font-mono text-[11px] break-all">${esc(o?.build?.id || "—")}</span>`)}
                 </div>
+                ${dongleFirmware(d)}
                 ${dongleActions(d)}
             </div>`;
         }
 
+        function relayFirmware(d, r, busy) {
+            if (!r) return '';
+            const emac = esc(d.mac);
+            const plan = fwData.plans?.relays?.[d.mac];
+            const target = plan?.target_version || fwData.catalog?.relay_latest || "";
+            const gwPlan = fwData.plans?.dongles?.[d.mac];
+            const gwTarget = gwPlan?.target_version;
+            const gwUpToDate = gwPlan?.status === "up_to_date";
+            const gwBtn = gwTarget
+                ? `<div class="flex gap-2 mb-2"><button ${busy ? 'disabled' : ''} onclick="openOtaConfirm('dongle', {mac:'${emac}'})" class="flex-1 py-2.5 bg-teal-700 hover:bg-teal-600 disabled:opacity-40 text-white text-xs font-semibold rounded-lg transition">${gwUpToDate ? `Reinstall CC1310 ${esc(gwTarget)}…` : `Update CC1310 to ${esc(gwTarget)}…`}</button></div>`
+                : "";
+            const upToDate = plan?.status === "up_to_date";
+            const label = target ? (upToDate ? `Reinstall relay ${esc(target)}…` : `Update relay to ${esc(target)}…`) : "Update relay…";
+            return `<div class="mt-4 border-t border-slate-800/60 pt-3">
+                <div class="flex items-center justify-between gap-2 mb-1.5 flex-wrap">
+                    <div class="text-[10px] uppercase tracking-wide text-slate-600">🔧 Relay &amp; CC1310 firmware</div>
+                    ${plan ? `<span class="text-[11px] text-slate-500">${esc(plan.rule_source)}</span>` : ""}
+                </div>
+                <p class="text-xs text-slate-500 mb-2 break-words">${esc(r.name || "")}: <span class="text-slate-300">${esc(r.chip || "")} · ${esc(r.build || "")}</span>${d.openwyzesense?.version ? ` · CC1310 <span class="text-slate-300">${esc(d.openwyzesense.version)}</span>` : ""}.</p>
+                ${gwBtn}
+                ${r.product ? `<div class="flex gap-2"><button ${busy || !target ? 'disabled' : ''} onclick="openOtaConfirm('relay', {mac:'${emac}', auth:${r.auth ? 'true' : 'false'}})" class="flex-1 py-2.5 bg-emerald-700 hover:bg-emerald-600 disabled:opacity-40 text-white text-xs font-semibold rounded-lg transition">${label}</button><button onclick="openOtaManager('overrides', '${emac}')" class="py-2.5 px-3 bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold rounded-lg border border-slate-700 transition">Override</button></div>`
+                    : `<p class="text-xs text-amber-400">No relay firmware for a ${esc(r.chip || "unknown")}.</p>`}
+            </div>`;
+        }
 
+        function dongleFirmware(d) {
+            const f = fwData.dongles?.[d.mac];
+            if (!f) return '';
+            const busy = fwBusy();
+            if (d.transport === "bridge") return relayFirmware(d, f.relay, busy);
+            const emac = esc(d.mac);
+            const ows = !!d.openwyzesense;
+            const plan = fwData.plans?.dongles?.[d.mac];
+            const release = esc(plan?.target_version || fwData.release || "");
+            const install = ows ? `Update / reinstall OpenWyzeSense ${release}…` : `Install OpenWyzeSense ${release}…`;
+            const restore = ows && f.can_restore_stock
+                ? `<button ${busy ? 'disabled' : ''} onclick="fwRestore('${emac}')" class="w-full mt-2 py-2.5 bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-slate-300 text-xs font-semibold rounded-lg border border-slate-700 transition">Restore stock firmware</button>`
+                : '';
+            const backups = (f.backups || []).length;
+            return `<div class="mt-4 border-t border-slate-800/60 pt-3">
+                <div class="flex items-center justify-between gap-2 mb-1.5 flex-wrap">
+                    <div class="flex items-center gap-2">
+                        <div class="text-[10px] uppercase tracking-wide text-slate-600">🔧 Firmware</div>
+                        ${busy ? '<span class="tag border border-amber-900 bg-amber-950/20 text-amber-400">job running</span>' : ''}
+                    </div>
+                    ${plan ? `<span class="text-[11px] text-slate-500">${esc(plan.rule_source)}</span>` : ""}
+                </div>
+                <p class="text-xs text-slate-500 mb-2 break-words">Running: <span class="text-slate-300">${esc(f.firmware || "unknown")}</span>.
+                    The dongle is backed up first (the only way back to stock), then you see which sensors carry over before anything is written.
+                    It is offline for about a minute.${backups ? ` ${backups} backup${backups > 1 ? 's' : ''} saved.` : ''}</p>
+                <div class="flex gap-2">
+                    <button ${busy ? 'disabled' : ''} onclick="openOtaConfirm('dongle', {mac:'${emac}'})" class="flex-1 py-2.5 bg-emerald-700 hover:bg-emerald-600 disabled:opacity-40 text-white text-xs font-semibold rounded-lg transition">${install}</button>
+                    <button onclick="openOtaManager('overrides', '${emac}')" class="py-2.5 px-3 bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold rounded-lg border border-slate-700 transition">Override</button>
+                </div>
+                ${restore}
+            </div>`;
+        }
 
         function dongleActions(d) {
             const ss = scanState[d.mac] || {active: false};
@@ -1508,6 +2290,7 @@ const HTML_CONTENT: &str = concat!(r##"
                             <span class="font-bold text-sm break-all">🕹️ ${esc(d.name || ("Dongle " + d.mac))}</span>
                             ${d.scanning ? '<span class="tag border border-amber-900 bg-amber-950/20 text-amber-400">SCANNING</span>' : ''}
                             <span class="tag border border-slate-800 text-slate-400">${n} sensor${n !== 1 ? 's' : ''}</span>
+                            ${d.openwyzesense ? `<span class="tag border border-emerald-900 bg-emerald-950/20 text-emerald-400">OpenWyzeSense ${esc(d.openwyzesense.version || "")}${d.openwyzesense.roaming ? ' · roaming' : ''}</span>` : (d.transport !== 'bridge' ? '<span class="tag border border-slate-800 text-slate-500">Stock firmware</span>' : '')}
                         </div>
                         <div class="flex items-center gap-2 mt-0.5 flex-wrap">
                             <span class="text-xs text-slate-500 font-mono">${emac}</span>
@@ -1700,6 +2483,525 @@ const HTML_CONTENT: &str = concat!(r##"
             } catch (e) { pushHex(mac, `[${ts}] <=== send failed`, "text-rose-400"); }
         }
 
+        // ===== Firmware =====
+        async function fwPost(path, body) {
+            const {ok, data} = await postJson(`/api/firmware/${path}`, body);
+            await loadDongles();
+            if (!ok) toast(data.error || "Firmware request failed", "error");
+            return {ok, data};
+        }
+        async function fwDelete(path) {
+            const r = await fetch(`${API}/api/firmware/${path}`, {method: "DELETE"});
+            const data = await r.json().catch(() => ({}));
+            await loadDongles();
+            if (!r.ok) toast(data.error || "Delete failed", "error");
+            return {ok: r.ok, data};
+        }
+        async function fwConfirm() { await fwPost("confirm"); }
+        async function fwCancel() { await fwPost("cancel"); }
+        async function fwRestore(mac) {
+            if (!confirm(`Restore stock firmware on dongle ${dongleName(mac)}? Sensors paired since the backup will need pairing again.`)) return;
+            fwDismissed = null;
+            if ((await fwPost("restore", {dongle: mac})).ok) toast(`Restoring stock firmware on ${dongleName(mac)}`, "ok");
+        }
+        async function fwCancelSensor(mac) {
+            const body = mac ? {mac} : {};
+            if ((await fwPost("sensors/cancel", body)).ok) {
+                toast(mac ? `Cancelled OTA for ${sensorName(mac)}` : "Cancelled all pending sensor updates", "ok");
+                renderOtaManager();
+            }
+        }
+        async function fwRefreshSensorInfo(mac) {
+            const {ok} = await fwPost(`sensors/${encodeURIComponent(mac)}/refresh-info`, {});
+            if (ok) toast(`Version check-in requested for ${sensorName(mac)} (arrives on next poll)`, "ok");
+        }
+        async function fwCheckCatalog() {
+            toast("Checking for firmware updates…", "ok");
+            const {ok} = await fwPost("check", {});
+            if (ok) {
+                toast("Firmware catalog refreshed", "ok");
+                renderOtaManager();
+            }
+        }
+
+        // ===== Unified Explicit Confirmation Modal =====
+        async function openOtaConfirm(kind, opts) {
+            const req = {kind, ...(opts || {})};
+            const {ok, data} = await postJson("/api/firmware/plan", req);
+            if (!ok) {
+                toast(data.error || "Could not prepare update plan", "error");
+                return;
+            }
+            const plans = data.plans || [];
+            if (!plans.length) {
+                toast("No devices to update", "error");
+                return;
+            }
+            otaConfirmCtx = {kind, opts: opts || {}, plans};
+            closeOtaManager();
+            const titleEl = document.getElementById("ota-confirm-title");
+            const bodyEl = document.getElementById("ota-confirm-body");
+            const actEl = document.getElementById("ota-confirm-actions");
+            titleEl.textContent = kind === "sensors"
+                ? `⬆️ Confirm Sensor OTA (${plans.length} sensor${plans.length > 1 ? "s" : ""})`
+                : kind === "relay" ? "⬆️ Confirm Relay Firmware Update"
+                : "⬆️ Confirm USB Dongle Firmware Update";
+
+            const hasBlockers = plans.some(p => (p.blockers || []).length > 0);
+            const allWarnings = [...new Set(plans.flatMap(p => p.warnings || []))];
+            const secBadge = (sec) => {
+                if (sec === "authenticated") return `<span class="tag border border-emerald-900 bg-emerald-950/30 text-emerald-400">🔒 Authenticated link</span>`;
+                if (sec === "plaintext") return `<span class="tag border border-amber-900 bg-amber-950/30 text-amber-300">⚠️ Plaintext link (unauthenticated)</span>`;
+                if (sec === "local_usb") return `<span class="tag border border-teal-900 bg-teal-950/30 text-teal-300">🔌 Local USB</span>`;
+                return `<span class="tag border border-violet-900 bg-violet-950/30 text-violet-300">🌐 LAN HTTP</span>`;
+            };
+
+            const rowsHtml = plans.map(p => {
+                const name = kind === "sensors" ? sensorName(p.mac) : dongleName(p.mac);
+                const blk = (p.blockers || []).length
+                    ? `<div class="mt-1.5 text-[11px] text-rose-300 bg-rose-950/40 border border-rose-900/60 rounded-lg px-2.5 py-1.5">⛔ ${(p.blockers || []).map(esc).join("<br>")}</div>`
+                    : "";
+                return `<div class="rounded-xl border border-slate-800 bg-slate-950/70 p-3">
+                    <div class="flex flex-wrap items-center justify-between gap-2">
+                        <div class="min-w-0">
+                            <span class="font-semibold text-slate-100">${esc(name)}</span>
+                            <span class="font-mono text-[11px] text-teal-500/80 ml-1.5">${esc(p.mac)}</span>
+                        </div>
+                        <div class="flex items-center gap-1.5 flex-wrap">
+                            ${secBadge(p.link_security)}
+                            <span class="tag border border-slate-700 text-slate-300">${esc(p.rule_source)}</span>
+                        </div>
+                    </div>
+                    <div class="mt-1.5 text-xs text-slate-400">
+                        <span class="font-mono text-slate-300">${esc(p.current_version || "unknown")}</span>
+                        <span class="mx-1.5 text-emerald-400">→</span>
+                        <span class="font-mono font-semibold text-emerald-400">${esc(p.target_version || "—")}</span>
+                        <span class="text-slate-600 ml-2">${esc(p.product)}</span>
+                    </div>
+                    ${p.summary ? `<div class="mt-1 text-[11px] text-slate-400">${esc(p.summary)}${p.release_url ? ` · <a href="${esc(p.release_url)}" target="_blank" rel="noopener" class="text-teal-400 hover:underline">Release notes</a>` : ""}</div>` : ""}
+                    ${p.reason ? `<div class="mt-1 text-[11px] text-sky-300">${esc(p.reason)}</div>` : ""}
+                    ${blk}
+                </div>`;
+            }).join("");
+
+            const warnHtml = allWarnings.length
+                ? `<div class="rounded-xl border border-amber-900/60 bg-amber-950/25 px-3 py-2.5 text-amber-200 space-y-1">
+                    <div class="font-semibold text-amber-400 text-[11px] uppercase tracking-wide">⚠️ Pre-flight notices</div>
+                    <ul class="list-disc ml-4 space-y-0.5 text-[11px]">${allWarnings.map(w => `<li>${esc(w)}</li>`).join("")}</ul>
+                </div>`
+                : "";
+
+            const howHtml = kind === "sensors"
+                ? `<div class="rounded-xl border border-slate-800 bg-slate-900/50 px-3 py-2 text-[11px] text-slate-400">
+                    After confirming, updates are persisted in the pending queue and start automatically on each sensor's next heartbeat/wake-up (~2.5 min transfer per sensor; short-press &lt; 1 s if you want it to start right away).
+                </div>`
+                : kind === "relay"
+                    ? `<div class="rounded-xl border border-slate-800 bg-slate-900/50 px-3 py-2 text-[11px] text-slate-400">
+                        The relay uploads the image, reboots (~1 min), syncs its contact-board radio, and automatically rolls back if it cannot rejoin Wi-Fi.
+                    </div>${opts?.auth ? `<div><label class="block text-[10px] uppercase tracking-wide text-slate-500 mb-1">Relay admin password (not stored)</label><input id="ota-confirm-relay-pw" type="password" placeholder="Leave blank to try bridge auth token" class="w-full bg-slate-950 border border-slate-800 text-sm rounded-xl px-3 py-2 focus:outline-none focus:border-teal-500"></div>` : ""}`
+                    : (plans[0]?.product === "gateway-contact-v1")
+                    ? `<div class="rounded-xl border border-slate-800 bg-slate-900/50 px-3 py-2 text-[11px] text-slate-400">
+                        Streams the new CC1310 gateway firmware through the relay (with <code class="text-slate-300">keep=1</code> so startup auto-sync will not overwrite it), preserving paired sensors and MAC.
+                    </div>`
+                    : `<div class="rounded-xl border border-slate-800 bg-slate-900/50 px-3 py-2 text-[11px] text-slate-400">
+                        Automatically backs up the full dongle flash, flashes the new firmware, and restores your paired sensors with no further confirmation needed.
+                    </div>`;
+
+            bodyEl.innerHTML = `<div class="space-y-2 max-h-[42vh] overflow-y-auto pr-0.5">${rowsHtml}</div>${warnHtml}${howHtml}`;
+            actEl.innerHTML = `<button onclick="closeOtaConfirm()" class="py-2 px-4 bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold rounded-xl border border-slate-700">Cancel</button>
+                <button ${hasBlockers ? "disabled" : ""} onclick="executeOtaConfirm()" class="py-2 px-4 bg-emerald-700 hover:bg-emerald-600 disabled:opacity-40 disabled:cursor-not-allowed text-white text-xs font-semibold rounded-xl">✓ Confirm &amp; Start Update</button>`;
+            document.getElementById("ota-confirm-modal").classList.add("open");
+        }
+        function closeOtaConfirm() {
+            document.getElementById("ota-confirm-modal").classList.remove("open");
+            otaConfirmCtx = null;
+        }
+        async function executeOtaConfirm() {
+            if (!otaConfirmCtx) return;
+            const {kind, opts, plans} = otaConfirmCtx;
+            let ok = false;
+            if (kind === "dongle") {
+                fwDismissed = null;
+                ok = (await fwPost("install", {dongle: plans[0].mac, plan_hash: plans[0].plan_hash})).ok;
+                if (ok) toast(`Backup & install started on ${dongleName(plans[0].mac)}`, "ok");
+            } else if (kind === "relay") {
+                fwDismissed = null;
+                const password = document.getElementById("ota-confirm-relay-pw")?.value || null;
+                ok = (await fwPost("relay", {dongle: plans[0].mac, password, plan_hash: plans[0].plan_hash})).ok;
+                if (ok) toast(`Relay update started on ${dongleName(plans[0].mac)}`, "ok");
+            } else if (kind === "sensors") {
+                const expected_plans = {};
+                const sensors = plans.map(p => { expected_plans[p.mac] = p.plan_hash; return p.mac; });
+                ok = (await fwPost("sensors", {gateway: opts.gateway || null, sensors, expected_plans, confirmed: true})).ok;
+                if (ok) {
+                    otaSelectedSensors.clear();
+                    toast(`Queued ${sensors.length} sensor${sensors.length > 1 ? "s" : ""} for OTA`, "ok");
+                }
+            }
+            if (ok) {
+                closeOtaConfirm();
+                renderOtaManager();
+            }
+        }
+
+        // ===== OTA & Firmware Manager Modal =====
+        function openOtaManager(tab, prefillMac) {
+            otaManagerTab = tab || "updates";
+            document.getElementById("ota-manager-modal").classList.add("open");
+            renderOtaManager(prefillMac);
+        }
+        function closeOtaManager() {
+            document.getElementById("ota-manager-modal").classList.remove("open");
+        }
+        function renderOtaManager(prefillMac) {
+            const modal = document.getElementById("ota-manager-modal");
+            if (!modal || !modal.classList.contains("open")) return;
+            const cat = fwData.catalog || {};
+            const sum = fwData.summary || {};
+            document.getElementById("ota-manager-sub").textContent =
+                `Channel: ${cat.channel || "stable"} · OWS latest: ${cat.ows_latest || "—"} · Relay latest: ${cat.relay_latest || "—"} · Checked: ${cat.last_checked ? relSeen(cat.last_checked) : "never"}`;
+
+            const tabs = [
+                {id: "updates", label: `Updates${sum.total_updates ? ` (${sum.total_updates})` : ""}`},
+                {id: "queue", label: `Queue & History${sum.pending_sensors ? ` (${sum.pending_sensors})` : ""}`},
+                {id: "overrides", label: "Overrides"},
+                {id: "local", label: `Custom Firmware (${(cat.local_artifacts || []).length})`},
+            ];
+            document.getElementById("ota-manager-tabs").innerHTML = tabs.map(t =>
+                `<button onclick="otaManagerTab='${t.id}';renderOtaManager()" class="py-1.5 px-3 rounded-lg font-semibold transition ${otaManagerTab === t.id ? "bg-teal-900/50 text-teal-300 border border-teal-700/60" : "bg-slate-900 text-slate-400 hover:text-slate-200 border border-slate-800"}">${t.label}</button>`
+            ).join("");
+
+            const body = document.getElementById("ota-manager-body");
+            if (otaManagerTab === "updates") {
+                const dPlans = Object.values(fwData.plans?.dongles || {}).filter(p => p.status === "update_available");
+                const rPlans = Object.values(fwData.plans?.relays || {}).filter(p => p.status === "update_available");
+                const sPlans = Object.values(fwData.plans?.sensors || {}).filter(p => p.status === "update_available");
+                const activeSet = new Set((fwData.sensor_queue || []).filter(q => ["queued","pending_check_in","updating","cooling_down","verifying"].includes(q.state)).map(q => q.mac));
+                const availSensors = sPlans.filter(p => !activeSet.has(p.mac));
+
+                let html = "";
+                if (cat.last_error) {
+                    html += `<div class="rounded-xl border border-amber-900/60 bg-amber-950/20 px-3 py-2 text-xs text-amber-300">Catalog notice: ${esc(cat.last_error)}</div>`;
+                }
+                if (!dPlans.length && !rPlans.length && !availSensors.length) {
+                    html += `<div class="text-center py-8 text-xs text-slate-500">All identified devices are up to date (or already queued).</div>`;
+                }
+                if (dPlans.length || rPlans.length) {
+                    html += `<div class="space-y-2"><div class="text-[10px] uppercase tracking-wide text-slate-500">Gateways &amp; Relays</div>`
+                        + dPlans.map(p => `<div class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-800 bg-slate-950/60 px-3 py-2.5 text-xs">
+                            <div><span class="font-semibold text-slate-200">🔌 ${esc(dongleName(p.mac))}</span> <span class="font-mono text-slate-500">${esc(p.mac)}</span><div class="text-slate-400 mt-0.5">${esc(p.current_version || "stock")} → <span class="text-emerald-400 font-mono">${esc(p.target_version)}</span> · ${esc(p.rule_source)}</div></div>
+                            <button onclick="openOtaConfirm('dongle',{mac:'${esc(p.mac)}'})" class="py-1.5 px-3 bg-emerald-700 hover:bg-emerald-600 text-white font-semibold rounded-lg">Update…</button>
+                        </div>`).join("")
+                        + rPlans.map(p => {
+                            const rinfo = fwData.dongles?.[p.mac]?.relay;
+                            return `<div class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-800 bg-slate-950/60 px-3 py-2.5 text-xs">
+                                <div><span class="font-semibold text-slate-200">🌐 ${esc(dongleName(p.mac))}</span> <span class="font-mono text-slate-500">${esc(p.mac)}</span><div class="text-slate-400 mt-0.5">${esc(p.current_version || "?")} → <span class="text-emerald-400 font-mono">${esc(p.target_version)}</span> · ${esc(p.rule_source)}</div></div>
+                                <button onclick="openOtaConfirm('relay',{mac:'${esc(p.mac)}',auth:${rinfo?.auth ? 'true' : 'false'}})" class="py-1.5 px-3 bg-emerald-700 hover:bg-emerald-600 text-white font-semibold rounded-lg">Update…</button>
+                            </div>`;
+                        }).join("")
+                        + `</div>`;
+                }
+                if (availSensors.length) {
+                    const selCount = availSensors.filter(p => otaSelectedSensors.has(p.mac)).length;
+                    html += `<div class="space-y-2">
+                        <div class="flex flex-wrap items-center justify-between gap-2">
+                            <div class="text-[10px] uppercase tracking-wide text-slate-500">Sensors (${availSensors.length})</div>
+                            <div class="flex items-center gap-2 text-xs">
+                                <button onclick="toggleSelectAllOtaSensors(${JSON.stringify(availSensors.map(p => p.mac)).replace(/"/g, '&quot;')})" class="text-teal-400 hover:underline">${selCount === availSensors.length ? "Clear all" : "Select all"}</button>
+                                <button ${selCount ? "" : "disabled"} onclick="openOtaConfirm('sensors',{macs:[...otaSelectedSensors]})" class="py-1.5 px-3 bg-emerald-700 hover:bg-emerald-600 disabled:opacity-40 text-white font-semibold rounded-lg">⬆️ Update selected (${selCount})…</button>
+                            </div>
+                        </div>`
+                        + availSensors.map(p => {
+                            const checked = otaSelectedSensors.has(p.mac);
+                            return `<label class="flex items-center justify-between gap-3 rounded-xl border ${checked ? "border-emerald-800 bg-emerald-950/20" : "border-slate-800 bg-slate-950/60"} px-3 py-2.5 text-xs cursor-pointer">
+                                <div class="flex items-center gap-2.5 min-w-0">
+                                    <input type="checkbox" ${checked ? "checked" : ""} onchange="toggleOtaSensorSel('${esc(p.mac)}', this.checked)" class="accent-emerald-500">
+                                    <div class="min-w-0">
+                                        <div class="font-semibold text-slate-200 truncate">${esc(sensorName(p.mac))} <span class="font-mono text-[11px] text-teal-500/80">${esc(p.mac)}</span></div>
+                                        <div class="text-slate-400">${esc(p.current_version || "?")} → <span class="text-emerald-400 font-mono">${esc(p.target_version)}</span> · ${esc(p.rule_source)}</div>
+                                    </div>
+                                </div>
+                                <button type="button" onclick="event.preventDefault();openOtaConfirm('sensors',{macs:['${esc(p.mac)}']})" class="shrink-0 py-1 px-2.5 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-lg border border-slate-700">Update…</button>
+                            </label>`;
+                        }).join("")
+                        + `</div>`;
+                }
+                body.innerHTML = html;
+            } else if (otaManagerTab === "queue") {
+                const q = fwData.sensor_queue || [];
+                const activeCount = q.filter(i => ["queued","pending_check_in","updating","cooling_down"].includes(i.state)).length;
+                const hist = fwData.history || [];
+                body.innerHTML = `<div class="space-y-3">
+                    <div class="flex items-center justify-between">
+                        <div class="text-[10px] uppercase tracking-wide text-slate-500">Sensor OTA Queue (${q.length})</div>
+                        ${activeCount ? `<button onclick="fwCancelSensor(null)" class="py-1 px-3 bg-rose-900/50 hover:bg-rose-800/60 text-rose-200 text-xs font-semibold rounded-lg border border-rose-800">Cancel all active</button>` : ""}
+                    </div>
+                    ${q.length ? q.map(i => `<div class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-800 bg-slate-950/60 px-3 py-2 text-xs">
+                        <div class="min-w-0">
+                            <div class="font-semibold text-slate-200">${esc(sensorName(i.mac))} <span class="font-mono text-slate-500">${esc(i.mac)}</span> · ${esc(i.target_version)}${i.retry_count ? ` <span class="text-amber-400">(retry ${i.retry_count}/4)</span>` : ""}</div>
+                            <div class="text-slate-400">${esc(i.state)}${i.total ? ` (${Math.floor(i.done*100/i.total)}%)` : ""}${i.resumed_offset ? ` · resumed @ ${i.resumed_offset}B` : ""} · gw ${esc(dongleName(i.gateway))}${i.message ? ` · ${esc(i.message)}` : ""}</div>
+                        </div>
+                        ${["queued","pending_check_in","updating","cooling_down"].includes(i.state) ? `<button onclick="fwCancelSensor('${esc(i.mac)}')" class="py-1 px-2.5 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-lg border border-slate-700">Cancel</button>` : ""}
+                    </div>`).join("") : `<div class="text-xs text-slate-500 italic">No sensor updates in queue.</div>`}
+                    <div class="text-[10px] uppercase tracking-wide text-slate-500 pt-2 border-t border-slate-800">Recent OTA History (${hist.length})</div>
+                    ${hist.length ? `<div class="space-y-1.5 max-h-60 overflow-y-auto">${hist.slice(0, 30).map(h => `<div class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-800/70 bg-slate-950/40 px-3 py-1.5 text-[11px]">
+                        <div><span class="font-mono text-teal-400">${esc(h.mac)}</span> · ${esc(h.from_version || "?")} → <b>${esc(h.target_version || "?")}</b> <span class="text-slate-500">(${esc(h.rule_source)})</span>${h.message ? `<div class="text-slate-500">${esc(h.message)}</div>` : ""}</div>
+                        <div class="text-right"><span class="tag border border-slate-700 ${h.outcome === "verified" || h.outcome === "done" ? "text-emerald-400" : "text-amber-400"}">${esc(h.outcome)}</span> <span class="text-slate-600 ml-1">${relSeen(h.time)}</span></div>
+                    </div>`).join("")}</div>` : `<div class="text-xs text-slate-500 italic">No OTA history yet.</div>`}
+                </div>`;
+            } else if (otaManagerTab === "overrides") {
+                const ovr = fwData.overrides || {devices: {}, rules: []};
+                const devEntries = Object.entries(ovr.devices || {});
+                const rules = ovr.rules || [];
+                const locals = fwData.catalog?.local_artifacts || [];
+                const allVersions = [...new Set([...(fwData.catalog?.ows_versions || []), ...(fwData.catalog?.relay_versions || [])])];
+                body.innerHTML = `<div class="space-y-4 text-xs">
+                    <div class="rounded-xl border border-slate-800 bg-slate-950/60 p-3 space-y-2">
+                        <div class="font-semibold text-slate-200">Add / Edit Device Override (by MAC)</div>
+                        <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                            <input id="ovr-mac" value="${esc(prefillMac || "")}" placeholder="Device MAC (e.g. 777B42DF)" class="bg-slate-900 border border-slate-800 rounded-lg px-2.5 py-2 font-mono">
+                            <select id="ovr-mode" onchange="toggleOvrMode()" class="bg-slate-900 border border-slate-800 rounded-lg px-2.5 py-2">
+                                <option value="version">Pin catalog version</option>
+                                <option value="local">Use custom local firmware</option>
+                                <option value="hold">Hold (suppress updates)</option>
+                                <option value="channel">Override channel (prerelease)</option>
+                            </select>
+                            <input id="ovr-target" list="ovr-ver-list" placeholder="Target version (e.g. v0.2.8)" class="bg-slate-900 border border-slate-800 rounded-lg px-2.5 py-2 font-mono">
+                            <datalist id="ovr-ver-list">${allVersions.map(v => `<option value="${esc(v)}">`).join("")}</datalist>
+                            <select id="ovr-local" class="hidden bg-slate-900 border border-slate-800 rounded-lg px-2.5 py-2">${locals.length ? locals.map(a => `<option value="${esc(a.id)}">${esc(a.id)} (${esc(a.product)} ${esc(a.version)})</option>`).join("") : `<option value="">No local artifacts uploaded</option>`}</select>
+                            <input id="ovr-note" placeholder="Reason / note (optional)" class="bg-slate-900 border border-slate-800 rounded-lg px-2.5 py-2 sm:col-span-2">
+                        </div>
+                        <button onclick="saveDeviceOverride()" class="py-1.5 px-4 bg-teal-600 hover:bg-teal-500 text-white font-semibold rounded-lg">Save device override</button>
+                    </div>
+                    <div class="space-y-1.5">
+                        <div class="text-[10px] uppercase tracking-wide text-slate-500">Active Device Overrides (${devEntries.length})</div>
+                        ${devEntries.length ? devEntries.map(([mac, d]) => `<div class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-800 bg-slate-950/50 px-3 py-2">
+                            <div><span class="font-mono text-teal-400">${esc(mac)}</span> · ${d.hold ? "<b>HOLD</b>" : d.local_artifact ? `local: <b>${esc(d.local_artifact)}</b>` : d.target_version ? `version: <b>${esc(d.target_version)}</b>` : `channel: <b>${esc(d.channel || "stable")}</b>`}${d.note ? ` <span class="text-slate-500">— ${esc(d.note)}</span>` : ""}</div>
+                            <button onclick="deleteDeviceOverride('${esc(mac)}')" class="py-1 px-2.5 bg-slate-800 hover:bg-rose-900/60 text-rose-300 rounded-lg border border-slate-700">Remove</button>
+                        </div>`).join("") : `<div class="text-slate-500 italic">None configured.</div>`}
+                    </div>
+                    <div class="rounded-xl border border-slate-800 bg-slate-950/60 p-3 space-y-2">
+                        <div class="font-semibold text-slate-200">Add Version Rule (Product + From Version)</div>
+                        <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                            <input id="rule-id" placeholder="Rule ID (e.g. fix-motion-026)" class="bg-slate-900 border border-slate-800 rounded-lg px-2.5 py-2 font-mono">
+                            <input id="rule-product" placeholder="Product (e.g. sensor-motion-v1 or sensor-*)" class="bg-slate-900 border border-slate-800 rounded-lg px-2.5 py-2 font-mono">
+                            <input id="rule-from" placeholder="From version (e.g. <0.2.8, ==0.2.6, unknown)" class="bg-slate-900 border border-slate-800 rounded-lg px-2.5 py-2 font-mono">
+                            <select id="rule-action" class="bg-slate-900 border border-slate-800 rounded-lg px-2.5 py-2">
+                                <option value="target">target (redirect to version/artifact)</option>
+                                <option value="block">block (prevent upgrade)</option>
+                                <option value="annotate">annotate (warning / min gateway)</option>
+                            </select>
+                            <input id="rule-target" placeholder="Target version (optional)" class="bg-slate-900 border border-slate-800 rounded-lg px-2.5 py-2 font-mono">
+                            <input id="rule-local" placeholder="Or local artifact ID (optional)" class="bg-slate-900 border border-slate-800 rounded-lg px-2.5 py-2 font-mono">
+                            <input id="rule-reason" placeholder="Reason shown to user (optional)" class="bg-slate-900 border border-slate-800 rounded-lg px-2.5 py-2 sm:col-span-2">
+                        </div>
+                        <button onclick="saveLocalRule()" class="py-1.5 px-4 bg-teal-600 hover:bg-teal-500 text-white font-semibold rounded-lg">Save version rule</button>
+                    </div>
+                    <div class="space-y-1.5">
+                        <div class="text-[10px] uppercase tracking-wide text-slate-500">Active Local Version Rules (${rules.length})</div>
+                        ${rules.length ? rules.map(r => `<div class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-800 bg-slate-950/50 px-3 py-2">
+                            <div><b>${esc(r.id)}</b> · <span class="font-mono text-slate-300">${esc(r.product)}</span> (${esc(r.from_version || "*")}) → <b>${esc(r.action)}</b> ${esc(r.local_artifact || r.target_version || "")}${r.reason ? ` <span class="text-slate-500">— ${esc(r.reason)}</span>` : ""}</div>
+                            <button onclick="deleteLocalRule('${esc(r.id)}')" class="py-1 px-2.5 bg-slate-800 hover:bg-rose-900/60 text-rose-300 rounded-lg border border-slate-700">Remove</button>
+                        </div>`).join("") : `<div class="text-slate-500 italic">None configured.</div>`}
+                    </div>
+                </div>`;
+            } else if (otaManagerTab === "local") {
+                const locals = fwData.catalog?.local_artifacts || [];
+                body.innerHTML = `<div class="space-y-4 text-xs">
+                    <div class="rounded-xl border border-slate-800 bg-slate-950/60 p-3 space-y-2.5">
+                        <div class="font-semibold text-slate-200">Upload Custom / Hotfix Firmware</div>
+                        <p class="text-[11px] text-slate-500">Sensor firmware requires both Slot A and Slot B <code>.img</code> files (OWSI header, board ID, version, and CRC-32 are validated automatically).</p>
+                        <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                            <input id="loc-id" placeholder="Artifact ID (e.g. contact-hotfix-029)" class="bg-slate-900 border border-slate-800 rounded-lg px-2.5 py-2 font-mono">
+                            <select id="loc-product" onchange="toggleLocalUploadFields()" class="bg-slate-900 border border-slate-800 rounded-lg px-2.5 py-2">
+                                <option value="sensor-contact-v1">sensor-contact-v1 (Slot A + B)</option>
+                                <option value="sensor-motion-v1">sensor-motion-v1 (Slot A + B)</option>
+                                <option value="sensor-leak-v2">sensor-leak-v2 (Slot A + B)</option>
+                                <option value="sensor-climate-v2">sensor-climate-v2 (Slot A + B)</option>
+                                <option value="sensor-launchpad">sensor-launchpad (Slot A + B)</option>
+                                <option value="gateway-dongle">gateway-dongle (.bin)</option>
+                                <option value="relay-esp32s3-ota">relay-esp32s3-ota (.bin)</option>
+                                <option value="relay-esp32-ota">relay-esp32-ota (.bin)</option>
+                                <option value="relay-esp8266">relay-esp8266 (.bin)</option>
+                            </select>
+                            <input id="loc-note" placeholder="Note (optional)" class="bg-slate-900 border border-slate-800 rounded-lg px-2.5 py-2 sm:col-span-2">
+                            <div><label class="block text-[10px] uppercase text-slate-500 mb-1" id="loc-f1-lbl">Slot A .img</label><input id="loc-f1" type="file" class="w-full text-[11px] text-slate-300"></div>
+                            <div id="loc-f2-wrap"><label class="block text-[10px] uppercase text-slate-500 mb-1">Slot B .img</label><input id="loc-f2" type="file" class="w-full text-[11px] text-slate-300"></div>
+                        </div>
+                        <button onclick="uploadLocalArtifact()" class="py-1.5 px-4 bg-emerald-700 hover:bg-emerald-600 text-white font-semibold rounded-lg">Validate &amp; Upload</button>
+                    </div>
+                    <div class="space-y-1.5">
+                        <div class="text-[10px] uppercase tracking-wide text-slate-500">Stored Local Firmware (${locals.length})</div>
+                        ${locals.length ? locals.map(a => `<div class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-800 bg-slate-950/50 px-3 py-2">
+                            <div><b>${esc(a.id)}</b> · <span class="font-mono text-emerald-400">${esc(a.version)}</span> · <span class="font-mono text-slate-400">${esc(a.product)}</span>${a.note ? ` <span class="text-slate-500">— ${esc(a.note)}</span>` : ""}</div>
+                            <button onclick="deleteLocalArtifact('${esc(a.id)}')" class="py-1 px-2.5 bg-slate-800 hover:bg-rose-900/60 text-rose-300 rounded-lg border border-slate-700">Delete</button>
+                        </div>`).join("") : `<div class="text-slate-500 italic">No custom local firmware uploaded yet.</div>`}
+                    </div>
+                </div>`;
+            }
+        }
+        function toggleOtaSensorSel(mac, checked) {
+            if (checked) otaSelectedSensors.add(mac); else otaSelectedSensors.delete(mac);
+            renderOtaManager();
+        }
+        function toggleSelectAllOtaSensors(macs) {
+            const allSelected = macs.every(m => otaSelectedSensors.has(m));
+            if (allSelected) macs.forEach(m => otaSelectedSensors.delete(m));
+            else macs.forEach(m => otaSelectedSensors.add(m));
+            renderOtaManager();
+        }
+        function toggleOvrMode() {
+            const mode = document.getElementById("ovr-mode")?.value;
+            document.getElementById("ovr-target")?.classList.toggle("hidden", mode !== "version");
+            document.getElementById("ovr-local")?.classList.toggle("hidden", mode !== "local");
+        }
+        function toggleLocalUploadFields() {
+            const prod = document.getElementById("loc-product")?.value || "";
+            const isSensor = prod.startsWith("sensor-");
+            const lbl = document.getElementById("loc-f1-lbl");
+            if (lbl) lbl.textContent = isSensor ? "Slot A .img" : "Firmware .bin";
+            document.getElementById("loc-f2-wrap")?.classList.toggle("hidden", !isSensor);
+        }
+        async function saveDeviceOverride() {
+            const mac = document.getElementById("ovr-mac")?.value.trim().toUpperCase();
+            const mode = document.getElementById("ovr-mode")?.value;
+            const note = document.getElementById("ovr-note")?.value.trim() || null;
+            if (!mac) { toast("MAC is required", "error"); return; }
+            const payload = {mac, note, hold: mode === "hold"};
+            if (mode === "version") payload.target_version = document.getElementById("ovr-target")?.value.trim() || null;
+            if (mode === "local") payload.local_artifact = document.getElementById("ovr-local")?.value || null;
+            if (mode === "channel") payload.channel = "prerelease";
+            if ((await fwPost("overrides/device", payload)).ok) {
+                toast(`Saved override for ${mac}`, "ok");
+                renderOtaManager();
+            }
+        }
+        async function deleteDeviceOverride(mac) {
+            if ((await fwDelete(`overrides/device/${encodeURIComponent(mac)}`)).ok) {
+                toast(`Removed override for ${mac}`, "ok");
+                renderOtaManager();
+            }
+        }
+        async function saveLocalRule() {
+            const id = document.getElementById("rule-id")?.value.trim();
+            const product = document.getElementById("rule-product")?.value.trim();
+            const from_version = document.getElementById("rule-from")?.value.trim() || null;
+            const action = document.getElementById("rule-action")?.value;
+            const target_version = document.getElementById("rule-target")?.value.trim() || null;
+            const local_artifact = document.getElementById("rule-local")?.value.trim() || null;
+            const reason = document.getElementById("rule-reason")?.value.trim() || null;
+            if (!id || !product) { toast("Rule ID and product are required", "error"); return; }
+            if ((await fwPost("overrides/rule", {id, product, from_version, action, target_version, local_artifact, reason})).ok) {
+                toast(`Saved rule ${id}`, "ok");
+                renderOtaManager();
+            }
+        }
+        async function deleteLocalRule(id) {
+            if ((await fwDelete(`overrides/rule/${encodeURIComponent(id)}`)).ok) {
+                toast(`Removed rule ${id}`, "ok");
+                renderOtaManager();
+            }
+        }
+        function fileToBase64(file) {
+            return new Promise((resolve, reject) => {
+                const reader = new FileReader();
+                reader.onload = () => {
+                    const bytes = new Uint8Array(reader.result);
+                    let bin = "";
+                    for (let i = 0; i < bytes.length; i += 0x8000) {
+                        bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+                    }
+                    resolve(btoa(bin));
+                };
+                reader.onerror = reject;
+                reader.readAsArrayBuffer(file);
+            });
+        }
+        async function uploadLocalArtifact() {
+            const id = document.getElementById("loc-id")?.value.trim();
+            const product = document.getElementById("loc-product")?.value;
+            const note = document.getElementById("loc-note")?.value.trim() || null;
+            const f1 = document.getElementById("loc-f1")?.files?.[0];
+            const f2 = document.getElementById("loc-f2")?.files?.[0];
+            if (!id || !f1) { toast("Artifact ID and firmware file are required", "error"); return; }
+            if (product.startsWith("sensor-") && !f2) { toast("Both Slot A and Slot B .img files are required", "error"); return; }
+            const files = [{filename: f1.name, data_b64: await fileToBase64(f1)}];
+            if (product.startsWith("sensor-") && f2) files.push({filename: f2.name, data_b64: await fileToBase64(f2)});
+            if ((await fwPost("local", {id, product, note, files})).ok) {
+                toast(`Uploaded & validated ${id}`, "ok");
+                renderOtaManager();
+            }
+        }
+        async function deleteLocalArtifact(id) {
+            if ((await fwDelete(`local/${encodeURIComponent(id)}`)).ok) {
+                toast(`Deleted ${id}`, "ok");
+                renderOtaManager();
+            }
+        }
+
+        function updatesBanner() {
+            const s = fwData.summary || {};
+            const total = s.total_updates || 0;
+            const pending = s.pending_sensors || 0;
+            if (!total && !pending) return "";
+            const parts = [];
+            if (s.dongles) parts.push(`${s.dongles} dongle${s.dongles > 1 ? "s" : ""}`);
+            if (s.relays) parts.push(`${s.relays} relay${s.relays > 1 ? "s" : ""}`);
+            if (s.sensors) parts.push(`${s.sensors} sensor${s.sensors > 1 ? "s" : ""}`);
+            return `<div class="bg-slate-900 rounded-2xl border border-emerald-900/70 shadow-lg px-4 sm:px-5 py-3 flex flex-wrap items-center justify-between gap-3">
+                <div class="text-xs min-w-0">
+                    ${total ? `<span class="font-bold text-emerald-400">⬆️ ${total} firmware update${total > 1 ? "s" : ""} available</span> <span class="text-slate-400">(${parts.join(", ")})</span>` : ""}
+                    ${total && pending ? `<span class="text-slate-600 mx-1.5">·</span>` : ""}
+                    ${pending ? `<span class="font-semibold text-sky-300">⏳ ${pending} sensor OTA${pending > 1 ? "s" : ""} pending / active</span>` : ""}
+                </div>
+                <div class="flex items-center gap-2 shrink-0">
+                    <button onclick="fwCheckCatalog()" class="py-1.5 px-3 bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold rounded-lg border border-slate-700 transition">↻ Check</button>
+                    <button onclick="openOtaManager('${pending && !total ? "queue" : "updates"}')" class="py-1.5 px-3.5 bg-emerald-700 hover:bg-emerald-600 text-white text-xs font-semibold rounded-lg transition">Manage updates</button>
+                </div>
+            </div>`;
+        }
+
+        // ===== Firmware job cards =====
+        function fwJobCard() {
+            const j = fwData.job;
+            if (!j || j.id === fwDismissed || j.step === "cancelled") return "";
+            const pct = j.total ? Math.floor(j.done * 100 / j.total) : null;
+            const bar = pct === null ? "" : `<div class="w-full bg-slate-800 rounded-full h-2 mt-2"><div class="bg-emerald-500 h-2 rounded-full transition-all" style="width:${pct}%"></div></div>`;
+            const what = j.kind === "restore" ? "Restoring stock firmware"
+                : j.kind === "relay" ? `Updating relay firmware to ${esc(j.target || fwData.release)}`
+                : `Installing OpenWyzeSense ${esc(j.target || fwData.release)}`;
+            let body = "", buttons = "";
+            const dismiss = `<button onclick="fwDismissed=${j.id};render()" class="py-1.5 px-4 bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold rounded-lg border border-slate-700">Dismiss</button>`;
+            switch (j.step) {
+                case "download": body = "Downloading and checking the firmware…"; break;
+                case "backup": body = `Backing up the whole chip. The dongle is offline meanwhile.${pct !== null ? ` ${pct}%` : ""}`; break;
+                case "review": {
+                    const c = j.carried || {sensors: []};
+                    const repair = j.dropped.filter(x => x.mac);
+                    body = `Backed up (it was running <b>${esc(j.current)}</b>; saved as ${esc(j.backup)}).<br>
+                        <span class="text-emerald-400">${c.sensors.length} sensor${c.sensors.length !== 1 ? "s" : ""} carry over</span>${c.sensors.length ? ": " + c.sensors.map(esc).join(", ") : ""}${c.network ? "" : " · <span class=\"text-amber-400\">no network identity found</span>"}.
+                        ${j.dropped.length ? `<div class="mt-2 text-amber-400">Not carried over${repair.length ? ` (pair ${repair.map(x => esc(x.mac)).join(", ")} again afterwards)` : ""}:<ul class="list-disc ml-5">${j.dropped.map(x => `<li>${esc(x.what)}: ${esc(x.why)}</li>`).join("")}</ul></div>` : ""}`;
+                    buttons = `<button onclick="fwConfirm()" class="py-1.5 px-4 bg-emerald-700 hover:bg-emerald-600 text-white text-xs font-semibold rounded-lg">Install now</button>
+                        <button onclick="fwCancel()" class="py-1.5 px-4 bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold rounded-lg border border-slate-700">Cancel</button>`;
+                    break;
+                }
+                case "flash": body = j.kind === "relay"
+                    ? `Uploading to the relay (it was running ${esc(j.current)}).${pct !== null ? ` ${pct}%` : ""}`
+                    : `Writing (${esc(j.phase || "starting")}). Don't unplug the dongle.${pct !== null ? ` ${pct}%` : ""}`; break;
+                case "restart": body = "The relay is restarting into the new firmware and updating its radio; it reconnects in about a minute."; break;
+                case "replug": body = '<span class="text-amber-400 font-semibold">Written and verified. Unplug the dongle and plug it back in.</span>'; break;
+                case "done": body = `<span class="text-emerald-400">Done.</span> ${j.kind === "relay" ? `The relay runs ${esc(j.current)}.` : j.kind === "restore" ? "The dongle runs stock firmware again; sensors paired since the backup need pairing again." : "The dongle runs OpenWyzeSense; its features stay off until turned on in the openwyzesense config section."}
+                        ${j.dropped.filter(x => x.mac).length ? `<span class="text-amber-400">Pair ${j.dropped.filter(x => x.mac).map(x => esc(x.mac)).join(", ")} again.</span>` : ""}`;
+                    buttons = dismiss; break;
+                case "failed": body = `<span class="text-rose-400">Failed: ${esc(j.message)}</span>`; buttons = dismiss; break;
+            }
+            return `<div class="bg-slate-900 rounded-2xl border border-emerald-900 shadow-xl px-5 py-4 mb-4">
+                <div class="font-bold text-sm text-emerald-400 break-words">🔧 ${what} · dongle ${esc(dongleName(j.dongle))}</div>
+                <div class="text-xs text-slate-400 mt-1 break-words">${body}</div>${bar}
+                ${buttons ? `<div class="flex flex-wrap gap-2 mt-3">${buttons}</div>` : ""}
+            </div>`;
+        }
+
         // ===== Load / render =====
         function updateHeader() {
             const dot = document.getElementById("status-dot"), txt = document.getElementById("status-text");
@@ -1714,6 +3016,20 @@ const HTML_CONTENT: &str = concat!(r##"
                 txt.innerText = "No dongles";
                 badge.className = "flex items-center space-x-2 bg-slate-800 px-3 py-1.5 rounded-full text-xs font-semibold text-slate-400";
             }
+            const ub = document.getElementById("updates-btn"), ut = document.getElementById("updates-btn-text");
+            const sum = fwData.summary || {};
+            if (ub && ut) {
+                if (sum.pending_sensors) {
+                    ut.innerText = `OTA (${sum.pending_sensors} active)`;
+                    ub.className = "inline-flex items-center gap-1.5 bg-sky-950/60 hover:bg-sky-900/60 border border-sky-700/60 px-3 py-1.5 rounded-full text-xs font-semibold text-sky-300 transition";
+                } else if (sum.total_updates) {
+                    ut.innerText = `Updates (${sum.total_updates})`;
+                    ub.className = "inline-flex items-center gap-1.5 bg-emerald-950/60 hover:bg-emerald-900/60 border border-emerald-700/60 px-3 py-1.5 rounded-full text-xs font-semibold text-emerald-300 transition";
+                } else {
+                    ut.innerText = "OTA";
+                    ub.className = "inline-flex items-center gap-1.5 bg-slate-800 hover:bg-slate-700 border border-slate-700 px-3 py-1.5 rounded-full text-xs font-semibold text-slate-300 transition";
+                }
+            }
         }
 
         function render() {
@@ -1721,26 +3037,37 @@ const HTML_CONTENT: &str = concat!(r##"
             const dongles = donglesData.dongles || [];
             const orphans = donglesData.unassociated_sensors || [];
             if (!dongles.length && !orphans.length) {
-                c.innerHTML = `<div class="text-center py-16"><div class="text-4xl mb-3">📡</div>
+                c.innerHTML = fwJobCard() + updatesBanner() + `<div class="text-center py-16"><div class="text-4xl mb-3">📡</div>
                     <div class="text-slate-400 text-sm">No dongles connected</div>
                     <div class="text-slate-600 text-xs mt-1">Connect a USB dongle or start a WebSocket bridge</div></div>`;
                 return;
             }
-            c.innerHTML = gatewaysCard(dongles)
+            c.innerHTML = fwJobCard()
+                + updatesBanner()
+                + gatewaysCard(dongles)
                 + sensorsCard(dongles, orphans);
         }
 
         function editingInline() {
             const el = document.activeElement;
             const c = document.getElementById("dongles-container");
-            return !!(el && c && c.contains(el) && (el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.tagName === "SELECT"));
+            const m = document.getElementById("ota-manager-modal");
+            const inMain = !!(el && c && c.contains(el) && (el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.tagName === "SELECT"));
+            const inModal = !!(el && m && m.contains(el) && (el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.tagName === "SELECT"));
+            return inMain || inModal;
         }
 
         async function loadDongles() {
             try {
-                const r = await fetch(`${API}/api/dongles`);
+                const [r, fr, rr] = await Promise.all([
+                    fetch(`${API}/api/dongles`),
+                    fetch(`${API}/api/firmware`),
+                    fetch(`${API}/api/roaming`),
+                ]);
                 if (!r.ok) throw new Error(`HTTP ${r.status}`);
                 donglesData = await r.json();
+                fwData = await fr.json().catch(() => fwData);
+                roamingData = await rr.json().catch(() => roamingData);
                 // Reflect a scan started or stopped; clean up timers and confirm new or re-paired sensors.
                 (donglesData.dongles || []).forEach(d => {
                     const ss = scanState[d.mac];
@@ -1765,6 +3092,7 @@ const HTML_CONTENT: &str = concat!(r##"
                 updateHeader();
                 if (editingInline()) { pendingRender = true; return; }
                 render();
+                renderOtaManager();
                 pendingRender = false;
             } catch (e) {
                 document.getElementById("dongles-container").innerHTML = `<div class="text-center text-sm text-rose-500 py-12">Failed to load</div>`;
@@ -1922,6 +3250,8 @@ mod tests {
             dongle_status_tx,
             bridge_auth_token: None,
             bridge,
+            roaming: None,
+            firmware: None,
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -2047,8 +3377,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn api_raw_handles_standard_and_ack_only_commands() {
-        let dongle = VirtualDongle::new("DONGLE01", "V1.0");
+    async fn api_raw_handles_standard_ows_and_ack_only_commands() {
+        use crate::protocol::ows::{self, NetworkIdentity};
+        let net = NetworkIdentity { pan: 0x65FE, short: 0x0000, ext: 0x00124B00E2E0000A };
+        let dongle = VirtualDongle::new("DONGLE01", "OWS").with_ows(net, vec![]);
 
         let (event_tx, _event_rx) = tokio::sync::mpsc::channel(64);
         let (dongle_status_tx, _dongle_status_rx) = tokio::sync::mpsc::channel(16);
@@ -2072,6 +3404,8 @@ mod tests {
             dongle_status_tx,
             bridge_auth_token: None,
             bridge: fast_settings(),
+            roaming: None,
+            firmware: None,
         });
 
         // 1. Standard command: CMD_GET_MAC (0x4304 -> 0x4305)
@@ -2088,7 +3422,21 @@ mod tests {
         .into_response();
         assert_eq!(resp.status(), StatusCode::OK);
 
-        // 2. ACK-only command: CMD_SEND_KEYPAD (0x5353 -> ACK(0x5353))
+        // 2. OpenWyzeSense command: CMD_OWS (0x53F0 [0x01] -> 0x53F1 [0x01, ...])
+        let ows_probe = Packet::new_async((ows::CMD_OWS & 0xFF) as u8, vec![ows::SUB_FLAGS]).to_bytes();
+        let resp = tokio::time::timeout(
+            Duration::from_millis(500),
+            send_raw_packet(
+                State(Arc::clone(&state)),
+                Json(RawPacketRequest { bytes: ows_probe, dongle_mac: "DONGLE01".to_string() }),
+            ),
+        )
+        .await
+        .expect("0x53F0 via /api/raw must not time out waiting for 0x53F1")
+        .into_response();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // 3. ACK-only command: CMD_SEND_KEYPAD (0x5353 -> ACK(0x5353))
         dongle.replay_transport().register_response(
             commands::CMD_SEND_KEYPAD,
             Packet::new_ack(commands::CMD_SEND_KEYPAD).to_bytes(),
@@ -2195,6 +3543,8 @@ mod tests {
             dongle_status_tx,
             bridge_auth_token: None,
             bridge: fast_settings(),
+            roaming: None,
+            firmware: None,
         });
 
         let d1 = VirtualDongle::new("DONGLE01", "V1.0");
@@ -2271,6 +3621,8 @@ mod tests {
             dongle_status_tx,
             bridge_auth_token: None,
             bridge: fast_settings(),
+            roaming: None,
+            firmware: None,
         });
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2343,6 +3695,8 @@ mod tests {
             dongle_status_tx,
             bridge_auth_token: None,
             bridge: fast_settings(),
+            firmware: None,
+            roaming: None,
         });
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2519,6 +3873,8 @@ vm.runInContext(scriptCode, ctx);
             dongle_status_tx,
             bridge_auth_token: None,
             bridge: fast_settings(),
+            firmware: None,
+            roaming: None,
         });
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2864,6 +4220,8 @@ vm.runInContext(scriptCode, ctx);
             dongle_status_tx,
             bridge_auth_token: None,
             bridge: fast_settings(),
+            firmware: None,
+            roaming: None,
         });
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

@@ -1,0 +1,853 @@
+//! OpenWyzeSense gateway extensions: `0x53F0` (host → gateway) / `0x53F1`
+//! (gateway → host), each multiplexed by a sub-ID in the first payload byte.
+//!
+//! Only stock-incompatible gateways running OpenWyzeSense firmware answer
+//! these; a stock dongle stays silent, which is how the host tells them apart.
+//! Spec: OpenWyzeSense `docs/roaming.md` and issue https://github.com/HclX/openwyzesense/issues/41.
+
+pub const CMD_OWS: u16 = 0x53F0;
+pub const CMD_OWS_RESPONSE: u16 = 0x53F1;
+
+pub const SUB_FLAGS: u8 = 0x01;
+pub const SUB_BUILD_INFO: u8 = 0x02;
+pub const SUB_NETWORK: u8 = 0x04;
+pub const SUB_NV: u8 = 0x06;
+pub const SUB_NET_KEY: u8 = 0x07;
+pub const SUB_OTA_OFFER: u8 = 0x10;
+pub const SUB_OTA_NEED: u8 = 0x11;
+pub const SUB_OTA_DATA: u8 = 0x12;
+pub const SUB_OTA_DONE: u8 = 0x13;
+pub const SUB_OVERHEARD: u8 = 0x20;
+pub const SUB_OVERHEARD_SEALED: u8 = 0x21;
+pub const SUB_ADDR_RANGE: u8 = 0x23;
+pub const SUB_SENSOR_INFO: u8 = 0x24;
+pub const SUB_REQ_SENSOR_INFO: u8 = 0x25;
+pub const SUB_SENSOR_DEBUG: u8 = 0x26;
+pub const SUB_GW_BOOT: u8 = 0x27;
+
+pub const NV_ADD_SENSOR: u8 = 0x03;
+pub const NV_GET_SENSOR: u8 = 0x04;
+
+pub const FLAG_DEDUP: u32 = 1 << 0;
+pub const FLAG_OTA: u32 = 1 << 2;
+pub const FLAG_FIX_ZERO_MAC: u32 = 1 << 1;
+pub const FLAG_ANNOUNCE: u32 = 1 << 3;
+pub const FLAG_ROAM: u32 = 1 << 4;
+/// The flags this host sets from its configuration; others (OTA) it leaves alone.
+pub const MANAGED_FLAGS: u32 = FLAG_DEDUP | FLAG_FIX_ZERO_MAC | FLAG_ANNOUNCE | FLAG_ROAM;
+
+pub const STATUS_OK: u8 = 0x00;
+
+/// Lowest and highest short addresses a gateway may hand out.
+pub const ADDR_FIRST: u16 = 0x0001;
+pub const ADDR_LAST: u16 = 0xFFFD;
+
+/// The key a `0x53F1` reply completes in the engine's pending-request map.
+/// Replies are told apart by sub-ID, so each sub-ID gets its own slot; the
+/// `0xF1` high byte cannot collide with a `0x43xx`/`0x53xx` command.
+pub fn response_key(sub: u8) -> u16 {
+    0xF100 | sub as u16
+}
+
+/// A v1 contact reports an all-zero MAC (OpenWyzeSense known-issues.md §1).
+pub fn is_zero_mac(mac: &str) -> bool {
+    mac.bytes().all(|b| b == 0) || mac == "00000000"
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Flags {
+    pub enabled: u32,
+    pub supported: u32,
+}
+
+/// `[0x01, enabled_be32, supported_be32]`
+pub fn parse_flags(p: &[u8]) -> Result<Flags, String> {
+    if p.len() < 9 || p[0] != SUB_FLAGS {
+        return Err(format!("bad flags reply: {:02x?}", p));
+    }
+    Ok(Flags {
+        enabled: u32::from_be_bytes([p[1], p[2], p[3], p[4]]),
+        supported: u32::from_be_bytes([p[5], p[6], p[7], p[8]]),
+    })
+}
+
+/// Request payload for `OWS_SUB_NET_KEY` (`0x07`): `[]` to query, or `[key(16)]` to push into RAM.
+pub fn build_net_key(key: Option<[u8; 16]>) -> Vec<u8> {
+    let mut p = Vec::with_capacity(17);
+    p.push(SUB_NET_KEY);
+    if let Some(k) = key {
+        p.extend_from_slice(&k);
+    }
+    p
+}
+
+/// Reply to `OWS_SUB_NET_KEY` (`0x07`): `[0x07, has_key(1)]`.
+pub fn parse_net_key(p: &[u8]) -> Result<bool, String> {
+    if p.len() < 2 || p[0] != SUB_NET_KEY {
+        return Err(format!("bad net_key reply: {:02x?}", p));
+    }
+    Ok(p[1] != 0)
+}
+
+/// The coordinator identity a gateway presents to sensors. Gateways sharing
+/// one can hand sensors to each other without re-pairing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct NetworkIdentity {
+    pub pan: u16,
+    pub short: u16,
+    pub ext: u64,
+}
+
+impl std::fmt::Display for NetworkIdentity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "PAN {:04X} / {:04X} / {:016X}", self.pan, self.short, self.ext)
+    }
+}
+
+/// `[0x04, status, pan_le16, short_le16, ext_le64]`
+pub fn parse_network(p: &[u8]) -> Result<NetworkIdentity, String> {
+    if p.len() < 14 || p[0] != SUB_NETWORK {
+        return Err(format!("bad network reply: {:02x?}", p));
+    }
+    if p[1] != STATUS_OK {
+        return Err(format!("network read refused (status {:02X})", p[1]));
+    }
+    Ok(NetworkIdentity {
+        pan: u16::from_le_bytes([p[2], p[3]]),
+        short: u16::from_le_bytes([p[4], p[5]]),
+        ext: u64::from_le_bytes(p[6..14].try_into().unwrap()),
+    })
+}
+
+/// What a gateway says about its firmware (`OWS_SUB_BUILD_INFO`, pages 0..2).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct BuildInfo {
+    pub id: String,
+    pub product: String,
+    pub app: String,
+    pub board: String,
+    pub version: String,
+}
+
+const BUILD_INFO_MAGIC: u32 = 0x4253_574F; // "OWSB"
+
+fn c_str(b: &[u8]) -> String {
+    let end = b.iter().position(|c| *c == 0).unwrap_or(b.len());
+    String::from_utf8_lossy(&b[..end]).to_string()
+}
+
+/// Pages are the `0x53F1` payloads (sub-ID included): 53, 55 and 27 bytes.
+/// Page 2 (the rest of a long version string) is optional.
+pub fn parse_build_info(p0: &[u8], p1: &[u8], p2: Option<&[u8]>) -> Result<BuildInfo, String> {
+    let page = |p: &'_ [u8], len: usize| -> Option<Vec<u8>> {
+        (p.len() == len && p[0] == SUB_BUILD_INFO).then(|| p[1..].to_vec())
+    };
+    let (p0, p1) = match (page(p0, 53), page(p1, 55)) {
+        (Some(a), Some(b)) => (a, b),
+        _ => return Err("bad build-info pages".into()),
+    };
+    if u32::from_le_bytes(p0[0..4].try_into().unwrap()) != BUILD_INFO_MAGIC || p0[4] != 1 || p0[8..16] != p1[..8] {
+        return Err("build-info pages do not match".into());
+    }
+    let mut version = p1[32..54].to_vec();
+    if let Some(p2) = p2.and_then(|p| page(p, 27)).filter(|p| p[..8] == p0[8..16]) {
+        version.extend_from_slice(&p2[8..26]);
+    }
+    Ok(BuildInfo {
+        id: p0[8..16].iter().map(|b| format!("{:02x}", b)).collect(),
+        product: c_str(&p0[16..40]),
+        app: c_str(&p0[40..52]),
+        board: c_str(&p1[8..32]),
+        version: c_str(&version),
+    })
+}
+
+/// One entry of a gateway's sensor table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NvSensor {
+    pub mac: String,
+    pub short: u16,
+    /// Sensor type byte, 0 when the gateway has not learned it.
+    pub sensor_type: u8,
+}
+
+/// Request payload for `OWS_NV_GET_SENSOR`.
+pub fn build_get_sensor(index: u8) -> Vec<u8> {
+    vec![SUB_NV, NV_GET_SENSOR, index]
+}
+
+/// Reply to `OWS_NV_GET_SENSOR`:
+/// `[0x06, 0x04, status, count, index, sub_le16, mac8, short_le16, type]`.
+/// Returns the table size and the entry (`None` once `index` is past the end).
+pub fn parse_get_sensor(p: &[u8]) -> Result<(u8, u8, Option<NvSensor>), String> {
+    if p.len() < 5 || p[0] != SUB_NV || p[1] != NV_GET_SENSOR {
+        return Err(format!("bad get-sensor reply: {:02x?}", p));
+    }
+    let (count, index) = (p[3], p[4]);
+    if p[2] != STATUS_OK {
+        return Ok((count, index, None));
+    }
+    if p.len() < 18 {
+        return Err(format!("short get-sensor reply: {:02x?}", p));
+    }
+    let mac = String::from_utf8(p[7..15].to_vec()).map_err(|_| "non-ASCII MAC in sensor table".to_string())?;
+    Ok((
+        count,
+        index,
+        Some(NvSensor { mac, short: u16::from_le_bytes([p[15], p[16]]), sensor_type: p[17] }),
+    ))
+}
+
+/// Request payload for `OWS_NV_ADD_SENSOR`: `[0x06, 0x03, mac8, short_le16, type]`.
+pub fn build_add_sensor(mac: &str, short: u16, sensor_type: u8) -> Result<Vec<u8>, String> {
+    if mac.len() != 8 {
+        return Err(format!("MAC {:?} is not 8 characters", mac));
+    }
+    let mut p = vec![SUB_NV, NV_ADD_SENSOR];
+    p.extend_from_slice(mac.as_bytes());
+    p.extend_from_slice(&short.to_le_bytes());
+    p.push(sensor_type);
+    Ok(p)
+}
+
+/// Reply to `OWS_NV_ADD_SENSOR`: `[0x06, 0x03, status, count]` → status.
+pub fn parse_add_sensor(p: &[u8]) -> Result<u8, String> {
+    if p.len() < 3 || p[0] != SUB_NV || p[1] != NV_ADD_SENSOR {
+        return Err(format!("bad add-sensor reply: {:02x?}", p));
+    }
+    Ok(p[2])
+}
+
+/// Request payload for `OWS_SUB_ADDR_RANGE` (set).
+pub fn build_addr_range(first: u16, last: u16) -> Vec<u8> {
+    let mut p = vec![SUB_ADDR_RANGE];
+    p.extend_from_slice(&first.to_le_bytes());
+    p.extend_from_slice(&last.to_le_bytes());
+    p
+}
+
+/// `[0x23, status, first_le16, last_le16]`
+pub fn parse_addr_range(p: &[u8]) -> Result<(u8, u16, u16), String> {
+    if p.len() < 6 || p[0] != SUB_ADDR_RANGE {
+        return Err(format!("bad address-range reply: {:02x?}", p));
+    }
+    Ok((p[1], u16::from_le_bytes([p[2], p[3]]), u16::from_le_bytes([p[4], p[5]])))
+}
+
+/// `OWS_SUB_OVERHEARD`: `[0x20, short_le16, <the 0x5319 payload>]` → (short, 0x5319 payload).
+pub fn parse_overheard(p: &[u8]) -> Result<(u16, &[u8]), String> {
+    if p.len() < 3 || p[0] != SUB_OVERHEARD {
+        return Err(format!("bad overheard report: {:02x?}", p));
+    }
+    Ok((u16::from_le_bytes([p[1], p[2]]), &p[3..]))
+}
+
+/// The address range a gateway gets right before it pairs: everything above
+/// the highest short address any gateway in the network already uses, so the
+/// new sensor cannot collide with one paired elsewhere.
+pub fn pairing_range<'a>(shorts: impl IntoIterator<Item = &'a u16>) -> Option<(u16, u16)> {
+    let max = shorts.into_iter().copied().filter(|s| *s <= ADDR_LAST).max().unwrap_or(0);
+    let first = max.checked_add(1)?.max(ADDR_FIRST);
+    (first <= ADDR_LAST).then_some((first, ADDR_LAST))
+}
+
+/// OpenWyzeSense slot image version (`major << 24 | minor << 16 | patch << 8 | commits`),
+/// matching `openwyzesense/firmware/image_version.cmake` and the sensor's unsigned `>` check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize)]
+pub struct OwsVersion(pub u32);
+
+impl OwsVersion {
+    pub const fn new(major: u8, minor: u8, patch: u8, commits: u8) -> Self {
+        Self(
+            ((major as u32) << 24)
+                | ((minor as u32) << 16)
+                | ((patch as u32) << 8)
+                | (commits as u32),
+        )
+    }
+
+    pub const fn major(self) -> u8 {
+        (self.0 >> 24) as u8
+    }
+
+    pub const fn minor(self) -> u8 {
+        (self.0 >> 16) as u8
+    }
+
+    pub const fn patch(self) -> u8 {
+        (self.0 >> 8) as u8
+    }
+
+    pub const fn commits(self) -> u8 {
+        self.0 as u8
+    }
+
+    /// Parses `"v0.2.8"`, `"0.2.8"`, `"v0.2.8+3"`, `"v0.2.8-3-gabcdef"`, `"0.0.0+21"`,
+    /// or `"v0.2.8-rc1"` (pre-release suffix is stripped to base `major.minor.patch.0`).
+    pub fn parse(raw: &str) -> Option<Self> {
+        let s = raw.trim().strip_prefix("OWS ").unwrap_or(raw.trim());
+        let s = s.strip_prefix("OpenWyzeSense ").unwrap_or(s);
+        let s = s.strip_prefix('v').unwrap_or(s);
+        // Strip trailing descriptive tokens (e.g. "v0.2.7 (ota_0)")
+        let token = s.split_whitespace().next()?;
+        let (base, commits) = if let Some((b, c)) = token.split_once('+') {
+            (b, c.parse::<u8>().ok()?)
+        } else if let Some((b, rest)) = token.split_once('-') {
+            // git describe: "0.2.8-3-gabcdef" -> commits = 3; pre-release "0.2.8-rc1" -> commits = 0
+            let first = rest.split('-').next().unwrap_or("");
+            let c = first.parse::<u8>().unwrap_or(0);
+            (b, c)
+        } else {
+            (token, 0)
+        };
+        let mut parts = base.split('.');
+        let major: u8 = parts.next()?.parse().ok()?;
+        let minor: u8 = parts.next()?.parse().ok()?;
+        let patch: u8 = parts.next()?.parse().ok()?;
+        if parts.next().is_some() {
+            return None;
+        }
+        Some(Self::new(major, minor, patch, commits))
+    }
+
+    /// Formats as `"v0.2.8"`, `"v0.2.8+3"`, or `"0.0.0+21"` for legacy commit-count builds.
+    pub fn format_short(self) -> String {
+        if self.major() == 0 && self.minor() == 0 && self.patch() == 0 {
+            format!("0.0.0+{}", self.commits())
+        } else if self.commits() == 0 {
+            format!("v{}.{}.{}", self.major(), self.minor(), self.patch())
+        } else {
+            format!("v{}.{}.{}+{}", self.major(), self.minor(), self.patch(), self.commits())
+        }
+    }
+}
+
+impl std::fmt::Display for OwsVersion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.format_short())
+    }
+}
+
+/// Canonical metadata for a known OpenWyzeSense hardware board.
+///
+/// Sensors and `.img` headers carry the compact 4-byte `CRC-32(firmware_name)`
+/// (matching `BOARD_NAME` in `openwyzesense/firmware/boards/*/board_config.h`);
+/// the host maps that CRC back to human-readable board/directory/product names
+/// for storage layouts, UI display, and logging.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BoardSpec {
+    /// Exact `BOARD_NAME` string compiled into CC1310 firmware (hashed to `board_id`).
+    pub firmware_name: &'static str,
+    /// Directory / slug name used in manifests, paths, and logs (e.g. `"wyze_contact_v1"`).
+    pub slug: &'static str,
+    /// Short OTA board key used by sensor OTA workflows (e.g. `"contact-v1"`).
+    pub short_name: Option<&'static str>,
+    /// Canonical OpenWyzeSense product name (e.g. `"sensor-contact-v1"`).
+    pub product: &'static str,
+}
+
+/// Known OpenWyzeSense boards (matching `openwyzesense/firmware/boards/*/board_config.h`).
+pub const KNOWN_BOARDS: &[BoardSpec] = &[
+    BoardSpec {
+        firmware_name: "Wyze Sense v1 contact",
+        slug: "wyze_contact_v1",
+        short_name: Some("contact-v1"),
+        product: "sensor-contact-v1",
+    },
+    BoardSpec {
+        firmware_name: "Wyze Sense v1 motion",
+        slug: "wyze_motion_v1",
+        short_name: Some("motion-v1"),
+        product: "sensor-motion-v1",
+    },
+    BoardSpec {
+        firmware_name: "Wyze Sense v2 leak",
+        slug: "wyze_leak",
+        short_name: Some("leak-v2"),
+        product: "sensor-leak-v2",
+    },
+    BoardSpec {
+        firmware_name: "Wyze Sense v2 climate",
+        slug: "wyze_climate",
+        short_name: Some("climate-v2"),
+        product: "sensor-climate-v2",
+    },
+    BoardSpec {
+        firmware_name: "LAUNCHXL-CC1310",
+        slug: "launchxl_cc1310",
+        short_name: Some("launchpad"),
+        product: "sensor-launchpad",
+    },
+    BoardSpec {
+        firmware_name: "Wyze Sense dongle",
+        slug: "wyze_dongle",
+        short_name: None,
+        product: "gateway-dongle",
+    },
+    BoardSpec {
+        firmware_name: "host",
+        slug: "host",
+        short_name: None,
+        product: "host",
+    },
+];
+
+/// Raw IEEE CRC-32 used by OpenWyzeSense (`boot_board_id(BOARD_NAME)`).
+pub fn crc32_ieee(bytes: &[u8]) -> u32 {
+    let mut crc: u32 = 0xFFFF_FFFF;
+    for &b in bytes {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+/// Looks up a known board by its `firmware_name`, `slug`, `short_name`, or `product`.
+pub fn board_spec_by_name(name: &str) -> Option<&'static BoardSpec> {
+    KNOWN_BOARDS.iter().find(|spec| {
+        spec.firmware_name == name
+            || spec.slug == name
+            || spec.product == name
+            || spec.short_name == Some(name)
+    })
+}
+
+/// Looks up a known board by its 4-byte `board_id` (`CRC-32(BOARD_NAME)`).
+pub fn board_spec_of(board_id: u32) -> Option<&'static BoardSpec> {
+    KNOWN_BOARDS
+        .iter()
+        .find(|spec| crc32_ieee(spec.firmware_name.as_bytes()) == board_id)
+}
+
+/// Computes the OpenWyzeSense `board_id` (`CRC-32(BOARD_NAME)`).
+///
+/// Accepts any known alias (`"Wyze Sense v1 contact"`, `"wyze_contact_v1"`,
+/// `"contact-v1"`, `"sensor-contact-v1"`), falling back to raw `CRC-32(name)`
+/// for unrecognized custom boards.
+pub fn board_id_of(name: &str) -> u32 {
+    let canonical = board_spec_by_name(name).map_or(name, |spec| spec.firmware_name);
+    crc32_ieee(canonical.as_bytes())
+}
+
+/// Maps a known OpenWyzeSense `board_id` to its canonical slug/directory name
+/// (e.g. `0x84892881` -> `Some("wyze_contact_v1")`).
+pub fn board_name_of(board_id: u32) -> Option<&'static str> {
+    board_spec_of(board_id).map(|spec| spec.slug)
+}
+
+/// Maps a known OpenWyzeSense `board_id` to its firmware display name
+/// (e.g. `0x84892881` -> `Some("Wyze Sense v1 contact")`).
+pub fn board_display_name_of(board_id: u32) -> Option<&'static str> {
+    board_spec_of(board_id).map(|spec| spec.firmware_name)
+}
+
+/// Maps a known OpenWyzeSense `board_id` to its canonical product name
+/// (e.g. `0x84892881` -> `Some("sensor-contact-v1")`).
+pub fn product_of_board_id(board_id: u32) -> Option<&'static str> {
+    board_spec_of(board_id).map(|spec| spec.product)
+}
+
+/// Maps an OpenWyzeSense board name, slug, or product to the short sensor OTA board key.
+pub fn short_board_name(board_name: &str) -> Option<&'static str> {
+    board_spec_by_name(board_name).and_then(|spec| spec.short_name)
+}
+
+/// Identity and firmware metadata reported by an OpenWyzeSense sensor (`APP_OWS_INFO` `0xC4`
+/// forwarded by the gateway as `0x53F1` sub `0x24` `OWS_SUB_SENSOR_INFO`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SensorInfo {
+    pub mac: String,
+    pub schema: u8,
+    /// Active OTA slot: `Some(0)` = Slot A, `Some(1)` = Slot B, `None` = single-image (not OTA-capable).
+    pub slot: Option<u8>,
+    /// Whether the running slot has confirmed itself (60 s + gateway ACK).
+    pub confirmed: bool,
+    pub gw_ours: bool,
+    pub ota_window: bool,
+    pub sensor_type: u8,
+    /// Unsigned 32-bit image version (`OwsVersion`).
+    pub version_u32: u32,
+    /// Board ID (CRC-32 of board name, e.g. `board_id_of("wyze_contact_v1")`).
+    pub board_id: u32,
+    #[serde(default)]
+    pub rssi: i8,
+    /// Host UNIX timestamp (seconds) when this info packet was received.
+    #[serde(default)]
+    pub reported_at: u64,
+}
+
+impl SensorInfo {
+    pub fn version(&self) -> OwsVersion {
+        OwsVersion(self.version_u32)
+    }
+
+    pub fn version_string(&self) -> String {
+        self.version().format_short()
+    }
+
+    pub fn board_name(&self) -> Option<&'static str> {
+        board_name_of(self.board_id)
+    }
+
+    pub fn board_display_name(&self) -> Option<&'static str> {
+        board_display_name_of(self.board_id)
+    }
+
+    pub fn product_name(&self) -> Option<&'static str> {
+        product_of_board_id(self.board_id)
+    }
+
+    pub fn slot_label(&self) -> &'static str {
+        match self.slot {
+            Some(0) => "A",
+            Some(1) => "B",
+            _ => "single",
+        }
+    }
+}
+
+/// Parses `OWS_SUB_SENSOR_INFO` (`0x53F1` payload, 32 bytes):
+/// `[0x24, time_be64(8), pt[0..22](22), rssi(1)]`
+/// where `pt = [0xC4, mac(8), schema(1), flags(1), sensor_type(1), version_be32(4), board_id_be32(4), 0, 0]`.
+pub fn parse_sensor_info(p: &[u8]) -> Result<SensorInfo, String> {
+    if p.len() < 32 || p[0] != SUB_SENSOR_INFO {
+        return Err(format!("bad sensor-info packet (len={}, sub={:?})", p.len(), p.first()));
+    }
+    let pt = &p[9..31];
+    if pt[0] != 0xC4 {
+        return Err(format!("unexpected sensor-info opcode 0x{:02X}", pt[0]));
+    }
+    let mac = String::from_utf8(pt[1..9].to_vec())
+        .map_err(|_| "non-ASCII MAC in sensor-info".to_string())?;
+    let schema = pt[9];
+    let flags = pt[10];
+    let slot = match flags & 0x03 {
+        1 => Some(0),
+        2 => Some(1),
+        _ => None,
+    };
+    let confirmed = (flags & (1 << 2)) != 0;
+    let gw_ours = (flags & (1 << 3)) != 0;
+    let ota_window = (flags & (1 << 4)) != 0;
+    let sensor_type = pt[11];
+    let version_u32 = u32::from_be_bytes([pt[12], pt[13], pt[14], pt[15]]);
+    let board_id = u32::from_be_bytes([pt[16], pt[17], pt[18], pt[19]]);
+    let rssi = p[31] as i8;
+    let reported_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    Ok(SensorInfo {
+        mac,
+        schema,
+        slot,
+        confirmed,
+        gw_ours,
+        ota_window,
+        sensor_type,
+        version_u32,
+        board_id,
+        rssi,
+        reported_at,
+    })
+}
+
+/// Request payload for `OWS_SUB_REQ_SENSOR_INFO`: `[0x25, mac(8)]`.
+/// Short addresses stay strictly inside the radio link layer and are never exposed to the host.
+pub fn build_req_sensor_info(mac: &str) -> Result<Vec<u8>, String> {
+    let up = mac.to_ascii_uppercase();
+    if up.len() != 8 {
+        return Err(format!("MAC {:?} is not 8 characters", mac));
+    }
+    let mut p = Vec::with_capacity(9);
+    p.push(SUB_REQ_SENSOR_INFO);
+    p.extend_from_slice(up.as_bytes());
+    Ok(p)
+}
+
+/// Reply to `OWS_SUB_REQ_SENSOR_INFO`: `[0x25, status]`.
+pub fn parse_req_sensor_info(p: &[u8]) -> Result<u8, String> {
+    if p.len() < 2 || p[0] != SUB_REQ_SENSOR_INFO {
+        return Err(format!("bad req-sensor-info reply: {:02x?}", p));
+    }
+    Ok(p[1])
+}
+
+/// Arbitrary debug payload uplink reported by an OpenWyzeSense sensor
+/// (`APP_OWS_DEBUG` `0xC5`, forwarded by the gateway as `0x53F1` sub `0x26`).
+/// Only emitted by sensors compiled with `OWS_BAT_DEBUG=1` (off by default).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SensorDebug {
+    pub timestamp_ms: u64,
+    pub mac: String,
+    pub data: Vec<u8>,
+    pub rssi: i8,
+}
+
+/// Parses `OWS_SUB_SENSOR_DEBUG` (`0x53F1` payload):
+/// `[0x26, time_be64(8), mac(8), len(1), data(len), rssi(1)]`.
+pub fn parse_sensor_debug(p: &[u8]) -> Result<SensorDebug, String> {
+    if p.len() < 19 || p[0] != SUB_SENSOR_DEBUG {
+        return Err(format!("bad sensor-debug packet (len={}, sub={:?})", p.len(), p.first()));
+    }
+    let len = p[17] as usize;
+    if len > 18 || p.len() < 19 + len {
+        return Err(format!("bad sensor-debug length {} in {} bytes", len, p.len()));
+    }
+    let timestamp_ms = u64::from_be_bytes(p[1..9].try_into().unwrap());
+    let mac = String::from_utf8(p[9..17].to_vec())
+        .map_err(|_| "non-ASCII MAC in sensor-debug".to_string())?;
+    Ok(SensorDebug {
+        timestamp_ms,
+        mac,
+        data: p[18..18 + len].to_vec(),
+        rssi: p[18 + len] as i8,
+    })
+}
+
+/// Parses `OWS_SUB_GW_BOOT`: `[0x27, reset_source(1), radio_ok(1)]`.
+pub fn parse_gw_boot(p: &[u8]) -> Result<(u8, bool), String> {
+    if p.len() < 3 || p[0] != SUB_GW_BOOT {
+        return Err(format!("bad gw-boot packet: {:02x?}", p));
+    }
+    Ok((p[1], p[2] != 0))
+}
+
+/// Human-readable CC1310 reset source name for `OWS_SUB_GW_BOOT`.
+pub fn reset_source_name(src: u8) -> &'static str {
+    match src {
+        0 => "PWR_ON",
+        1 => "PIN_RESET",
+        2 => "VDDS_LOSS",
+        3 => "VDD_LOSS",
+        4 => "VDDR_LOSS",
+        5 => "CLK_LOSS",
+        6 => "SYSRESET",
+        7 => "WARMRESET_WDT",
+        _ => "UNKNOWN",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flags_reply() {
+        let f = parse_flags(&[0x01, 0, 0, 0, 0x11, 0, 0, 0, 0x1F]).unwrap();
+        assert_eq!(f, Flags { enabled: FLAG_ROAM | FLAG_DEDUP, supported: 0x1F });
+        assert!(parse_flags(&[0x04, 0, 0, 0, 0, 0, 0, 0, 0]).is_err());
+        assert!(parse_flags(&[0x01, 0, 0]).is_err());
+    }
+
+    #[test]
+    fn network_reply() {
+        let mut p = vec![0x04, 0x00, 0xFE, 0x65, 0x00, 0x00];
+        p.extend_from_slice(&0x00124B00E2E0000Au64.to_le_bytes());
+        let id = parse_network(&p).unwrap();
+        assert_eq!(id, NetworkIdentity { pan: 0x65FE, short: 0, ext: 0x00124B00E2E0000A });
+        p[1] = 0xE0;
+        assert!(parse_network(&p).is_err());
+    }
+
+    #[test]
+    fn get_sensor_reply() {
+        let mut p = vec![0x06, 0x04, 0x00, 2, 1, 0x05, 0x00];
+        p.extend_from_slice(b"77BD514D");
+        p.extend_from_slice(&[0x34, 0x12, 0x0E]);
+        let (count, index, s) = parse_get_sensor(&p).unwrap();
+        assert_eq!((count, index), (2, 1));
+        assert_eq!(s, Some(NvSensor { mac: "77BD514D".into(), short: 0x1234, sensor_type: 0x0E }));
+        // past the end: [0x06, 0x04, refused, count, index]
+        assert_eq!(parse_get_sensor(&[0x06, 0x04, 0xE0, 2, 2]).unwrap(), (2, 2, None));
+    }
+
+    #[test]
+    fn add_sensor_round_trip() {
+        let p = build_add_sensor("77BD514D", 0x4001, 0x0E).unwrap();
+        assert_eq!(p[..2], [0x06, 0x03]);
+        assert_eq!(&p[2..10], b"77BD514D");
+        assert_eq!(p[10..], [0x01, 0x40, 0x0E]);
+        assert!(build_add_sensor("short", 1, 1).is_err());
+        assert_eq!(parse_add_sensor(&[0x06, 0x03, 0x00, 1]).unwrap(), 0);
+    }
+
+    #[test]
+    fn addr_range() {
+        assert_eq!(build_addr_range(0x4000, 0xFFFD), vec![0x23, 0x00, 0x40, 0xFD, 0xFF]);
+        assert_eq!(parse_addr_range(&[0x23, 0, 0x00, 0x40, 0xFD, 0xFF]).unwrap(), (0, 0x4000, 0xFFFD));
+    }
+
+    #[test]
+    fn overheard_report() {
+        let (short, rest) = parse_overheard(&[0x20, 0x01, 0x40, 0xAA, 0xBB]).unwrap();
+        assert_eq!(short, 0x4001);
+        assert_eq!(rest, &[0xAA, 0xBB]);
+        assert!(parse_overheard(&[0x01, 0, 0]).is_err());
+    }
+
+    #[test]
+    fn pairing_range_is_above_every_used_address() {
+        assert_eq!(pairing_range(&[]), Some((0x0001, 0xFFFD)));
+        assert_eq!(pairing_range(&[0x0003, 0x4002, 0x0010]), Some((0x4003, 0xFFFD)));
+        assert_eq!(pairing_range(&[0xFFFC]), Some((0xFFFD, 0xFFFD)));
+        assert_eq!(pairing_range(&[0xFFFD]), None);
+    }
+
+    #[test]
+    fn build_info_pages() {
+        let id = [1u8, 2, 3, 4, 5, 6, 7, 8];
+        let mut p0 = vec![SUB_BUILD_INFO];
+        p0.extend_from_slice(&BUILD_INFO_MAGIC.to_le_bytes());
+        p0.extend_from_slice(&[1, 0, 0, 0]);
+        p0.extend_from_slice(&id);
+        let mut product = b"OpenWyzeSense".to_vec();
+        product.resize(24, 0);
+        p0.extend_from_slice(&product);
+        let mut app = b"gateway".to_vec();
+        app.resize(12, 0);
+        p0.extend_from_slice(&app);
+        assert_eq!(p0.len(), 53);
+        let mut p1 = vec![SUB_BUILD_INFO];
+        p1.extend_from_slice(&id);
+        let mut board = b"host".to_vec();
+        board.resize(24, 0);
+        p1.extend_from_slice(&board);
+        let mut ver = b"0.0.0.47 V1.8 Gateway ".to_vec();
+        ver.resize(22, 0);
+        p1.extend_from_slice(&ver);
+        assert_eq!(p1.len(), 55);
+        let mut p2 = vec![SUB_BUILD_INFO];
+        p2.extend_from_slice(&id);
+        let mut rest = b"GW3U".to_vec();
+        rest.resize(18, 0);
+        p2.extend_from_slice(&rest);
+        let info = parse_build_info(&p0, &p1, Some(&p2)).unwrap();
+        assert_eq!(info.version, "0.0.0.47 V1.8 Gateway GW3U");
+        assert_eq!((info.product.as_str(), info.app.as_str(), info.board.as_str()), ("OpenWyzeSense", "gateway", "host"));
+        assert_eq!(info.id, "0102030405060708");
+        assert_eq!(parse_build_info(&p0, &p1, None).unwrap().version, "0.0.0.47 V1.8 Gateway ");
+        p1[1] = 9;
+        assert!(parse_build_info(&p0, &p1, None).is_err());
+    }
+
+    #[test]
+    fn zero_mac() {
+        assert!(is_zero_mac("\0\0\0\0\0\0\0\0"));
+        assert!(is_zero_mac("00000000"));
+        assert!(!is_zero_mac("77BD514D"));
+    }
+
+    #[test]
+    fn ows_version_parse_and_order() {
+        assert_eq!(OwsVersion::parse("v0.2.8"), Some(OwsVersion::new(0, 2, 8, 0)));
+        assert_eq!(OwsVersion::parse("OWS v0.2.8+3"), Some(OwsVersion::new(0, 2, 8, 3)));
+        assert_eq!(OwsVersion::parse("v0.2.7-4-gabcdef0"), Some(OwsVersion::new(0, 2, 7, 4)));
+        assert_eq!(OwsVersion::parse("v0.2.8 (ota_0)"), Some(OwsVersion::new(0, 2, 8, 0)));
+        assert_eq!(OwsVersion::new(0, 2, 8, 0).format_short(), "v0.2.8");
+        assert_eq!(OwsVersion::new(0, 2, 8, 3).format_short(), "v0.2.8+3");
+        assert_eq!(OwsVersion::new(0, 0, 0, 21).format_short(), "0.0.0+21");
+        assert!(OwsVersion::new(0, 2, 8, 0) > OwsVersion::new(0, 2, 7, 255));
+        assert!(OwsVersion::new(0, 2, 0, 0) > OwsVersion::new(0, 0, 0, 255));
+    }
+
+    #[test]
+    fn board_id_matches_openwyzesense_firmware_names() {
+        assert_eq!(board_id_of("Wyze Sense v1 contact"), 0x8489_2881);
+        assert_eq!(board_id_of("wyze_contact_v1"), 0x8489_2881);
+        assert_eq!(board_id_of("contact-v1"), 0x8489_2881);
+        assert_eq!(board_id_of("sensor-contact-v1"), 0x8489_2881);
+        assert_eq!(board_name_of(0x8489_2881), Some("wyze_contact_v1"));
+        assert_eq!(board_display_name_of(0x8489_2881), Some("Wyze Sense v1 contact"));
+        assert_eq!(product_of_board_id(0x8489_2881), Some("sensor-contact-v1"));
+
+        assert_eq!(board_id_of("Wyze Sense v1 motion"), 0xC961_98DA);
+        assert_eq!(board_id_of("wyze_motion_v1"), 0xC961_98DA);
+        assert_eq!(board_name_of(0xC961_98DA), Some("wyze_motion_v1"));
+
+        assert_eq!(board_id_of("Wyze Sense v2 leak"), 0xEA5F_8330);
+        assert_eq!(board_id_of("wyze_leak"), 0xEA5F_8330);
+        assert_eq!(board_id_of("leak-v2"), 0xEA5F_8330);
+        assert_eq!(board_id_of("sensor-leak-v2"), 0xEA5F_8330);
+        assert_eq!(board_name_of(0xEA5F_8330), Some("wyze_leak"));
+        assert_eq!(product_of_board_id(0xEA5F_8330), Some("sensor-leak-v2"));
+        assert_eq!(short_board_name("wyze_leak"), Some("leak-v2"));
+
+        let climate_id = board_id_of("Wyze Sense v2 climate");
+        assert_eq!(board_id_of("wyze_climate"), climate_id);
+        assert_eq!(board_id_of("climate-v2"), climate_id);
+        assert_eq!(board_id_of("sensor-climate-v2"), climate_id);
+        assert_eq!(board_name_of(climate_id), Some("wyze_climate"));
+        assert_eq!(product_of_board_id(climate_id), Some("sensor-climate-v2"));
+        assert_eq!(short_board_name("wyze_climate"), Some("climate-v2"));
+
+        assert_eq!(board_id_of("LAUNCHXL-CC1310"), 0x8A28_DA17);
+        assert_eq!(board_id_of("launchxl_cc1310"), 0x8A28_DA17);
+        assert_eq!(board_id_of("sensor-launchpad"), 0x8A28_DA17);
+        assert_eq!(board_name_of(0x8A28_DA17), Some("launchxl_cc1310"));
+        assert_eq!(short_board_name("launchxl_cc1310"), Some("launchpad"));
+
+        assert_eq!(board_id_of("Wyze Sense dongle"), 0xAA02_6E9C);
+        assert_eq!(board_id_of("wyze_dongle"), 0xAA02_6E9C);
+        assert_eq!(board_name_of(0xAA02_6E9C), Some("wyze_dongle"));
+    }
+
+    #[test]
+    fn sensor_info_parse_and_request() {
+        let board_id = board_id_of("wyze_contact_v1");
+        assert_eq!(board_id, 0x8489_2881);
+        assert_eq!(board_name_of(board_id), Some("wyze_contact_v1"));
+        let ver = OwsVersion::new(0, 2, 8, 0).0;
+        let mut pkt = vec![SUB_SENSOR_INFO];
+        pkt.extend_from_slice(&0u64.to_be_bytes());
+        pkt.push(0xC4);
+        pkt.extend_from_slice(b"777B42DF");
+        pkt.push(0x01); // schema
+        pkt.push(2 | (1 << 2) | (1 << 3)); // Slot B, confirmed, gw_ours
+        pkt.push(0x01); // ContactV1
+        pkt.extend_from_slice(&ver.to_be_bytes());
+        pkt.extend_from_slice(&board_id.to_be_bytes());
+        pkt.extend_from_slice(&[0, 0]);
+        pkt.push((-58i8) as u8);
+        assert_eq!(pkt.len(), 32);
+
+        let info = parse_sensor_info(&pkt).unwrap();
+        assert_eq!(info.mac, "777B42DF");
+        assert_eq!(info.slot, Some(1));
+        assert_eq!(info.slot_label(), "B");
+        assert!(info.confirmed);
+        assert!(info.gw_ours);
+        assert!(!info.ota_window);
+        assert_eq!(info.version_string(), "v0.2.8");
+        assert_eq!(info.board_name(), Some("wyze_contact_v1"));
+        assert_eq!(info.rssi, -58);
+
+        let req = build_req_sensor_info("777b42df").unwrap();
+        assert_eq!(req.len(), 9);
+        assert_eq!(req[0], SUB_REQ_SENSOR_INFO);
+        assert_eq!(&req[1..9], b"777B42DF");
+        assert!(build_req_sensor_info("short").is_err());
+        assert_eq!(parse_req_sensor_info(&[SUB_REQ_SENSOR_INFO, 0]).unwrap(), 0);
+    }
+
+    #[test]
+    fn sensor_debug_and_gw_boot_parse() {
+        let mut p = vec![SUB_SENSOR_DEBUG];
+        p.extend_from_slice(&1_700_000_000_123u64.to_be_bytes());
+        p.extend_from_slice(b"778C2962");
+        let payload = [0x01u8, 0x0B, 0x0C, 0x09, 0xFE, 0x0A, 0x2D, 0x0B, 0x0C, 0x02, 0xAA, 16, 0x03];
+        p.push(payload.len() as u8);
+        p.extend_from_slice(&payload);
+        p.push((-70i8) as u8);
+        let dbg = parse_sensor_debug(&p).unwrap();
+        assert_eq!(dbg.mac, "778C2962");
+        assert_eq!(dbg.timestamp_ms, 1_700_000_000_123);
+        assert_eq!(dbg.data, payload);
+        assert_eq!(dbg.rssi, -70);
+
+        assert_eq!(parse_gw_boot(&[SUB_GW_BOOT, 7, 1]).unwrap(), (7, true));
+        assert_eq!(reset_source_name(7), "WARMRESET_WDT");
+    }
+}

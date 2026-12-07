@@ -88,6 +88,7 @@ pub async fn handle_gateway_command(
     cmd: GatewayCommand,
     engines: &EnginesMap,
     sensor_manager: &Arc<Mutex<SensorManager>>,
+    roaming: &Option<Arc<crate::roaming::Roaming>>,
     broadcast_tx: &tokio::sync::broadcast::Sender<()>,
 ) {
     match cmd {
@@ -106,6 +107,12 @@ pub async fn handle_gateway_command(
                 map.get(&dongle_mac).cloned()
             };
             if let Some(mut engine) = engine {
+                if let (true, Some(r)) = (enable, roaming) {
+                    if let Err(e) = r.prepare_pairing(&dongle_mac).await {
+                        error!("Not pairing on dongle {}: {}", dongle_mac, e);
+                        return;
+                    }
+                }
                 if engine.set_scan(enable).await.is_ok() {
                     let _ = broadcast_tx.send(());
                     if enable {
@@ -137,6 +144,9 @@ pub async fn handle_gateway_command(
             {
                 let mut manager = sensor_manager.lock().unwrap();
                 let _ = manager.delete_and_persist_sensor(&sensor_mac);
+            }
+            if let Some(r) = roaming {
+                r.remove_sensor(&sensor_mac);
             }
             let _ = broadcast_tx.send(());
         }
@@ -854,6 +864,7 @@ mod tests {
             event_type: 0xEA,
             data: TelemetryData::Keypad { event, rssi: -19, battery: 0x8B, sequence: 1 },
             dongle_mac: None,
+            overheard_short: None,
         };
         sensor.update_from_event(&event(KeypadEvent::Motion(true))).unwrap();
         let payload = sensor.get_state_payload();
@@ -889,7 +900,7 @@ mod tests {
                 die_temperature_c: 22,
                 event_sequence: 0,
             },
-        dongle_mac: None, };
+        dongle_mac: None, overheard_short: None, };
         sensor.update_from_event(&event).unwrap();
         let payload = sensor.get_state_payload();
         assert_eq!(payload["state"], "open");
@@ -917,7 +928,7 @@ mod tests {
                 probe_state: 1,
                 probe_available: true,
             },
-        dongle_mac: None, };
+        dongle_mac: None, overheard_short: None, };
         sensor.update_from_event(&event).unwrap();
         let payload = sensor.get_state_payload();
         assert_eq!(payload["state"], "wet");
@@ -944,7 +955,7 @@ mod tests {
                 probe_state: 0,
                 probe_available: false,
             },
-        dongle_mac: None, };
+        dongle_mac: None, overheard_short: None, };
         sensor.update_from_event(&event).unwrap();
         let payload = sensor.get_state_payload();
         assert_eq!(payload["state"], "dry");
@@ -988,7 +999,7 @@ mod tests {
         )));
         let (broadcast_tx, _) = tokio::sync::broadcast::channel(16);
 
-        handle_gateway_command(cmd, &engines, &sensor_manager, &broadcast_tx).await;
+        handle_gateway_command(cmd, &engines, &sensor_manager, &None, &broadcast_tx).await;
 
         let written = d1.replay_transport().get_written();
         let mut chime_sent = false;
@@ -1077,6 +1088,7 @@ mod tests {
             GatewayCommand::Scan { enable: true, dongle_mac: "DONGLE01".into() },
             &engines,
             &sensor_manager,
+            &None,
             &broadcast_tx,
         )
         .await;
@@ -1088,6 +1100,7 @@ mod tests {
             GatewayCommand::Scan { enable: true, dongle_mac: "DONGLE02".into() },
             &engines,
             &sensor_manager,
+            &None,
             &broadcast_tx,
         )
         .await;
@@ -1104,6 +1117,7 @@ mod tests {
             GatewayCommand::Reload,
             &engines,
             &sensor_manager,
+            &None,
             &broadcast_tx,
         )
         .await;
@@ -1121,6 +1135,7 @@ mod tests {
             GatewayCommand::Delete { sensor_mac: "SENSOR01".into(), dongle_mac: Some("DONGLE01".into()) },
             &engines,
             &sensor_manager,
+            &None,
             &broadcast_tx,
         )
         .await;
