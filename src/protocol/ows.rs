@@ -524,6 +524,9 @@ pub struct SensorInfo {
     pub confirmed: bool,
     pub gw_ours: bool,
     pub ota_window: bool,
+    /// Bit 5 of `APP_OWS_INFO` flags: true when the sensor holds `SL_KEY` and uses AES-CCM `SL_FRAME` (#93).
+    #[serde(default)]
+    pub secured: bool,
     pub sensor_type: u8,
     /// Unsigned 32-bit image version (`OwsVersion`).
     pub version_u32: u32,
@@ -589,6 +592,7 @@ pub fn parse_sensor_info(p: &[u8]) -> Result<SensorInfo, String> {
     let confirmed = (flags & (1 << 2)) != 0;
     let gw_ours = (flags & (1 << 3)) != 0;
     let ota_window = (flags & (1 << 4)) != 0;
+    let secured = (flags & (1 << 5)) != 0;
     let sensor_type = pt[11];
     let version_u32 = u32::from_be_bytes([pt[12], pt[13], pt[14], pt[15]]);
     let board_id = u32::from_be_bytes([pt[16], pt[17], pt[18], pt[19]]);
@@ -603,6 +607,7 @@ pub fn parse_sensor_info(p: &[u8]) -> Result<SensorInfo, String> {
         confirmed,
         gw_ours,
         ota_window,
+        secured,
         sensor_type,
         version_u32,
         board_id,

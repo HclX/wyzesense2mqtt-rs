@@ -161,6 +161,8 @@ pub enum TelemetryData {
     OwsDebug(crate::protocol::ows::SensorDebug),
     /// OpenWyzeSense generic sensor command response (`0x53F1` sub `0x29`, `APP_OWS_CMD_ACK` `0xC7`).
     OwsCmdRsp(crate::protocol::ows::SensorCmdRsp),
+    /// OpenWyzeSense gateway boot/reset notification (`0x53F1` sub `0x27`).
+    GwBoot { reset_source: u8, radio_ok: bool },
     Offline,
 }
 

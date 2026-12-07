@@ -1885,6 +1885,7 @@ mod tests {
             confirmed: true,
             gw_ours: true,
             ota_window: false,
+            secured: false,
             sensor_type: 0x03,
             board_id: 0x5759_4331, // wyze_contact_v1
             version_u32: 0x0002_0F00,

@@ -1264,6 +1264,7 @@ mod tests {
             confirmed: true,
             gw_ours: true,
             ota_window: false,
+            secured: false,
             sensor_type: 0x01,
             version_u32: 0x0002_1100,
             board_id: 0x5759_4331,

@@ -127,6 +127,8 @@ pub struct DeviceSnapshot {
     pub gateway_version: Option<String>,
     pub gateway_ota_supported: bool,
     pub link_authenticated: bool,
+    /// True when the sensor's owning gateway currently holds `K_net` (`net_key_loaded == true`) (#93).
+    pub gateway_has_key: bool,
 }
 
 /// Resolved upgrade plan returned to the UI, API, and OTA executor.
@@ -684,7 +686,17 @@ pub fn resolve_plan(
             warnings.push("Sensor is still on boot probation (wait ~60 s for it to confirm its current firmware)".into());
         }
         if !dev.link_authenticated {
-            warnings.push("Plaintext link (no network key configured): OTA runs without link-layer authentication".into());
+            if dev.gateway_has_key {
+                warnings.push(
+                    "Sensor not yet enrolled in secured link (re-pair once to enable AES-CCM authentication)"
+                        .into(),
+                );
+            } else {
+                warnings.push(
+                    "Plaintext link (no network key configured): OTA runs without link-layer authentication"
+                        .into(),
+                );
+            }
         }
         if legacy_button_hint || (!dev.confirmed_ows && status == PlanStatus::LegacyManual) {
             warnings.push(
@@ -777,6 +789,7 @@ mod tests {
             gateway_version: Some("v0.2.8".into()),
             gateway_ota_supported: true,
             link_authenticated: false,
+            gateway_has_key: false,
         }
     }
 
@@ -921,6 +934,7 @@ mod tests {
             gateway_version: None,
             gateway_ota_supported: false,
             link_authenticated: false,
+            gateway_has_key: false,
         };
         let plan = resolve_plan(&relay, &cat, &HashMap::new(), &OtaOverrides::default(), "stable");
         assert_eq!(plan.status, PlanStatus::UpdateAvailable);
@@ -997,6 +1011,7 @@ mod tests {
             gateway_version: None,
             gateway_ota_supported: false,
             link_authenticated: false,
+            gateway_has_key: false,
         };
         let p_dongle = resolve_plan(&dongle, &dongle_cat, &HashMap::new(), &OtaOverrides::default(), "stable");
         assert_eq!(p_dongle.status, PlanStatus::UpToDate);
