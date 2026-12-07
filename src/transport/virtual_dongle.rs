@@ -40,6 +40,8 @@ pub struct OwsSim {
     pub ota_data: Vec<(u32, Vec<u8>)>,
     /// Cancels received (an `********` offer with an empty body).
     pub ota_cancels: usize,
+    /// Secured-link network key loaded into RAM via `OWS_SUB_NET_KEY` (`0x07`).
+    pub net_key: Option<[u8; 16]>,
 }
 
 /// A virtual Wyze Sense dongle for integration testing.
@@ -147,6 +149,7 @@ impl VirtualDongle {
             ota_offers: Vec::new(),
             ota_data: Vec::new(),
             ota_cancels: 0,
+            net_key: None,
         }));
         let state = Arc::clone(&sim);
         me.transport.set_handler(Box::new(move |pkt| Self::ows_answer(&mut state.lock().unwrap(), pkt)));
@@ -297,9 +300,30 @@ impl VirtualDongle {
                 sim.ota_data.push((u32::from_be_bytes([p[1], p[2], p[3], p[4]]), p[5..].to_vec()));
                 return Some(Vec::new());
             }
+            (ows::SUB_NET_KEY, 1) => {
+                vec![ows::SUB_NET_KEY, u8::from(sim.net_key.is_some())]
+            }
+            (ows::SUB_NET_KEY, 17) => {
+                let mut k = [0u8; 16];
+                k.copy_from_slice(&p[1..17]);
+                sim.net_key = Some(k);
+                vec![ows::SUB_NET_KEY, 1]
+            }
             _ => return None,
         };
         Some(Packet::new_async((ows::CMD_OWS_RESPONSE & 0xFF) as u8, reply).to_bytes())
+    }
+
+    /// Simulate a gateway reboot wiping RAM `net_key` & `flags` and emitting `OWS_SUB_GW_BOOT` (`0x27`).
+    pub fn inject_gw_boot(&self, reset_source: u8, radio_ok: bool) {
+        if let Some(ows) = &self.ows {
+            let mut sim = ows.lock().unwrap();
+            sim.flags = 0;
+            sim.net_key = None;
+        }
+        let p = vec![ows::SUB_GW_BOOT, reset_source, u8::from(radio_ok)];
+        self.transport
+            .enqueue_read(&Packet::new_async((ows::CMD_OWS_RESPONSE & 0xFF) as u8, p).to_bytes());
     }
 
     /// A sensor (that took an update offer) asks for a block (`0x53F1` sub `0x11`).

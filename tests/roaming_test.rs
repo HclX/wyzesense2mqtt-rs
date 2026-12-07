@@ -678,3 +678,92 @@ async fn primary_network_persists_across_restart_and_can_be_switched() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn seclink_e2e_invalid_passphrase_mismatch_and_gw_boot_repush() {
+    use wyzesense2mqtt_rs::roaming::NetworkKeyAction;
+
+    let id = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let dir = std::env::temp_dir().join(format!("wyze-seclink-e2e-{}", id));
+    std::fs::create_dir_all(&dir).unwrap();
+    let net_a = NetworkIdentity { pan: 0x65FE, short: 0xD425, ext: 0x0012_4B00_204F_48FD };
+
+    // 1. Invalid key in config: warns loudly, enters invalid_config, and NEVER pushes key.
+    {
+        let gw = VirtualDongle::new("GWAAAAAA", "OWS").with_ows(net_a, vec![entry(S, S_SHORT)]);
+        let cfg = RoamingConfig {
+            state_dir: Some(dir.clone()),
+            config_network_key_raw: Some("not-valid-hex".into()),
+            ..Default::default()
+        };
+        let mut w = World::new(cfg).await;
+        w.connect(&gw).await;
+        assert_eq!(w.roaming.status_json()["security"]["state"], "invalid_config");
+        assert!(gw.ows().net_key.is_none(), "invalid key must not be pushed");
+        assert_eq!(w.roaming.gateway_json("GWAAAAAA").unwrap()["net_key_loaded"], false);
+    }
+
+    // 2. First-run unconfigured -> passphrase setup hot-pushes key and persists state/network_key + .fp.
+    let expected_key = wyzesense2mqtt_rs::roaming::seclink::derive_key_from_passphrase("my-lab-secret").unwrap();
+    {
+        let gw = VirtualDongle::new("GWAAAAAA", "OWS").with_ows(net_a, vec![entry(S, S_SHORT)]);
+        let cfg = RoamingConfig { state_dir: Some(dir.clone()), ..Default::default() };
+        let mut w = World::new(cfg).await;
+        w.connect(&gw).await;
+        let sec = w.roaming.status_json()["security"].clone();
+        assert_eq!(sec["state"], "unconfigured");
+        assert_eq!(sec["needs_setup"], true);
+        assert!(gw.ows().net_key.is_none());
+
+        let res = w
+            .roaming
+            .configure_network_key(NetworkKeyAction::Passphrase {
+                passphrase: "my-lab-secret".into(),
+                confirm_overwrite: false,
+            })
+            .await
+            .unwrap();
+        assert_eq!(res["gateways_pushed"], 1);
+        assert_eq!(gw.ows().net_key, Some(expected_key));
+        assert_eq!(w.roaming.gateway_json("GWAAAAAA").unwrap()["net_key_loaded"], true);
+        assert!(dir.join("network_key").exists());
+        assert!(dir.join("network_key.fp").exists());
+
+        // 3. GW_BOOT wipes gateway RAM key -> Roaming immediately re-pushes K_net without waiting 45s.
+        gw.inject_gw_boot(0x02, true);
+        for _ in 0..40 {
+            if gw.ows().net_key == Some(expected_key) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(gw.ows().net_key, Some(expected_key), "GW_BOOT must immediately re-push K_net");
+    }
+
+    // 4. Restart with a DIFFERENT key -> fingerprint_mismatch, key NOT pushed until confirm_overwrite.
+    let other_hex = "0123456789abcdef0123456789abcdef";
+    let other_key = wyzesense2mqtt_rs::roaming::seclink::parse_hex_key(other_hex).unwrap();
+    {
+        let gw = VirtualDongle::new("GWAAAAAA", "OWS").with_ows(net_a, vec![entry(S, S_SHORT)]);
+        let cfg = RoamingConfig {
+            state_dir: Some(dir.clone()),
+            config_network_key_raw: Some(other_hex.into()),
+            ..Default::default()
+        };
+        let mut w = World::new(cfg).await;
+        w.connect(&gw).await;
+        assert_eq!(w.roaming.status_json()["security"]["state"], "fingerprint_mismatch");
+        assert!(gw.ows().net_key.is_none(), "mismatched key must NOT be pushed automatically");
+        assert_eq!(w.roaming.gateway_json("GWAAAAAA").unwrap()["net_key_loaded"], false);
+
+        w.roaming
+            .configure_network_key(NetworkKeyAction::ConfirmOverwrite)
+            .await
+            .unwrap();
+        assert_eq!(w.roaming.status_json()["security"]["state"], "active");
+        assert_eq!(gw.ows().net_key, Some(other_key));
+        assert_eq!(w.roaming.gateway_json("GWAAAAAA").unwrap()["net_key_loaded"], true);
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
