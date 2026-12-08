@@ -185,7 +185,7 @@ async function run() {
     await page.locator("[onclick=\"toggleDongleDetails('BB220002')\"]").click();
     await page.locator("button[onclick=\"openRoamingJoinModal('BB220002')\"]").first().click();
     await page.waitForSelector("#roaming-join-modal.open", { timeout: 5_000 });
-    await page.locator("#roaming-join-modal button[onclick='closeRoamingJoinModal()']").click();
+    await page.locator("#roaming-join-modal button[onclick='closeRoamingJoinModal()']").first().click();
     await page.waitForSelector("#roaming-join-modal.open", { state: "hidden", timeout: 5_000 });
 
     const migrateBtn = page.locator("button[onclick=\"migrateRoamingSensors('BB220002')\"]").first();
