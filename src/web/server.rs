@@ -1864,6 +1864,16 @@ const HTML_CONTENT: &str = concat!(r##"
         </div>
     </div>
 
+    <div id="generic-modal" class="modal-backdrop" onclick="if(event.target===this)closeModal()">
+        <div class="modal-panel p-5">
+            <div class="flex items-center justify-between mb-3">
+                <h3 id="generic-modal-title" class="font-bold text-base text-slate-100"></h3>
+                <button onclick="closeModal()" class="text-slate-500 hover:text-slate-300 text-xl leading-none px-2">✕</button>
+            </div>
+            <div id="generic-modal-body"></div>
+        </div>
+    </div>
+
     <script>
         const API = "";
         let donglesData = { dongles: [], unassociated_sensors: [] };
@@ -3820,6 +3830,17 @@ const HTML_CONTENT: &str = concat!(r##"
             });
             await loadDongles();
         }
+        function openModal(title, html) {
+            const titleEl = document.getElementById("generic-modal-title");
+            const bodyEl = document.getElementById("generic-modal-body");
+            const modalEl = document.getElementById("generic-modal");
+            if (titleEl) titleEl.textContent = title || "";
+            if (bodyEl) bodyEl.innerHTML = html || "";
+            if (modalEl) modalEl.classList.add("open");
+        }
+        function closeModal() {
+            document.getElementById("generic-modal")?.classList.remove("open");
+        }
         function openSecLinkModal() {
             seclinkPrompted = true;
             const html = `<div class="space-y-4 text-xs text-slate-300">
@@ -3894,7 +3915,7 @@ const HTML_CONTENT: &str = concat!(r##"
                 + updatesBanner()
                 + gatewaysCard(dongles)
                 + sensorsCard(dongles, orphans);
-            if (!seclinkPrompted && roamingData.status?.security?.needs_setup && !document.getElementById("modal-backdrop")?.classList.contains("flex")) {
+            if (!seclinkPrompted && roamingData.status?.security?.needs_setup && !document.querySelector(".modal-backdrop.open")) {
                 openSecLinkModal();
             }
         }
@@ -3908,6 +3929,7 @@ const HTML_CONTENT: &str = concat!(r##"
             return inMain || inModal;
         }
 
+        let hasLoadedOnce = false;
         async function loadDongles() {
             try {
                 const [r, fr, rr] = await Promise.all([
@@ -3944,9 +3966,13 @@ const HTML_CONTENT: &str = concat!(r##"
                 if (editingInline()) { pendingRender = true; return; }
                 render();
                 renderOtaManager();
+                hasLoadedOnce = true;
                 pendingRender = false;
             } catch (e) {
-                document.getElementById("dongles-container").innerHTML = `<div class="text-center text-sm text-rose-500 py-12">Failed to load</div>`;
+                console.error("loadDongles failed:", e);
+                if (!hasLoadedOnce) {
+                    document.getElementById("dongles-container").innerHTML = `<div class="text-center text-sm text-rose-500 py-12">Failed to load</div>`;
+                }
             }
         }
 
@@ -5121,6 +5147,87 @@ vm.runInContext(scriptCode, ctx);
         assert!(
             html.contains("let sensorSort = { key: \"name\", dir: \"asc\" }"),
             "dashboard should default to sorting by name, ascending"
+        );
+    }
+
+    #[test]
+    fn dashboard_seclink_modal_opens_without_load_error() {
+        let start = HTML_CONTENT.find("<script>").expect("dashboard script tag") + "<script>".len();
+        let end = HTML_CONTENT.rfind("</script>").expect("dashboard closing script tag");
+        let dashboard_js = &HTML_CONTENT[start..end];
+        assert!(HTML_CONTENT.contains("id=\"generic-modal\""));
+
+        let node_available = std::process::Command::new("node")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if !node_available {
+            return;
+        }
+
+        let harness = r#"
+const vm = require("vm");
+const assert = require("assert");
+const scriptCode = require("fs").readFileSync(process.env.DASHBOARD_JS_PATH, "utf8");
+const els = new Map();
+const mk = () => ({
+  innerHTML: "", innerText: "", textContent: "", className: "", value: "",
+  classList: { s: new Set(), add(...c){c.forEach(x=>this.s.add(x));}, remove(...c){c.forEach(x=>this.s.delete(x));}, toggle(c,f){if(f===undefined){this.s.has(c)?this.s.delete(c):this.s.add(c);}else if(f)this.s.add(c);else this.s.delete(c);}, contains(c){return this.s.has(c);} },
+  contains: () => false,
+});
+const ctx = {
+  console, Date, Math, Number, String, Object, Array, Set, Map, Promise,
+  encodeURIComponent, parseInt, isNaN, isFinite,
+  setTimeout: () => 1, clearTimeout: () => {}, setInterval: () => 1, clearInterval: () => {},
+  CSS: { escape: s => s },
+  EventSource: function() {},
+  fetch: async (url) => {
+    if (url.endsWith("/api/dongles")) {
+      return { ok: true, status: 200, json: async () => ({ dongles: [{ mac: "77A85A36", connected: true, sensors: [] }], unassociated_sensors: [] }) };
+    }
+    if (url.endsWith("/api/roaming")) {
+      return { ok: true, status: 200, json: async () => ({ enabled: true, status: { security: { state: "unconfigured", needs_setup: true } } }) };
+    }
+    return { ok: true, status: 200, json: async () => ({}) };
+  },
+  document: {
+    activeElement: null,
+    body: { appendChild() {} },
+    getElementById: id => { if (!els.has(id)) els.set(id, mk()); return els.get(id); },
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    addEventListener: () => {},
+    createElement: () => mk(),
+  },
+};
+vm.createContext(ctx);
+vm.runInContext(scriptCode, ctx);
+(async () => {
+  await ctx.loadDongles();
+  const container = els.get("dongles-container").innerHTML;
+  assert(!container.includes("Failed to load"), "loadDongles must not fail when needs_setup is true");
+  assert(container.includes("openSecLinkModal()"), "security banner should render Set Up Network Key button");
+  assert(els.get("generic-modal").classList.contains("open"), "generic modal should auto-open on needs_setup");
+  assert(els.get("generic-modal-body").innerHTML.includes("seclink-pass"), "modal body should contain passphrase input");
+  ctx.closeModal();
+  assert(!els.get("generic-modal").classList.contains("open"), "closeModal should close generic modal");
+  ctx.openSecLinkModal();
+  assert(els.get("generic-modal").classList.contains("open"), "clicking Set Up Network Key should reopen modal");
+})().catch(e => { console.error(e); process.exit(1); });
+"#;
+        let js_path = std::env::temp_dir().join(format!("w2m_dash_seclink_{}.js", std::process::id()));
+        std::fs::write(&js_path, dashboard_js).unwrap();
+        let out = std::process::Command::new("node")
+            .arg("-e")
+            .arg(harness)
+            .env("DASHBOARD_JS_PATH", &js_path)
+            .output()
+            .expect("failed to execute node");
+        let _ = std::fs::remove_file(&js_path);
+        assert!(
+            out.status.success(),
+            "seclink modal JS assertion failed: {}",
+            String::from_utf8_lossy(&out.stderr)
         );
     }
 }
