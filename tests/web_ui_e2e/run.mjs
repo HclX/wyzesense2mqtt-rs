@@ -113,13 +113,13 @@ async function run() {
     // 2. Close modal, then click "Set Up Network Key…" banner button to reopen and configure key
     console.log("[e2e] 2. Close & reopen Secured Link modal via banner button, set passphrase");
     await page.locator("#generic-modal button:has-text('Close')").click();
-    await page.waitForSelector("#generic-modal:not(.open)", { timeout: 5_000 });
+    await page.waitForSelector("#generic-modal.open", { state: "hidden", timeout: 5_000 });
 
     await page.locator("button:has-text('Set Up Network Key')").click();
     await page.waitForSelector("#generic-modal.open", { timeout: 5_000 });
     await page.fill("#seclink-pass", "e2e-test-passphrase-2026");
     await page.locator("#generic-modal button:has-text('Derive & Apply Key')").click();
-    await page.waitForSelector("#generic-modal:not(.open)", { timeout: 5_000 });
+    await page.waitForSelector("#generic-modal.open", { state: "hidden", timeout: 5_000 });
     await page.waitForFunction(
       () => !document.getElementById("dongles-container")?.innerText.includes("Set Up Network Key"),
       { timeout: 5_000 }
@@ -141,7 +141,7 @@ async function run() {
     await page.waitForSelector("#rename-modal.open", { timeout: 5_000 });
     await page.fill("#rename-input", "Front Door E2E");
     await page.locator("#rename-modal button:has-text('Save')").click();
-    await page.waitForSelector("#rename-modal:not(.open)", { timeout: 5_000 });
+    await page.waitForSelector("#rename-modal.open", { state: "hidden", timeout: 5_000 });
     await page.waitForFunction(
       () => document.getElementById("dongles-container")?.innerText.includes("Front Door E2E"),
       { timeout: 5_000 }
@@ -152,7 +152,7 @@ async function run() {
     await page.locator("button:has-text('Config')").first().click();
     await page.waitForSelector("#sensor-cfg-modal.open", { timeout: 5_000 });
     await page.locator("#sensor-cfg-modal button:has-text('✕')").click();
-    await page.waitForSelector("#sensor-cfg-modal:not(.open)", { timeout: 5_000 });
+    await page.waitForSelector("#sensor-cfg-modal.open", { state: "hidden", timeout: 5_000 });
 
     // 6. Click Enroll on unsecured OWS sensor 77E2E001
     console.log("[e2e] 6. Click Enroll on OWS sensor");
@@ -177,7 +177,7 @@ async function run() {
       }
     }
     await page.locator("#ota-manager-modal button:has-text('✕')").click();
-    await page.waitForSelector("#ota-manager-modal:not(.open)", { timeout: 5_000 });
+    await page.waitForSelector("#ota-manager-modal.open", { state: "hidden", timeout: 5_000 });
 
     // 8. Expand Gateways -> open Join Roaming modal & trigger Migrate OWS Sensors on BB220002
     console.log("[e2e] 8. Gateways folder -> Join Roaming modal & Migrate OWS Sensors");
@@ -186,7 +186,7 @@ async function run() {
     await page.locator("button:has-text('Join Roaming Network')").first().click();
     await page.waitForSelector("#roaming-join-modal.open", { timeout: 5_000 });
     await page.locator("#roaming-join-modal button:has-text('✕')").click();
-    await page.waitForSelector("#roaming-join-modal:not(.open)", { timeout: 5_000 });
+    await page.waitForSelector("#roaming-join-modal.open", { state: "hidden", timeout: 5_000 });
 
     const migrateBtn = page.locator("button:has-text('Migrate 1 OWS Sensor')").first();
     await migrateBtn.click();
