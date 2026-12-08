@@ -151,7 +151,7 @@ async function run() {
     console.log("[e2e] 5. Open & close Sensor Config modal");
     await page.locator("button[onclick=\"openSensorCfg('77E2E001')\"]").first().click();
     await page.waitForSelector("#sensor-cfg-modal.open", { timeout: 5_000 });
-    await page.locator("#sensor-cfg-modal button:has-text('✕')").click();
+    await page.locator("#sensor-cfg-modal button[onclick='closeSensorCfg()']").first().click();
     await page.waitForSelector("#sensor-cfg-modal.open", { state: "hidden", timeout: 5_000 });
 
     // 6. Click Enroll on unsecured OWS sensor 77E2E001
@@ -176,7 +176,7 @@ async function run() {
         await tab.click();
       }
     }
-    await page.locator("#ota-manager-modal button:has-text('✕')").click();
+    await page.locator("#ota-manager-modal button[onclick='closeOtaManager()']").click();
     await page.waitForSelector("#ota-manager-modal.open", { state: "hidden", timeout: 5_000 });
 
     // 8. Expand Gateways -> open Join Roaming modal & trigger Migrate OWS Sensors on BB220002
@@ -185,7 +185,7 @@ async function run() {
     await page.locator("[onclick=\"toggleDongleDetails('BB220002')\"]").click();
     await page.locator("button[onclick=\"openRoamingJoinModal('BB220002')\"]").first().click();
     await page.waitForSelector("#roaming-join-modal.open", { timeout: 5_000 });
-    await page.locator("#roaming-join-modal button:has-text('✕')").click();
+    await page.locator("#roaming-join-modal button[onclick='closeRoamingJoinModal()']").click();
     await page.waitForSelector("#roaming-join-modal.open", { state: "hidden", timeout: 5_000 });
 
     const migrateBtn = page.locator("button[onclick=\"migrateRoamingSensors('BB220002')\"]").first();
