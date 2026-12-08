@@ -137,7 +137,7 @@ async function run() {
     // 4. Expand sensor 77E2E001 -> click Rename -> verify persistence across reload
     console.log("[e2e] 4. Expand sensor, Rename, and verify persistence");
     await page.locator("tr[data-sensor-row='77E2E001']").click();
-    await page.locator("button:has-text('Rename')").first().click();
+    await page.locator("button[onclick=\"openRename('77E2E001')\"]").first().click();
     await page.waitForSelector("#rename-modal.open", { timeout: 5_000 });
     await page.fill("#rename-input", "Front Door E2E");
     await page.locator("#rename-modal button:has-text('Save')").click();
@@ -149,14 +149,14 @@ async function run() {
 
     // 5. Open Sensor Config modal on OWS sensor 77E2E001
     console.log("[e2e] 5. Open & close Sensor Config modal");
-    await page.locator("button:has-text('Config')").first().click();
+    await page.locator("button[onclick=\"openSensorCfg('77E2E001')\"]").first().click();
     await page.waitForSelector("#sensor-cfg-modal.open", { timeout: 5_000 });
     await page.locator("#sensor-cfg-modal button:has-text('✕')").click();
     await page.waitForSelector("#sensor-cfg-modal.open", { state: "hidden", timeout: 5_000 });
 
     // 6. Click Enroll on unsecured OWS sensor 77E2E001
     console.log("[e2e] 6. Click Enroll on OWS sensor");
-    const enrollBtn = page.locator("button:has-text('Enroll')").first();
+    const enrollBtn = page.locator("button[onclick=\"enrollSensor('77E2E001')\"]").first();
     if (await enrollBtn.isVisible()) {
       await enrollBtn.click();
       await page.waitForFunction(
@@ -183,12 +183,12 @@ async function run() {
     console.log("[e2e] 8. Gateways folder -> Join Roaming modal & Migrate OWS Sensors");
     await page.locator("[onclick='toggleGatewaysFolder()']").click();
     await page.locator("[onclick=\"toggleDongleDetails('BB220002')\"]").click();
-    await page.locator("button:has-text('Join Roaming Network')").first().click();
+    await page.locator("button[onclick=\"openRoamingJoinModal('BB220002')\"]").first().click();
     await page.waitForSelector("#roaming-join-modal.open", { timeout: 5_000 });
     await page.locator("#roaming-join-modal button:has-text('✕')").click();
     await page.waitForSelector("#roaming-join-modal.open", { state: "hidden", timeout: 5_000 });
 
-    const migrateBtn = page.locator("button:has-text('Migrate 1 OWS Sensor')").first();
+    const migrateBtn = page.locator("button[onclick=\"migrateRoamingSensors('BB220002')\"]").first();
     await migrateBtn.click();
     await page.waitForFunction(
       () => document.getElementById("dongles-container")?.innerText.includes("Migrating"),
@@ -204,7 +204,7 @@ async function run() {
     // 10. Delete sensor 77E2E002 & verify removal
     console.log("[e2e] 10. Delete sensor 77E2E002 & verify removal");
     await page.locator("tr[data-sensor-row='77E2E002']").click();
-    await page.locator("button[onclick=\"deleteSensor('77E2E002')\"]").click();
+    await page.locator("button[onclick=\"deleteSensor('77E2E002')\"]").first().click();
     await page.waitForFunction(
       () => !document.querySelector("tr[data-sensor-row='77E2E002']"),
       { timeout: 5_000 }
