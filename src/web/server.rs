@@ -5230,4 +5230,149 @@ vm.runInContext(scriptCode, ctx);
             String::from_utf8_lossy(&out.stderr)
         );
     }
+
+    #[test]
+    fn dashboard_html_js_handlers_and_ids_are_consistent() {
+        use std::collections::HashSet;
+
+        let script_start = HTML_CONTENT.find("<script>").expect("script open") + "<script>".len();
+        let script_end = HTML_CONTENT.rfind("</script>").expect("script close");
+        let script = &HTML_CONTENT[script_start..script_end];
+
+        // 1. Collect all declared top-level/helper functions in <script>.
+        let mut defined_fns: HashSet<String> = HashSet::new();
+        for (idx, _) in script.match_indices("function ") {
+            let rest = &script[idx + "function ".len()..];
+            let name: String = rest
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '$')
+                .collect();
+            if !name.is_empty() {
+                defined_fns.insert(name);
+            }
+        }
+        assert!(defined_fns.len() > 50, "expected >50 JS functions, got {}", defined_fns.len());
+
+        // 2. Scan every inline on*="..." event handler in HTML_CONTENT (including template literals)
+        //    and assert every bare function call resolves to a defined function or JS builtin.
+        let builtins: HashSet<&str> = [
+            "if", "else", "return", "event", "navigator", "document", "window", "console", "this",
+            "alert", "confirm", "prompt", "parseInt", "parseFloat", "Boolean", "Number", "String",
+            "Array", "Object", "Math", "Date", "JSON", "encodeURIComponent", "decodeURIComponent",
+            "setTimeout", "clearTimeout", "setInterval", "clearInterval", "fetch",
+        ]
+        .into_iter()
+        .collect();
+
+        let attrs = [
+            "onclick=\"",
+            "onchange=\"",
+            "oninput=\"",
+            "onsubmit=\"",
+            "onkeydown=\"",
+            "onkeyup=\"",
+            "onfocus=\"",
+            "onblur=\"",
+        ];
+        let mut handler_count = 0usize;
+        let mut missing_fns = Vec::new();
+        for attr in attrs {
+            let mut pos = 0;
+            while let Some(rel) = HTML_CONTENT[pos..].find(attr) {
+                let start = pos + rel + attr.len();
+                let Some(end_rel) = HTML_CONTENT[start..].find('"') else { break };
+                let handler = &HTML_CONTENT[start..start + end_rel];
+                handler_count += 1;
+                // Strip single-quoted string literals before scanning for bare `ident(`.
+                let mut cleaned = String::with_capacity(handler.len());
+                let mut in_sq = false;
+                let mut esc = false;
+                for ch in handler.chars() {
+                    if esc {
+                        esc = false;
+                        continue;
+                    }
+                    if ch == '\\' && in_sq {
+                        esc = true;
+                        continue;
+                    }
+                    if ch == '\'' {
+                        in_sq = !in_sq;
+                        continue;
+                    }
+                    if !in_sq {
+                        cleaned.push(ch);
+                    }
+                }
+                let chars: Vec<char> = cleaned.chars().collect();
+                let mut k = 0;
+                while k < chars.len() {
+                    if chars[k].is_ascii_alphabetic() || chars[k] == '_' || chars[k] == '$' {
+                        let prev = if k > 0 { Some(chars[k - 1]) } else { None };
+                        let start_id = k;
+                        while k < chars.len()
+                            && (chars[k].is_ascii_alphanumeric() || chars[k] == '_' || chars[k] == '$')
+                        {
+                            k += 1;
+                        }
+                        let mut look = k;
+                        while look < chars.len() && chars[look].is_whitespace() {
+                            look += 1;
+                        }
+                        if look < chars.len()
+                            && chars[look] == '('
+                            && prev != Some('.')
+                        {
+                            let ident: String = chars[start_id..k].iter().collect();
+                            if !defined_fns.contains(&ident) && !builtins.contains(ident.as_str()) {
+                                missing_fns.push(format!("{} in `{}`", ident, handler));
+                            }
+                        }
+                    } else {
+                        k += 1;
+                    }
+                }
+                pos = start + end_rel + 1;
+            }
+        }
+        assert!(handler_count > 50, "expected >50 inline handlers, got {}", handler_count);
+        assert!(
+            missing_fns.is_empty(),
+            "inline HTML handlers call undefined JS functions:\n{}",
+            missing_fns.join("\n")
+        );
+
+        // 3. Collect all static id="..." attributes in HTML_CONTENT and verify every static
+        //    getElementById("...") in <script> targets an existing element ID.
+        let mut defined_ids: HashSet<String> = HashSet::new();
+        let mut pos = 0;
+        while let Some(rel) = HTML_CONTENT[pos..].find("id=\"") {
+            let start = pos + rel + 4;
+            let Some(end_rel) = HTML_CONTENT[start..].find('"') else { break };
+            let id = &HTML_CONTENT[start..start + end_rel];
+            if !id.is_empty() && !id.contains("${") {
+                defined_ids.insert(id.to_string());
+            }
+            pos = start + end_rel + 1;
+        }
+        let mut missing_ids = Vec::new();
+        for needle in ["getElementById(\"", "getElementById('"] {
+            let quote = needle.chars().last().unwrap();
+            let mut p = 0;
+            while let Some(rel) = script[p..].find(needle) {
+                let start = p + rel + needle.len();
+                let Some(end_rel) = script[start..].find(quote) else { break };
+                let id = &script[start..start + end_rel];
+                if !id.is_empty() && !defined_ids.contains(id) {
+                    missing_ids.push(id.to_string());
+                }
+                p = start + end_rel + 1;
+            }
+        }
+        assert!(
+            missing_ids.is_empty(),
+            "JS getElementById() references missing HTML IDs: {:?}",
+            missing_ids
+        );
+    }
 }

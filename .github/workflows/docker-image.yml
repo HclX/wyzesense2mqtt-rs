@@ -41,9 +41,39 @@ jobs:
       - name: Run Doc Tests
         run: cargo test --doc
 
+  web-ui-e2e:
+    name: Web UI E2E (Playwright)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust Toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo Registry and Build Artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build UI E2E Test Server
+        run: cargo build --example ui_e2e_server
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install Playwright & Chromium
+        run: |
+          npm --prefix tests/web_ui_e2e install --no-save playwright
+          npx --prefix tests/web_ui_e2e playwright install --with-deps chromium
+
+      - name: Run Playwright Web UI E2E Suite
+        run: node tests/web_ui_e2e/run.mjs
+
   build:
     name: Build Docker Image
-    needs: test
+    needs: [test, web-ui-e2e]
     runs-on: ubuntu-latest
 
     steps:
