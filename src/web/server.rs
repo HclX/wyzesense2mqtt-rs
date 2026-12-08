@@ -1790,7 +1790,7 @@ const HTML_CONTENT: &str = concat!(r##"
         </div>
     </footer>
 
-    <div id="rename-modal" class="modal-backdrop" onclick="if(event.target===this)closeRename()">
+    <div id="rename-modal" class="modal-backdrop" onmousedown="this.dataset.bd=(event.target===this?'1':'')" onclick="if(event.target===this&&this.dataset.bd==='1')closeRename()">
         <div class="modal-panel p-5">
             <div class="flex items-center justify-between mb-1">
                 <h3 id="rename-title" class="font-bold text-base text-teal-400">✏️ Rename</h3>
@@ -1807,7 +1807,7 @@ const HTML_CONTENT: &str = concat!(r##"
         </div>
     </div>
 
-    <div id="sensor-cfg-modal" class="modal-backdrop" onclick="if(event.target===this)closeSensorCfg()">
+    <div id="sensor-cfg-modal" class="modal-backdrop" onmousedown="this.dataset.bd=(event.target===this?'1':'')" onclick="if(event.target===this&&this.dataset.bd==='1')closeSensorCfg()">
         <div class="w-full max-w-2xl rounded-2xl border border-slate-800 bg-slate-950 shadow-2xl overflow-hidden max-h-[90vh] flex flex-col">
             <div class="flex items-center justify-between px-5 py-4 border-b border-slate-800">
                 <div>
@@ -1832,7 +1832,7 @@ const HTML_CONTENT: &str = concat!(r##"
         </div>
     </div>
 
-    <div id="ota-confirm-modal" class="modal-backdrop" style="z-index:60" onclick="if(event.target===this)closeOtaConfirm()">
+    <div id="ota-confirm-modal" class="modal-backdrop" style="z-index:60" onmousedown="this.dataset.bd=(event.target===this?'1':'')" onclick="if(event.target===this&&this.dataset.bd==='1')closeOtaConfirm()">
         <div class="modal-panel wide p-5">
             <div class="flex items-center justify-between mb-2">
                 <h3 id="ota-confirm-title" class="font-bold text-base text-emerald-400">⬆️ Confirm Firmware Update</h3>
@@ -1843,7 +1843,7 @@ const HTML_CONTENT: &str = concat!(r##"
         </div>
     </div>
 
-    <div id="ota-manager-modal" class="modal-backdrop" onclick="if(event.target===this)closeOtaManager()">
+    <div id="ota-manager-modal" class="modal-backdrop" onmousedown="this.dataset.bd=(event.target===this?'1':'')" onclick="if(event.target===this&&this.dataset.bd==='1')closeOtaManager()">
         <div class="modal-panel wide p-5">
             <div class="flex items-center justify-between gap-2 mb-3">
                 <div>
@@ -1860,7 +1860,7 @@ const HTML_CONTENT: &str = concat!(r##"
         </div>
     </div>
 
-    <div id="pair-confirm-modal" class="modal-backdrop" onclick="if(event.target===this)closePairConfirm()">
+    <div id="pair-confirm-modal" class="modal-backdrop" onmousedown="this.dataset.bd=(event.target===this?'1':'')" onclick="if(event.target===this&&this.dataset.bd==='1')closePairConfirm()">
         <div class="modal-panel p-5">
             <div class="flex items-center justify-between mb-1">
                 <h3 id="pair-confirm-title" class="font-bold text-base text-teal-400">✅ Sensor paired</h3>
@@ -1874,7 +1874,7 @@ const HTML_CONTENT: &str = concat!(r##"
         </div>
     </div>
 
-    <div id="roaming-join-modal" class="modal-backdrop" onclick="if(event.target===this)closeRoamingJoinModal()">
+    <div id="roaming-join-modal" class="modal-backdrop" onmousedown="this.dataset.bd=(event.target===this?'1':'')" onclick="if(event.target===this&&this.dataset.bd==='1')closeRoamingJoinModal()">
         <div class="modal-panel p-5">
             <div class="flex items-center justify-between mb-2">
                 <h3 id="roaming-join-title" class="font-bold text-base text-amber-400">🔄 Join Roaming Network</h3>
@@ -1885,7 +1885,7 @@ const HTML_CONTENT: &str = concat!(r##"
         </div>
     </div>
 
-    <div id="generic-modal" class="modal-backdrop" onclick="if(event.target===this)closeModal()">
+    <div id="generic-modal" class="modal-backdrop" onmousedown="this.dataset.bd=(event.target===this?'1':'')" onclick="if(event.target===this&&this.dataset.bd==='1')closeModal()">
         <div class="modal-panel p-5">
             <div class="flex items-center justify-between mb-3">
                 <h3 id="generic-modal-title" class="font-bold text-base text-slate-100"></h3>
@@ -3125,11 +3125,11 @@ const HTML_CONTENT: &str = concat!(r##"
                     </div>
                     <div>
                         <label class="block text-[10px] uppercase tracking-wide text-slate-500 mb-1">Debounce (ms, 0=def)</label>
-                        <input id="scfg-debounce" type="number" min="0" max="5000" value="${vDeb}" class="w-full bg-slate-900 border border-slate-800 rounded-lg px-2.5 py-2 text-slate-200 font-mono">
+                        <input id="scfg-debounce" type="number" min="0" max="5000" value="${vDeb}" placeholder="0" onfocus="this.select();this.dataset.sel='1'" onmouseup="if(this.dataset.sel){delete this.dataset.sel;return false;}" class="w-full bg-slate-900 border border-slate-800 rounded-lg px-2.5 py-2 text-slate-200 font-mono">
                     </div>
                     <div>
                         <label class="block text-[10px] uppercase tracking-wide text-slate-500 mb-1">Pulse Sample (ms, 0=off)</label>
-                        <input id="scfg-pulse" type="number" min="0" max="60000" value="${vPulse}" class="w-full bg-slate-900 border border-slate-800 rounded-lg px-2.5 py-2 text-slate-200 font-mono">
+                        <input id="scfg-pulse" type="number" min="0" max="60000" value="${vPulse}" placeholder="0" onfocus="this.select();this.dataset.sel='1'" onmouseup="if(this.dataset.sel){delete this.dataset.sel;return false;}" class="w-full bg-slate-900 border border-slate-800 rounded-lg px-2.5 py-2 text-slate-200 font-mono">
                     </div>
                     <div>
                         <label class="block text-[10px] uppercase tracking-wide text-slate-500 mb-1">TX Power (dBm)</label>
@@ -3142,19 +3142,19 @@ const HTML_CONTENT: &str = concat!(r##"
                     </div>
                     <div>
                         <label class="block text-[10px] uppercase tracking-wide text-slate-500 mb-1">Heartbeat (s, 0=def, ≤18000)</label>
-                        <input id="scfg-hb" type="number" min="0" max="18000" value="${vHb}" class="w-full bg-slate-900 border border-slate-800 rounded-lg px-2.5 py-2 text-slate-200 font-mono">
+                        <input id="scfg-hb" type="number" min="0" max="18000" value="${vHb}" placeholder="0" onfocus="this.select();this.dataset.sel='1'" onmouseup="if(this.dataset.sel){delete this.dataset.sel;return false;}" class="w-full bg-slate-900 border border-slate-800 rounded-lg px-2.5 py-2 text-slate-200 font-mono">
                     </div>
                     <div>
                         <label class="block text-[10px] uppercase tracking-wide text-slate-500 mb-1">Low-Bat Warn (mV, 0=def)</label>
-                        <input id="scfg-lowbat" type="number" min="0" max="3200" value="${vLowBat}" class="w-full bg-slate-900 border border-slate-800 rounded-lg px-2.5 py-2 text-slate-200 font-mono">
+                        <input id="scfg-lowbat" type="number" min="0" max="3200" value="${vLowBat}" placeholder="0" onfocus="this.select();this.dataset.sel='1'" onmouseup="if(this.dataset.sel){delete this.dataset.sel;return false;}" class="w-full bg-slate-900 border border-slate-800 rounded-lg px-2.5 py-2 text-slate-200 font-mono">
                     </div>
                     <div>
                         <label class="block text-[10px] uppercase tracking-wide text-slate-500 mb-1">OTA Min Voltage (mV, 0=def)</label>
-                        <input id="scfg-otamin" type="number" min="0" max="3000" value="${vOtaMin}" class="w-full bg-slate-900 border border-slate-800 rounded-lg px-2.5 py-2 text-slate-200 font-mono">
+                        <input id="scfg-otamin" type="number" min="0" max="3000" value="${vOtaMin}" placeholder="0" onfocus="this.select();this.dataset.sel='1'" onmouseup="if(this.dataset.sel){delete this.dataset.sel;return false;}" class="w-full bg-slate-900 border border-slate-800 rounded-lg px-2.5 py-2 text-slate-200 font-mono">
                     </div>
                     <div>
                         <label class="block text-[10px] uppercase tracking-wide text-slate-500 mb-1">Bat Debug (s, 0=off, 30..3600)</label>
-                        <input id="scfg-batdbg" type="number" min="0" max="3600" value="${vDbg}" class="w-full bg-slate-900 border border-slate-800 rounded-lg px-2.5 py-2 text-slate-200 font-mono">
+                        <input id="scfg-batdbg" type="number" min="0" max="3600" value="${vDbg}" placeholder="0" onfocus="this.select();this.dataset.sel='1'" onmouseup="if(this.dataset.sel){delete this.dataset.sel;return false;}" class="w-full bg-slate-900 border border-slate-800 rounded-lg px-2.5 py-2 text-slate-200 font-mono">
                     </div>
                 </div>
                 <div class="text-[11px] text-slate-500">Changes are queued on the owning gateway and applied on the sensor's next event, heartbeat, or short button press (via MAC Frame-Pending wakeup). Values are clamped by sensor safety bounds.</div>
