@@ -530,3 +530,117 @@ async fn ows_reboot_action_refused_over_http_during_unconfirmed_probation() {
         .unwrap();
     assert_eq!(r_id.status(), 200);
 }
+
+#[tokio::test]
+async fn downlink_queue_aggregates_and_cancels_all_kinds() {
+    let h = boot_ows_api("dl_queue", true).await;
+
+    // 1. Configure network key so enroll & migrate can be queued
+    let r_key = h
+        .client
+        .post(format!("{}/api/roaming/network-key", h.base_url))
+        .json(&json!({ "passphrase": "dl-queue-test-passphrase" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_key.status(), 200);
+
+    // 2. Queue config, action, enroll (on S_A), and migrate (on S_B)
+    assert_eq!(
+        h.client
+            .post(format!("{}/api/firmware/sensors/{}/config", h.base_url, S_A))
+            .json(&json!({
+                "params": {
+                    "7": { "size": "u16", "value": 2100 },
+                    "10": { "size": "u16", "value": 60 }
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(
+        h.client
+            .post(format!("{}/api/firmware/sensors/{}/action", h.base_url, S_A))
+            .json(&json!({ "action": "identify", "seconds": 4 }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(
+        h.client
+            .post(format!("{}/api/roaming/enroll-secured", h.base_url))
+            .json(&json!({ "mac": S_A }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(
+        h.client
+            .post(format!("{}/api/roaming/migrate-sensors", h.base_url))
+            .json(&json!({ "gateway": GW_B }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+
+    // 3. GET /api/firmware exposes all 4 pending downlink items
+    let fw: Value = h
+        .client
+        .get(format!("{}/api/firmware", h.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let dl = fw["downlink_queue"].as_array().expect("downlink_queue array");
+    let kinds: Vec<&str> = dl.iter().filter_map(|i| i["kind"].as_str()).collect();
+    assert!(kinds.contains(&"config"), "expected config in {:?}", dl);
+    assert!(kinds.contains(&"action"), "expected action in {:?}", dl);
+    assert!(kinds.contains(&"enroll"), "expected enroll in {:?}", dl);
+    assert!(kinds.contains(&"migrate"), "expected migrate in {:?}", dl);
+    assert_eq!(fw["summary"]["pending_downlinks"].as_u64(), Some(4));
+
+    // 4. Cancel each kind via POST /api/downlinks/cancel
+    for (kind, mac, op) in [
+        ("config", S_A, None),
+        ("action", S_A, Some(ows::CMD_IDENTIFY)),
+        ("enroll", S_A, None),
+        ("migrate", S_B, None),
+    ] {
+        let mut body = json!({ "kind": kind, "mac": mac });
+        if let Some(code) = op {
+            body["op"] = json!(code);
+        }
+        let r = h
+            .client
+            .post(format!("{}/api/downlinks/cancel", h.base_url))
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        let j: Value = r.json().await.unwrap();
+        assert_eq!(j["removed"], true, "expected removed=true for {}", kind);
+    }
+
+    let fw2: Value = h
+        .client
+        .get(format!("{}/api/firmware", h.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(fw2["downlink_queue"].as_array().unwrap().len(), 0);
+}

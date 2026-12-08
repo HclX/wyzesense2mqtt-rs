@@ -1087,6 +1087,7 @@ impl Firmware {
         let sensor_updates = plans.sensors.values().filter(|p| p.status == PlanStatus::UpdateAvailable).count();
         let queue = self.pending_sensor_queue();
         let pending_sensors = queue.iter().filter(|q| q.active()).count();
+        let downlink_queue = self.pending_downlinks();
 
         serde_json::json!({
             "release": release_label,
@@ -1099,10 +1100,12 @@ impl Firmware {
                 "relays": relay_updates,
                 "sensors": sensor_updates,
                 "pending_sensors": pending_sensors,
+                "pending_downlinks": downlink_queue.len(),
             },
             "job": self.job(),
             "sensor_job": self.sensor_job(),
             "sensor_queue": queue,
+            "downlink_queue": downlink_queue,
             "enrolling_secured": self.enrolling_sensors(),
             "migrating_roaming": self.migrating_sensors(),
             "history": self.history(),

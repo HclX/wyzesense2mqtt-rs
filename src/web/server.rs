@@ -216,6 +216,7 @@ fn router(shared_state: Arc<WebState>) -> Router {
         )
         .route("/api/firmware/sensors/:mac/config/refresh", post(firmware_sensor_config_refresh))
         .route("/api/firmware/sensors/:mac/action", post(firmware_sensor_action))
+        .route("/api/downlinks/cancel", post(downlinks_cancel))
         .route("/api/firmware/overrides", get(firmware_overrides_get))
         .route("/api/firmware/overrides/device", post(firmware_overrides_set_device))
         .route("/api/firmware/overrides/device/:mac", delete(firmware_overrides_delete_device))
@@ -1357,6 +1358,26 @@ async fn firmware_sensor_action(
     match f.send_sensor_action(&mac, op, &data).await {
         Ok(queued) => (StatusCode::OK, Json(json!({ "ok": queued }))),
         Err(e) => (StatusCode::CONFLICT, Json(json!({ "error": e }))),
+    }
+}
+
+#[derive(Deserialize)]
+struct CancelDownlinkRequest {
+    kind: String,
+    mac: String,
+    #[serde(default)]
+    op: Option<u8>,
+}
+
+// POST /api/downlinks/cancel: cancel a pending downlink (config, action, enroll, migrate)
+async fn downlinks_cancel(
+    State(state): State<Arc<WebState>>,
+    Json(req): Json<CancelDownlinkRequest>,
+) -> impl IntoResponse {
+    let Some(f) = &state.firmware else { return firmware_unavailable() };
+    match f.cancel_pending_downlink(&req.kind, &req.mac, req.op) {
+        Ok(removed) => (StatusCode::OK, Json(json!({ "ok": true, "removed": removed }))),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))),
     }
 }
 
@@ -3900,12 +3921,84 @@ const HTML_CONTENT: &str = concat!(r##"
             await loadDongles();
         }
 
+        let downlinkQueueOpen = true;
+        function toggleDownlinkQueue() {
+            downlinkQueueOpen = !downlinkQueueOpen;
+            render();
+        }
+        function sensorLabelByMac(mac) {
+            for (const d of (donglesData.dongles || [])) {
+                const hit = (d.sensors || []).find(s => s.mac === mac);
+                if (hit && hit.name) return hit.name;
+            }
+            const orphan = (donglesData.unassociated_sensors || []).find(s => s.mac === mac);
+            return orphan?.name || "";
+        }
+        function downlinkQueueCard() {
+            const items = fwData.downlink_queue || [];
+            if (!items.length) return "";
+            const kindBadge = (k) => {
+                if (k === "config") return `<span class="tag border border-teal-800 bg-teal-950/40 text-teal-300">⚙️ Config</span>`;
+                if (k === "action") return `<span class="tag border border-amber-800 bg-amber-950/40 text-amber-300">⚡ Action</span>`;
+                if (k === "enroll") return `<span class="tag border border-cyan-800 bg-cyan-950/40 text-cyan-300">🔒 Enroll</span>`;
+                if (k === "migrate") return `<span class="tag border border-violet-800 bg-violet-950/40 text-violet-300">📡 Migrate</span>`;
+                return `<span class="tag border border-slate-700 bg-slate-800 text-slate-300">${esc(k)}</span>`;
+            };
+            const rows = items.map(item => {
+                const emac = esc(item.mac);
+                const ekind = esc(item.kind);
+                const opArg = item.op != null ? String(item.op) : "null";
+                const sname = sensorLabelByMac(item.mac);
+                const gw = item.gateway ? dongleName(item.gateway) : "waiting for gateway";
+                const age = item.queued_at ? relSeen(item.queued_at) : "";
+                const stageBadge = item.staged
+                    ? `<span class="text-[11px] text-emerald-400">staged on ${esc(gw)}</span>`
+                    : `<span class="text-[11px] text-amber-300">queued (${esc(gw)})</span>`;
+                return `<div class="px-4 sm:px-5 py-2.5 flex flex-wrap items-center justify-between gap-2 border-t border-slate-800/60 text-xs">
+                    <div class="flex flex-wrap items-center gap-2 min-w-0">
+                        ${kindBadge(item.kind)}
+                        <span class="font-semibold text-slate-100">${sname ? esc(sname) + " " : ""}<code class="font-mono text-[11px] text-slate-400">${emac}</code></span>
+                        <span class="text-slate-300 break-all">${esc(item.summary || "")}</span>
+                    </div>
+                    <div class="flex items-center gap-2.5 shrink-0">
+                        ${stageBadge}
+                        ${age ? `<span class="text-[11px] text-slate-500">${esc(age)}</span>` : ""}
+                        <button onclick="cancelDownlink('${ekind}', '${emac}', ${opArg})" class="py-1 px-2.5 bg-slate-800 hover:bg-rose-950/70 hover:text-rose-200 hover:border-rose-800 text-slate-300 text-[11px] font-semibold rounded-lg border border-slate-700 transition">✕ Cancel</button>
+                    </div>
+                </div>`;
+            }).join("");
+            return `<div id="downlink-queue-card" class="bg-slate-900 rounded-2xl border border-indigo-900/60 shadow-xl overflow-hidden">
+                <div class="px-4 sm:px-5 py-3 flex items-center justify-between gap-2 cursor-pointer hover:bg-slate-800/40 transition" onclick="toggleDownlinkQueue()">
+                    <div class="flex items-center gap-2">
+                        <span class="chevron text-slate-400 text-xs${downlinkQueueOpen ? " open" : ""}">▶</span>
+                        <span class="font-bold text-sm text-indigo-300">⏳ Pending Downlink Queue</span>
+                        <span class="tag border border-indigo-800 bg-indigo-950/50 text-indigo-200">${items.length}</span>
+                        <span class="hidden sm:inline text-[11px] text-slate-400">Delivered automatically on each sensor's next wake-up</span>
+                    </div>
+                </div>
+                ${downlinkQueueOpen ? `<div>${rows}</div>` : ""}
+            </div>`;
+        }
+        async function cancelDownlink(kind, mac, op) {
+            try {
+                const r = await fetch(`${API}/api/downlinks/cancel`, {
+                    method: "POST",
+                    headers: {"Content-Type": "application/json"},
+                    body: JSON.stringify({kind, mac, op: op == null ? undefined : op}),
+                });
+                const data = await r.json().catch(() => ({}));
+                if (!r.ok) { toast(data.error || "Cancel failed", "error"); return; }
+                toast(`Cancelled pending ${kind} for ${mac}`, "ok");
+                await loadDongles();
+            } catch (e) { toast("Cancel failed", "error"); }
+        }
+
         function render() {
             const c = document.getElementById("dongles-container");
             const dongles = donglesData.dongles || [];
             const orphans = donglesData.unassociated_sensors || [];
             if (!dongles.length && !orphans.length) {
-                c.innerHTML = securityBanner() + fwJobCard() + updatesBanner() + `<div class="text-center py-16"><div class="text-4xl mb-3">📡</div>
+                c.innerHTML = securityBanner() + fwJobCard() + updatesBanner() + downlinkQueueCard() + `<div class="text-center py-16"><div class="text-4xl mb-3">📡</div>
                     <div class="text-slate-400 text-sm">No dongles connected</div>
                     <div class="text-slate-600 text-xs mt-1">Connect a USB dongle or start a WebSocket bridge</div></div>`;
                 return;
@@ -3913,6 +4006,7 @@ const HTML_CONTENT: &str = concat!(r##"
             c.innerHTML = securityBanner()
                 + fwJobCard()
                 + updatesBanner()
+                + downlinkQueueCard()
                 + gatewaysCard(dongles)
                 + sensorsCard(dongles, orphans);
             if (!seclinkPrompted && roamingData.status?.security?.needs_setup && !document.querySelector(".modal-backdrop.open")) {
