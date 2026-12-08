@@ -195,6 +195,17 @@ async function run() {
       { timeout: 5_000 }
     );
 
+    // 8b. Pending Downlink Queue card should list the queued migration, and Cancel removes it
+    console.log("[e2e] 8b. Verify Pending Downlink Queue card & cancel pending migration");
+    await page.waitForSelector("#downlink-queue-card", { timeout: 5_000 });
+    const dlText = await page.locator("#downlink-queue-card").innerText();
+    assert(dlText.includes("77E2E002") && dlText.includes("Migrate"), "Downlink queue card should show pending migration for 77E2E002");
+    await page.locator("#downlink-queue-card button[onclick*=\"cancelDownlink('migrate', '77E2E002'\"]").click();
+    await page.waitForFunction(
+      () => !(document.getElementById("downlink-queue-card")?.innerText || "").includes("Migrate"),
+      { timeout: 5_000 }
+    );
+
     // 9. Expand AA110001 -> verify Key loaded badge & Start/Stop Scan
     console.log("[e2e] 9. Verify Key loaded badge & Start/Stop Scan on AA110001");
     await page.locator("[onclick=\"toggleDongleDetails('AA110001')\"]").click();

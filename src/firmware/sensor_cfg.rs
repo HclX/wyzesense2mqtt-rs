@@ -1178,6 +1178,203 @@ impl Firmware {
         }
         staged_now
     }
+
+    /// Unified view of all host-tracked pending sensor downlinks (config shadow,
+    /// one-shot actions, Secured Link enrollments, and cross-PAN migrations).
+    pub fn pending_downlinks(&self) -> Vec<serde_json::Value> {
+        let mut items: Vec<(u64, serde_json::Value)> = Vec::new();
+
+        // 1. Pending config shadows & one-shot actions
+        {
+            let map = self.sensor_configs.lock().unwrap();
+            for (mac, entry) in map.iter() {
+                if !entry.is_synced() && (entry.pending_reset_all || !entry.desired.is_empty()) {
+                    let summary = if entry.pending_reset_all {
+                        "Reset all to defaults".to_string()
+                    } else {
+                        let parts: Vec<String> = entry
+                            .desired
+                            .iter()
+                            .filter(|(k, v)| entry.reported.get(*k) != Some(*v))
+                            .map(|(k, v)| format!("{}={}", cfg_param_label(*k), tlv_value_label(v)))
+                            .collect();
+                        if parts.is_empty() {
+                            "Config sync".to_string()
+                        } else {
+                            parts.join(", ")
+                        }
+                    };
+                    items.push((
+                        entry.updated_at,
+                        serde_json::json!({
+                            "kind": "config",
+                            "mac": mac,
+                            "gateway": entry.staged_gateway,
+                            "summary": summary,
+                            "queued_at": entry.updated_at,
+                            "staged": entry.staged_gateway.is_some(),
+                        }),
+                    ));
+                }
+                for act in &entry.pending_actions {
+                    let op_name = action_op_label(act.op);
+                    items.push((
+                        act.queued_at,
+                        serde_json::json!({
+                            "kind": "action",
+                            "mac": mac,
+                            "op": act.op,
+                            "gateway": act.staged_gateway,
+                            "summary": op_name,
+                            "queued_at": act.queued_at,
+                            "staged": !act.staged_gateway.is_empty(),
+                        }),
+                    ));
+                }
+            }
+        }
+
+        // 2. Pending Secured Link enrollments (0x2A)
+        {
+            let map = self.pending_enrollments.lock().unwrap();
+            for e in map.values() {
+                items.push((
+                    e.queued_at,
+                    serde_json::json!({
+                        "kind": "enroll",
+                        "mac": e.mac,
+                        "gateway": e.staged_gateway,
+                        "summary": "Secured Link enroll (0x2A)",
+                        "queued_at": e.queued_at,
+                        "staged": e.staged_gateway.is_some(),
+                    }),
+                ));
+            }
+        }
+
+        // 3. Pending cross-PAN roaming migrations (0x08)
+        {
+            let map = self.pending_migrations.lock().unwrap();
+            for m in map.values() {
+                items.push((
+                    m.queued_at,
+                    serde_json::json!({
+                        "kind": "migrate",
+                        "mac": m.mac,
+                        "gateway": m.source_gateway,
+                        "summary": format!(
+                            "Migrate → PAN {:04X} (short {:04X})",
+                            m.target_pan, m.target_short
+                        ),
+                        "queued_at": m.queued_at,
+                        "staged": m.last_staged_at > 0,
+                    }),
+                ));
+            }
+        }
+
+        items.sort_by_key(|(ts, _)| *ts);
+        items.into_iter().map(|(_, v)| v).collect()
+    }
+
+    /// Cancels a host-tracked pending downlink item (`config`, `action`, `enroll`, or `migrate`).
+    pub fn cancel_pending_downlink(&self, kind: &str, mac: &str, op: Option<u8>) -> Result<bool, String> {
+        let mac = mac.trim().to_ascii_uppercase();
+        let removed = match kind {
+            "config" => {
+                let mut map = self.sensor_configs.lock().unwrap();
+                let changed = if let Some(entry) = map.get_mut(&mac) {
+                    let had = !entry.is_synced() && (entry.pending_reset_all || !entry.desired.is_empty());
+                    entry.desired = entry.reported.clone();
+                    entry.pending_reset_all = false;
+                    entry.staged_gateway = None;
+                    entry.status = ConfigSyncStatus::Synced;
+                    entry.last_message = Some("Cancelled".to_string());
+                    entry.updated_at = unix_now();
+                    had
+                } else {
+                    false
+                };
+                if changed {
+                    save_config_shadows(&self.sensor_configs_path, &map);
+                }
+                changed
+            }
+            "action" => {
+                let mut map = self.sensor_configs.lock().unwrap();
+                let changed = if let Some(entry) = map.get_mut(&mac) {
+                    let before = entry.pending_actions.len();
+                    if let Some(target_op) = op {
+                        entry.pending_actions.retain(|a| a.op != target_op);
+                    } else {
+                        entry.pending_actions.clear();
+                    }
+                    entry.pending_actions.len() != before
+                } else {
+                    false
+                };
+                if changed {
+                    save_config_shadows(&self.sensor_configs_path, &map);
+                }
+                changed
+            }
+            "enroll" => {
+                let mut map = self.pending_enrollments.lock().unwrap();
+                let changed = map.remove(&mac).is_some();
+                if changed {
+                    save_pending_enrollments(&self.enroll_path, &map);
+                }
+                changed
+            }
+            "migrate" => {
+                let mut map = self.pending_migrations.lock().unwrap();
+                let changed = map.remove(&mac).is_some();
+                if changed {
+                    save_pending_migrations(&self.migrate_path, &map);
+                }
+                changed
+            }
+            _ => return Err(format!("unknown downlink kind {:?}", kind)),
+        };
+        if removed {
+            let _ = self.broadcast_tx.send(());
+        }
+        Ok(removed)
+    }
+}
+
+fn cfg_param_label(id: u8) -> &'static str {
+    match id {
+        ows::CFG_TYPE => "type",
+        ows::CFG_INVERT => "invert",
+        ows::CFG_PULL => "pull",
+        ows::CFG_DEBOUNCE_MS => "debounce_ms",
+        ows::CFG_PULSE_MS => "pulse_ms",
+        ows::CFG_TX_POWER_DBM => "tx_power_dbm",
+        ows::CFG_LOW_BAT_WARN_MV => "low_bat_warn_mv",
+        ows::CFG_OTA_MIN_MV => "ota_min_mv",
+        ows::CFG_HEARTBEAT_SEC => "heartbeat_sec",
+        ows::CFG_BAT_DEBUG_SEC => "bat_debug_sec",
+        _ => "param",
+    }
+}
+
+fn tlv_value_label(v: &TlvValue) -> String {
+    match v {
+        TlvValue::Reset => "default".to_string(),
+        TlvValue::U8(n) => n.to_string(),
+        TlvValue::U16(n) => n.to_string(),
+        TlvValue::U32(n) => n.to_string(),
+    }
+}
+
+fn action_op_label(op: u8) -> &'static str {
+    match op {
+        ows::CMD_IDENTIFY => "Identify (LED blink)",
+        ows::CMD_PING => "Ping",
+        ows::CMD_REBOOT => "Reboot",
+        _ => "Action",
+    }
 }
 
 #[cfg(test)]
