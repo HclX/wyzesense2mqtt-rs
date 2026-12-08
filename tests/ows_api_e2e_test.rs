@@ -415,3 +415,118 @@ async fn ows_enroll_and_migrate_queues_persist_across_restart() {
     assert_eq!(fw_restarted.enrolling_sensors(), vec![S_A.to_string()]);
     assert_eq!(fw_restarted.migrating_sensors(), vec![S_B.to_string()]);
 }
+
+#[tokio::test]
+async fn ows_cmd_rsp_syncs_config_shadow_and_cleans_up_rejected_migration() {
+    let h = boot_ows_api("rsp", true).await;
+
+    // 1. Stage CFG_SET (heartbeat_sec = 300) via HTTP -> pending_sync.
+    let r = h
+        .client
+        .post(format!("{}/api/firmware/sensors/{}/config", h.base_url, S_A))
+        .json(&json!({ "params": { "24": { "size": "u16", "value": 300 } } }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let seq = h
+        .gw_a
+        .ows()
+        .sensor_cmds
+        .iter()
+        .find(|(m, _, op, _)| m == S_A && *op == ows::CMD_CFG_SET)
+        .expect("CFG_SET staged")
+        .1;
+
+    // 2. Deliver simulated 0x29 CMD_RSP with echoed BE TLV -> shadow transitions to synced!
+    let echoed = ows::encode_tlv_entries(&[(ows::CFG_HEARTBEAT_SEC, ows::TlvValue::U16(300))]).unwrap();
+    h.firmware.on_sensor_cmd_rsp(&ows::SensorCmdRsp {
+        mac: S_A.into(),
+        seq,
+        op: ows::CMD_CFG_SET,
+        status: ows::CMD_STATUS_OK,
+        data: echoed,
+        rssi: -50,
+        timestamp_ms: 1_700_000_000_000,
+    });
+    let shadow: Value = h
+        .client
+        .get(format!("{}/api/firmware/sensors/{}/config", h.base_url, S_A))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(shadow["status"], "synced");
+    assert_eq!(shadow["reported"]["24"]["value"], 300);
+
+    // 3. Stage cross-PAN migration for S_B (pre-registers on GW_A), then simulate CMD_STATUS_UNSUPPORTED.
+    let r_mig = h
+        .client
+        .post(format!("{}/api/roaming/migrate-sensors", h.base_url))
+        .json(&json!({ "gateway": GW_B }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_mig.status(), 200);
+    assert!(h.gw_a.ows().table.iter().any(|e| e.mac == S_B));
+    let mig_seq = h
+        .gw_b
+        .ows()
+        .sensor_cmds
+        .iter()
+        .find(|(m, _, op, _)| m == S_B && *op == ows::CMD_SET_NETWORK)
+        .expect("CMD_SET_NETWORK staged")
+        .1;
+
+    h.firmware.on_sensor_cmd_rsp(&ows::SensorCmdRsp {
+        mac: S_B.into(),
+        seq: mig_seq,
+        op: ows::CMD_SET_NETWORK,
+        status: ows::CMD_STATUS_UNSUPPORTED,
+        data: vec![],
+        rssi: -52,
+        timestamp_ms: 1_700_000_001_000,
+    });
+    assert!(h.firmware.migrating_sensors().is_empty());
+    // Async cleanup removes pre-registered S_B from GW_A.
+    for _ in 0..40 {
+        if !h.gw_a.ows().table.iter().any(|e| e.mac == S_B) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        !h.gw_a.ows().table.iter().any(|e| e.mac == S_B),
+        "rejected migration must clean up pre-registered sensor from primary gateway"
+    );
+}
+
+#[tokio::test]
+async fn ows_reboot_action_refused_over_http_during_unconfirmed_probation() {
+    let h = boot_ows_api("reboot_guard", false).await;
+
+    let r_reb = h
+        .client
+        .post(format!("{}/api/firmware/sensors/{}/action", h.base_url, S_A))
+        .json(&json!({ "action": "reboot" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_reb.status(), 409, "REBOOT must be rejected while on unconfirmed probation");
+    assert!(
+        !h.gw_a.ows().sensor_cmds.iter().any(|(_, _, op, _)| *op == ows::CMD_REBOOT),
+        "no CMD_REBOOT may be staged while unconfirmed"
+    );
+
+    // Non-disruptive actions like identify still succeed during probation.
+    let r_id = h
+        .client
+        .post(format!("{}/api/firmware/sensors/{}/action", h.base_url, S_A))
+        .json(&json!({ "action": "identify", "seconds": 3 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_id.status(), 200);
+}
