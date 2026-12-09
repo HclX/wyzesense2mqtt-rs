@@ -308,8 +308,13 @@ impl Tracker {
         if let Some(c) = counter {
             let slot = (key.0.clone(), key.1);
             if let Some((last, t)) = self.counters.get(&slot) {
+                let age = now.duration_since(*t);
+                // OWS sensors reset event_sequence to 0 on reboot / brownout / battery swap
+                // (first event is 1). Outside the short dedup window, a counter restarting at
+                // 1..=2 is a reboot rather than a stale relay replay; accept it and reset last.
+                let likely_reboot = age > window && c <= 2;
                 // Modular: newer means ahead by less than half the range.
-                if now.duration_since(*t) <= COUNTER_MEMORY && c.wrapping_sub(*last) as i16 <= 0 {
+                if !likely_reboot && age <= COUNTER_MEMORY && c.wrapping_sub(*last) as i16 <= 0 {
                     return true;
                 }
             }
@@ -2134,5 +2139,27 @@ mod tests {
         // re-paired: counters start over
         t.forget_counters("S");
         assert!(!t.is_duplicate(k(1), Some(1), later, w));
+    }
+
+    #[test]
+    fn rebooted_sensor_counter_reset_is_not_dropped() {
+        let now = later();
+        let w = Duration::from_secs(30);
+        let mut t = Tracker::default();
+        let k = |seq: u16| ("S".to_string(), 0xA2u8, seq as u64);
+
+        // Sensor reaches counter 50, then reboots (battery swap / brownout) after dedup window.
+        assert!(!t.is_duplicate(k(50), Some(50), now, w));
+        // Inside dedup window, an out-of-order c=1 is still rejected.
+        assert!(t.is_duplicate(k(1), Some(1), now + Duration::from_secs(5), w));
+        // Outside dedup window, counter restarting at 1 is accepted and resets the baseline.
+        let after_reboot = now + Duration::from_secs(60);
+        assert!(!t.is_duplicate(k(1), Some(1), after_reboot, w));
+        assert!(t.is_duplicate(k(1), Some(1), after_reboot + Duration::from_secs(1), w));
+        assert!(!t.is_duplicate(k(2), Some(2), after_reboot + Duration::from_secs(2), w));
+
+        // Repeated brownout reset (c=1 again after dedup window) is also accepted.
+        let after_brownout = after_reboot + Duration::from_secs(60);
+        assert!(!t.is_duplicate(k(1), Some(1), after_brownout, w));
     }
 }
