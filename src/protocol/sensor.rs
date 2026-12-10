@@ -447,6 +447,7 @@ impl WyzeSensor {
             (_, TelemetryData::Heartbeat { .. } | TelemetryData::AlarmData { .. }
                | TelemetryData::Scanned { .. } | TelemetryData::Paired { .. }
                | TelemetryData::OwsInfo(_) | TelemetryData::OwsDebug(_) | TelemetryData::OwsCmdRsp(_)
+               | TelemetryData::OverheardSealed { .. }
                | TelemetryData::Offline | TelemetryData::UnknownEvent(_)) => Ok(()),
             (state, other) => {
                 warn!("Sensor (MAC={}) with state {:?} received unexpected telemetry event: {:?}",

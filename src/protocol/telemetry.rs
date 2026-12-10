@@ -163,6 +163,19 @@ pub enum TelemetryData {
     OwsCmdRsp(crate::protocol::ows::SensorCmdRsp),
     /// OpenWyzeSense gateway boot/reset notification (`0x53F1` sub `0x27`).
     GwBoot { reset_source: u8, radio_ok: bool },
+    /// Overheard secured OpenWyzeSense sensor frame (`0x53F1` sub `0x21`).
+    ///
+    /// Explicit exception to the MAC-only host-protocol rule: the sensor's MAC is
+    /// sealed inside the owner-session `SL_FRAME`, so the overhearing gateway can
+    /// only report its 16-bit short address (`DongleEvent::overheard_short`) and
+    /// measured RSSI. Resolved to a MAC and consumed exclusively by `Roaming`
+    /// (never emitted to `SensorManager` or MQTT).
+    OverheardSealed {
+        rssi: i8,
+        /// Grouping key for `OwnerMissing` / `NotAcked` copy-tracking in `Roaming`:
+        /// `SL_FRAME` session counter (`ctr_be32`) or `SL_HELLO` `snonce`.
+        report_id: Option<u64>,
+    },
     Offline,
 }
 
