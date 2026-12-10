@@ -278,8 +278,13 @@ impl Tracker {
             let overheard = p.copies.iter().filter(|(g, _)| **g != p.owner).map(|(_, n)| *n).max().unwrap_or(0);
             if p.owner_delivered {
                 // The owner's path works (copies counted while it answers
-                // calibrate the burst bar).
-                if p.owner_online {
+                // calibrate the burst bar). Do not calibrate from OverheardSealed
+                // entries marked delivered via mark_sealed_delivered(): during a
+                // session re-handshake, an old-session SL_FRAME retries MAX_TRIES
+                // (8) times before the new session delivers within the settle
+                // window, which would otherwise inflate learned_copies to 8 and
+                // raise the burst bar above MAX_TRIES (disabling NotAcked).
+                if p.owner_online && key.1 != ows::SUB_OVERHEARD_SEALED {
                     let most = p.copies.values().copied().max().unwrap_or(0);
                     ev.learned_copies = ev.learned_copies.max(most);
                 }
@@ -475,7 +480,7 @@ fn report_key(evt: &DongleEvent) -> Option<(ReportKey, Option<u16>)> {
             (ring_buffer.iter().fold(0xCBF2_9CE4_8422_2325u64, |h, b| (h ^ *b as u64).wrapping_mul(0x100_0000_01B3)), None)
         }
         TelemetryData::Keypad { sequence, .. } => (*sequence as u64, None),
-        TelemetryData::OverheardSealed { counter: Some(ctr), .. } => (*ctr as u64, None),
+        TelemetryData::OverheardSealed { report_id: Some(id), .. } => (*id, None),
         _ => return None,
     };
     Some(((evt.mac.clone(), evt.event_type, id), counter))

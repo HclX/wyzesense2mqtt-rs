@@ -310,21 +310,23 @@ pub fn parse_overheard(p: &[u8]) -> Result<(u16, &[u8]), String> {
     Ok((u16::from_le_bytes([p[1], p[2]]), &p[3..]))
 }
 
-/// `OWS_SUB_OVERHEARD_SEALED`: `[0x21, short_le16, neg_rssi, <sealed SL_FRAME>]`
-/// → `(short, rssi_dbm, sealed_frame)`.
+/// `OWS_SUB_OVERHEARD_SEALED`: `[0x21, short_le16, neg_rssi, <SL_FRAME | SL_HELLO>]`
+/// → `(short, rssi_dbm, frame)`.
 ///
-/// Sent by a roaming gateway when it overhears a secured (`SL_FRAME`) report from
-/// a sensor owned by another gateway.
+/// Sent by a roaming gateway when it overhears a secured (`SL_FRAME`) report or
+/// session handshake (`SL_HELLO`, openwyzesense#164) from a sensor owned by
+/// another gateway.
 ///
 /// **Explicit MAC-addressing exception:** host-facing communication normally
 /// identifies sensors by 8-byte ASCII MAC, never by short address. `0x21` is the
-/// one unavoidable exception on the wire: the sensor's MAC lives inside the
-/// `SL_FRAME` encrypted under its session with its owner, so a non-owner gateway
-/// cannot decrypt it and can only forward the 802.15.4 header's 16-bit `short`
-/// address, measured RSSI (`-rssi`), and raw sealed bytes. `Roaming::process()`
-/// immediately resolves `short` to the sensor's MAC via the roaming table and
-/// consumes the event internally (never forwarding a short-addressed event to
-/// MQTT or downstream consumers).
+/// one unavoidable exception on the wire for `SL_FRAME`: the sensor's MAC lives
+/// inside the `SL_FRAME` encrypted under its session with its owner, so a
+/// non-owner gateway cannot decrypt it and forwards the 802.15.4 header's 16-bit
+/// `short` address, measured RSSI (`-rssi`), and raw bytes (`SL_HELLO` carries
+/// the plaintext 8-byte MAC directly). `Roaming::process()` resolves `short` to
+/// the sensor's MAC via the roaming table when needed and consumes the event
+/// internally (never forwarding a short-addressed event to MQTT or downstream
+/// consumers).
 pub fn parse_overheard_sealed(p: &[u8]) -> Result<(u16, i8, &[u8]), String> {
     if p.len() < 5 || p[0] != SUB_OVERHEARD_SEALED {
         return Err(format!("bad sealed overheard report: {:02x?}", p));
@@ -342,6 +344,21 @@ pub fn sealed_frame_counter(sealed: &[u8]) -> Option<u32> {
     } else {
         None
     }
+}
+
+/// Extracts `(mac, snonce_u64)` from an `SL_HELLO` frame
+/// (`[0x4F, 0x02, mac(8), snonce(8), tag(8)]`, 26 bytes), if present.
+pub fn sealed_hello_info(sealed: &[u8]) -> Option<(String, u64)> {
+    if sealed.len() >= 26 && sealed[0] == 0x4F && sealed[1] == 0x02 {
+        let mac = std::str::from_utf8(&sealed[2..10]).ok()?;
+        if mac.len() == 8 && mac.bytes().all(|b| b.is_ascii_hexdigit()) {
+            let snonce = u64::from_be_bytes([
+                sealed[10], sealed[11], sealed[12], sealed[13], sealed[14], sealed[15], sealed[16], sealed[17],
+            ]);
+            return Some((mac.to_ascii_uppercase(), snonce));
+        }
+    }
+    None
 }
 
 /// The address range a gateway gets right before it pairs: everything above
@@ -1012,6 +1029,15 @@ mod tests {
         assert_eq!(sealed_frame_counter(&[0x4F, 0x04, 0x10, 0x00, 0x00, 0x00, 0x2A, 0xAA]), Some(42));
         assert_eq!(sealed_frame_counter(&[0x4F, 0x04, 0x10, 0x00, 0x00, 0x00]), None);
         assert_eq!(sealed_frame_counter(&[0xC0, 0x03, 0x10, 0x00, 0x00, 0x00, 0x01]), None);
+
+        // Plaintext SL_HELLO extraction: [0x4F, 0x02, mac(8), snonce(8), tag(8)]
+        let mut hello = vec![0x4F, 0x02];
+        hello.extend_from_slice(b"77fed830");
+        hello.extend_from_slice(&0x0102_0304_0506_0708u64.to_be_bytes());
+        hello.extend_from_slice(&[0xEE; 8]);
+        assert_eq!(sealed_hello_info(&hello), Some(("77FED830".to_string(), 0x0102_0304_0506_0708)));
+        assert_eq!(sealed_hello_info(&hello[..25]), None);
+        assert_eq!(sealed_hello_info(&[0x4F; 26]), None);
     }
 
     #[test]

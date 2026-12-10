@@ -843,3 +843,73 @@ async fn overheard_sealed_hands_over_when_owner_cannot_hear_sensor() {
     assert_eq!(b.ows().log, vec![format!("add {} {:04X}", S, S_SHORT)]);
     wait_for("owner updated to B", || w.owner(S).as_deref() == Some("GWBBBBBB")).await;
 }
+
+#[tokio::test]
+async fn overheard_sl_hello_hands_over_on_owner_power_loss_without_learned_copies_inflation() {
+    let (a, b) = gateways(vec![entry(S, S_SHORT)], vec![]);
+    let mut cfg = fast();
+    cfg.settle = Duration::from_millis(80);
+    cfg.burst_reports = 3;
+    cfg.burst_window = 5;
+    cfg.burst_copies = 4;
+    let mut w = World::new(cfg).await;
+    w.connect(&a).await;
+    w.connect(&b).await;
+
+    let sl_frame = |ctr: u32| {
+        let mut f = vec![0x4F, 0x04, 0x08];
+        f.extend_from_slice(&ctr.to_be_bytes());
+        f.extend_from_slice(&[0xAA; 16]);
+        f
+    };
+    let sl_hello = |snonce: u64| {
+        let mut f = vec![0x4F, 0x02];
+        f.extend_from_slice(S.as_bytes());
+        f.extend_from_slice(&snonce.to_be_bytes());
+        f.extend_from_slice(&[0xEE; 8]);
+        f
+    };
+
+    // 1. Simulate a session re-handshake on owner A: sensor retries old-session
+    // SL_FRAME 8 times (MAX_TRIES=8), then sends SL_HELLO + delivers a decrypted
+    // report on A within the settle window. This must NOT inflate learned_copies
+    // to 8 (which would raise the burst bar to 9 > MAX_TRIES and break NotAcked).
+    for _ in 0..8 {
+        b.inject_overheard_sealed(S_SHORT, 70, &sl_frame(4));
+    }
+    b.inject_overheard_sealed(S_SHORT, 70, &sl_hello(0x1111_2222_3333_4444));
+    a.inject_report(S, SensorType::ContactV2, 1, 1, 70);
+    let _ = w.next_event().await;
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    let ev = &w.roaming.status_json()["evidence"][S];
+    assert_eq!(ev["missed_in_a_row"].as_u64(), Some(0));
+    assert!(
+        ev["most_copies_when_answered"].as_u64().unwrap_or(0) <= 1,
+        "re-handshake retries must not inflate learned_copies: {ev}"
+    );
+
+    // 2. Owner A now loses power (disconnects). Sensor sends 1x SL_FRAME burst
+    // (8 retries), drops its session, and sends 2x SL_HELLO bursts (8 retries
+    // each, fresh snonce). Together these reach burst_reports=3 -> NotAcked handover!
+    w.disconnect(&a).await;
+
+    for _ in 0..8 {
+        b.inject_overheard_sealed(S_SHORT, 72, &sl_frame(10));
+    }
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    for snonce in [0xAAAA_0000_0000_0001u64, 0xAAAA_0000_0000_0002u64] {
+        for _ in 0..8 {
+            b.inject_overheard_sealed(S_SHORT, 72, &sl_hello(snonce));
+        }
+        tokio::time::sleep(Duration::from_millis(120)).await;
+    }
+
+    wait_for("secured sensor handed over to B on owner power-loss via SL_HELLO bursts", || {
+        b.ows().table.iter().any(|s| s.mac == S)
+    })
+    .await;
+    assert_eq!(b.ows().log, vec![format!("add {} {:04X}", S, S_SHORT)]);
+    wait_for("owner updated to B", || w.owner(S).as_deref() == Some("GWBBBBBB")).await;
+}

@@ -529,13 +529,17 @@ impl Engine {
                         }
                         Some(ows::SUB_OVERHEARD_SEALED) => match ows::parse_overheard_sealed(bytes) {
                             Ok((short, rssi, sealed)) => {
-                                let counter = ows::sealed_frame_counter(sealed);
+                                let (mac, report_id) = if let Some((hello_mac, snonce)) = ows::sealed_hello_info(sealed) {
+                                    (hello_mac, Some(snonce))
+                                } else {
+                                    ("00000000".to_string(), ows::sealed_frame_counter(sealed).map(u64::from))
+                                };
                                 let evt = DongleEvent {
-                                    mac: "00000000".to_string(),
+                                    mac,
                                     timestamp: std::time::SystemTime::now(),
                                     sensor_type: SensorType::Unknown(0),
                                     event_type: ows::SUB_OVERHEARD_SEALED,
-                                    data: TelemetryData::OverheardSealed { rssi, counter },
+                                    data: TelemetryData::OverheardSealed { rssi, report_id },
                                     dongle_mac: shared_dongle_mac.lock().unwrap().clone(),
                                     overheard_short: Some(short),
                                 };
