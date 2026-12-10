@@ -767,3 +767,35 @@ async fn seclink_e2e_invalid_passphrase_mismatch_and_gw_boot_repush() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn overheard_sealed_records_rssi_and_hands_over_secured_sensor() {
+    let (a, b) = gateways(vec![entry(S, S_SHORT)], vec![]);
+    let mut w = World::new(roam()).await;
+    w.connect(&a).await;
+    w.connect(&b).await;
+
+    // Unknown short address is dropped cleanly without emitting downstream events.
+    b.inject_overheard_sealed(0x0999, 65, &[0xC0, 0x03, 0x04, 0xAA, 0xBB, 0xCC, 0xDD]);
+    assert!(w.next_event().await.is_none());
+
+    // Single sealed overheard frame records B's RSSI without emitting a spurious sensor event.
+    b.inject_overheard_sealed(S_SHORT, 62, &[0xC0, 0x03, 0x04, 0x11, 0x22, 0x33, 0x44]);
+    assert!(w.next_event().await.is_none());
+    wait_for("B's sealed RSSI recorded", || {
+        w.roaming.status_json()["heard"][S]["GWBBBBBB"]["rssi"].as_f64() == Some(-62.0)
+    })
+    .await;
+
+    // Repeated stronger sealed overheard reports at B trigger StrongerSignal handover from A to B.
+    for seq in 1..=6 {
+        a.inject_report(S, SensorType::ContactV2, 1, seq, 85); // -85 dBm at owner A
+        b.inject_overheard_sealed(S_SHORT, 60, &[0xC0, 0x03, 0x04, seq as u8, 0x22, 0x33, 0x44]); // -60 dBm at B
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    wait_for("sealed sensor handed over to B", || b.ows().table.iter().any(|s| s.mac == S)).await;
+    assert!(a.ows().table.is_empty(), "dropped at the old owner");
+    assert_eq!(a.ows().log, vec![format!("delete {}", S)]);
+    assert_eq!(b.ows().log, vec![format!("add {} {:04X}", S, S_SHORT)], "same short address");
+    wait_for("owner updated to B", || w.owner(S).as_deref() == Some("GWBBBBBB")).await;
+}

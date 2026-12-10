@@ -163,6 +163,12 @@ pub enum TelemetryData {
     OwsCmdRsp(crate::protocol::ows::SensorCmdRsp),
     /// OpenWyzeSense gateway boot/reset notification (`0x53F1` sub `0x27`).
     GwBoot { reset_source: u8, radio_ok: bool },
+    /// Overheard secured OpenWyzeSense sensor frame (`0x53F1` sub `0x21`).
+    /// Only the sender's short address and measured RSSI are visible to non-owner
+    /// gateways; consumed exclusively by the roaming tracker (never published to MQTT).
+    OverheardSealed {
+        rssi: i8,
+    },
     Offline,
 }
 

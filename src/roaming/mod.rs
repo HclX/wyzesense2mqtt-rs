@@ -433,7 +433,8 @@ fn report_rssi(evt: &DongleEvent) -> Option<i8> {
         | TelemetryData::Climate { rssi, .. }
         | TelemetryData::AlarmData { rssi, .. }
         | TelemetryData::Leak { rssi, .. }
-        | TelemetryData::Keypad { rssi, .. } => Some(rssi),
+        | TelemetryData::Keypad { rssi, .. }
+        | TelemetryData::OverheardSealed { rssi } => Some(rssi),
         _ => None,
     }
 }
@@ -1619,7 +1620,7 @@ impl Roaming {
         let sensor_mac = evt.mac.clone();
         self.sensors.lock().unwrap().record_roaming_heard(&sensor_mac, &gateway, raw_rssi, at, &owner);
 
-        if duplicate {
+        if duplicate || matches!(evt.data, TelemetryData::OverheardSealed { .. }) {
             return (None, actions);
         }
         evt.dongle_mac = Some(owner);

@@ -310,6 +310,23 @@ pub fn parse_overheard(p: &[u8]) -> Result<(u16, &[u8]), String> {
     Ok((u16::from_le_bytes([p[1], p[2]]), &p[3..]))
 }
 
+/// `OWS_SUB_OVERHEARD_SEALED`: `[0x21, short_le16, neg_rssi, <sealed SL_FRAME>]`
+/// → `(short, rssi_dbm, sealed_frame)`.
+///
+/// Sent by a roaming gateway when it overhears a secured (`SL_FRAME`) report from
+/// a sensor owned by another gateway. The payload is encrypted under the sensor's
+/// session with its owner, so the overhearing gateway forwards the sender's short
+/// address, measured RSSI (`-rssi`), and raw sealed bytes for signal-strength
+/// comparison.
+pub fn parse_overheard_sealed(p: &[u8]) -> Result<(u16, i8, &[u8]), String> {
+    if p.len() < 5 || p[0] != SUB_OVERHEARD_SEALED {
+        return Err(format!("bad sealed overheard report: {:02x?}", p));
+    }
+    let short = u16::from_le_bytes([p[1], p[2]]);
+    let rssi = -(p[3].min(127) as i8);
+    Ok((short, rssi, &p[4..]))
+}
+
 /// The address range a gateway gets right before it pairs: everything above
 /// the highest short address any gateway in the network already uses, so the
 /// new sensor cannot collide with one paired elsewhere.
@@ -960,6 +977,19 @@ mod tests {
         assert_eq!(short, 0x4001);
         assert_eq!(rest, &[0xAA, 0xBB]);
         assert!(parse_overheard(&[0x01, 0, 0]).is_err());
+    }
+
+    #[test]
+    fn overheard_sealed_report() {
+        let (short, rssi, sealed) = parse_overheard_sealed(&[0x21, 0x01, 0x40, 74, 0xC0, 0x03, 0x10]).unwrap();
+        assert_eq!(short, 0x4001);
+        assert_eq!(rssi, -74);
+        assert_eq!(sealed, &[0xC0, 0x03, 0x10]);
+        // RSSI magnitude > 127 clamps safely to -127 instead of wrapping positive
+        let (_, rssi_clamped, _) = parse_overheard_sealed(&[0x21, 0x01, 0x40, 200, 0xC0]).unwrap();
+        assert_eq!(rssi_clamped, -127);
+        assert!(parse_overheard_sealed(&[0x20, 0x01, 0x40, 74, 0xC0]).is_err());
+        assert!(parse_overheard_sealed(&[0x21, 0x01, 0x40, 74]).is_err());
     }
 
     #[test]

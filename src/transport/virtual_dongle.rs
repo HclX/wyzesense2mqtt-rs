@@ -396,6 +396,15 @@ impl VirtualDongle {
         self.transport.enqueue_read(&Packet::new_async((ows::CMD_OWS_RESPONSE & 0xFF) as u8, payload).to_bytes());
     }
 
+    /// Inject a sealed report this gateway overheard (`0x53F1` sub `0x21`).
+    pub fn inject_overheard_sealed(&self, short: u16, rssi: u8, sealed: &[u8]) {
+        let mut payload = vec![ows::SUB_OVERHEARD_SEALED];
+        payload.extend_from_slice(&short.to_le_bytes());
+        payload.push(rssi);
+        payload.extend_from_slice(sealed);
+        self.transport.enqueue_read(&Packet::new_async((ows::CMD_OWS_RESPONSE & 0xFF) as u8, payload).to_bytes());
+    }
+
     fn report_payload(&self, mac: &str, sensor_type: SensorType, state: u8, seq: u16, rssi: u8) -> Vec<u8> {
         let [hi, lo] = seq.to_be_bytes();
         self.build_alarm1_payload(

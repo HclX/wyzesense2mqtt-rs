@@ -365,6 +365,7 @@ impl Engine {
             (
                 ows::CMD_OWS_RESPONSE,
                 Some(&(ows::SUB_OVERHEARD
+                    | ows::SUB_OVERHEARD_SEALED
                     | ows::SUB_SENSOR_INFO
                     | ows::SUB_SENSOR_DEBUG
                     | ows::SUB_GW_BOOT
@@ -526,6 +527,21 @@ impl Engine {
                                 Err(e) => warn!("Failed to parse overheard report: {}", e),
                             }
                         }
+                        Some(ows::SUB_OVERHEARD_SEALED) => match ows::parse_overheard_sealed(bytes) {
+                            Ok((short, rssi, _sealed)) => {
+                                let evt = DongleEvent {
+                                    mac: "00000000".to_string(),
+                                    timestamp: std::time::SystemTime::now(),
+                                    sensor_type: SensorType::Unknown(0),
+                                    event_type: 0,
+                                    data: TelemetryData::OverheardSealed { rssi },
+                                    dongle_mac: shared_dongle_mac.lock().unwrap().clone(),
+                                    overheard_short: Some(short),
+                                };
+                                let _ = event_tx.send(evt).await;
+                            }
+                            Err(e) => warn!("Failed to parse sealed overheard report: {}", e),
+                        },
                         Some(ows::SUB_SENSOR_INFO) => match ows::parse_sensor_info(bytes) {
                             Ok(info) => {
                                 let gw_mac = shared_dongle_mac.lock().unwrap().clone();
