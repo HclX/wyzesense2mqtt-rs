@@ -1620,6 +1620,9 @@ impl Roaming {
         let sensor_mac = evt.mac.clone();
         self.sensors.lock().unwrap().record_roaming_heard(&sensor_mac, &gateway, raw_rssi, at, &owner);
 
+        // OverheardSealed (0x21) is an explicit short-address-only exception on the
+        // wire (the sensor's MAC is inside the owner-encrypted SL_FRAME); it is
+        // resolved to a MAC above for RSSI/handover tracking and never emitted downstream.
         if duplicate || matches!(evt.data, TelemetryData::OverheardSealed { .. }) {
             return (None, actions);
         }

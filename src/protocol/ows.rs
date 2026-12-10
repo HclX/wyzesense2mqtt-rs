@@ -314,10 +314,17 @@ pub fn parse_overheard(p: &[u8]) -> Result<(u16, &[u8]), String> {
 /// → `(short, rssi_dbm, sealed_frame)`.
 ///
 /// Sent by a roaming gateway when it overhears a secured (`SL_FRAME`) report from
-/// a sensor owned by another gateway. The payload is encrypted under the sensor's
-/// session with its owner, so the overhearing gateway forwards the sender's short
-/// address, measured RSSI (`-rssi`), and raw sealed bytes for signal-strength
-/// comparison.
+/// a sensor owned by another gateway.
+///
+/// **Explicit MAC-addressing exception:** host-facing communication normally
+/// identifies sensors by 8-byte ASCII MAC, never by short address. `0x21` is the
+/// one unavoidable exception on the wire: the sensor's MAC lives inside the
+/// `SL_FRAME` encrypted under its session with its owner, so a non-owner gateway
+/// cannot decrypt it and can only forward the 802.15.4 header's 16-bit `short`
+/// address, measured RSSI (`-rssi`), and raw sealed bytes. `Roaming::process()`
+/// immediately resolves `short` to the sensor's MAC via the roaming table and
+/// consumes the event internally (never forwarding a short-addressed event to
+/// MQTT or downstream consumers).
 pub fn parse_overheard_sealed(p: &[u8]) -> Result<(u16, i8, &[u8]), String> {
     if p.len() < 5 || p[0] != SUB_OVERHEARD_SEALED {
         return Err(format!("bad sealed overheard report: {:02x?}", p));

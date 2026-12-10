@@ -164,8 +164,12 @@ pub enum TelemetryData {
     /// OpenWyzeSense gateway boot/reset notification (`0x53F1` sub `0x27`).
     GwBoot { reset_source: u8, radio_ok: bool },
     /// Overheard secured OpenWyzeSense sensor frame (`0x53F1` sub `0x21`).
-    /// Only the sender's short address and measured RSSI are visible to non-owner
-    /// gateways; consumed exclusively by the roaming tracker (never published to MQTT).
+    ///
+    /// Explicit exception to the MAC-only host-protocol rule: the sensor's MAC is
+    /// sealed inside the owner-session `SL_FRAME`, so the overhearing gateway can
+    /// only report its 16-bit short address (`DongleEvent::overheard_short`) and
+    /// measured RSSI. Resolved to a MAC and consumed exclusively by `Roaming`
+    /// (never emitted to `SensorManager` or MQTT).
     OverheardSealed {
         rssi: i8,
     },
