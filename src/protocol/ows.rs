@@ -334,6 +334,16 @@ pub fn parse_overheard_sealed(p: &[u8]) -> Result<(u16, i8, &[u8]), String> {
     Ok((short, rssi, &p[4..]))
 }
 
+/// Extracts the plaintext 32-bit big-endian session counter from an `SL_FRAME`
+/// (`[0x4F, 0x04, len, ctr_be32(4), ct(len), tag(8)]`), if present.
+pub fn sealed_frame_counter(sealed: &[u8]) -> Option<u32> {
+    if sealed.len() >= 7 && sealed[0] == 0x4F && sealed[1] == 0x04 {
+        Some(u32::from_be_bytes([sealed[3], sealed[4], sealed[5], sealed[6]]))
+    } else {
+        None
+    }
+}
+
 /// The address range a gateway gets right before it pairs: everything above
 /// the highest short address any gateway in the network already uses, so the
 /// new sensor cannot collide with one paired elsewhere.
@@ -997,6 +1007,11 @@ mod tests {
         assert_eq!(rssi_clamped, -127);
         assert!(parse_overheard_sealed(&[0x20, 0x01, 0x40, 74, 0xC0]).is_err());
         assert!(parse_overheard_sealed(&[0x21, 0x01, 0x40, 74]).is_err());
+
+        // Plaintext SL_FRAME counter extraction: [0x4F, 0x04, len, ctr_be32(4), ...]
+        assert_eq!(sealed_frame_counter(&[0x4F, 0x04, 0x10, 0x00, 0x00, 0x00, 0x2A, 0xAA]), Some(42));
+        assert_eq!(sealed_frame_counter(&[0x4F, 0x04, 0x10, 0x00, 0x00, 0x00]), None);
+        assert_eq!(sealed_frame_counter(&[0xC0, 0x03, 0x10, 0x00, 0x00, 0x00, 0x01]), None);
     }
 
     #[test]

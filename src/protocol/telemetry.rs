@@ -172,6 +172,9 @@ pub enum TelemetryData {
     /// (never emitted to `SensorManager` or MQTT).
     OverheardSealed {
         rssi: i8,
+        /// Plaintext 32-bit `SL_FRAME` session counter (`ctr_be32`), when present.
+        /// Used only for `OwnerMissing` / `NotAcked` copy-tracking in `Roaming`.
+        counter: Option<u32>,
     },
     Offline,
 }

@@ -254,6 +254,17 @@ impl Tracker {
         }
     }
 
+    /// Marks any in-flight `OverheardSealed` pending entries for `sensor` as
+    /// delivered by `owner` (since the owner's decrypted report uses a different
+    /// `event_type`/sequence namespace than the raw `SL_FRAME` session counter).
+    pub fn mark_sealed_delivered(&mut self, sensor: &str, owner: &str) {
+        for (k, p) in &mut self.pending {
+            if k.0 == sensor && k.1 == ows::SUB_OVERHEARD_SEALED && p.owner == owner {
+                p.owner_delivered = true;
+            }
+        }
+    }
+
     /// Judges the reports whose copies are all in (`settle` after the first);
     /// returns the sensors whose evidence changed.
     pub fn settle(&mut self, now: Instant, settle: Duration, burst_copies: u32, burst_window: u32) -> Vec<String> {
@@ -434,7 +445,7 @@ fn report_rssi(evt: &DongleEvent) -> Option<i8> {
         | TelemetryData::AlarmData { rssi, .. }
         | TelemetryData::Leak { rssi, .. }
         | TelemetryData::Keypad { rssi, .. }
-        | TelemetryData::OverheardSealed { rssi } => Some(rssi),
+        | TelemetryData::OverheardSealed { rssi, .. } => Some(rssi),
         _ => None,
     }
 }
@@ -464,6 +475,7 @@ fn report_key(evt: &DongleEvent) -> Option<(ReportKey, Option<u16>)> {
             (ring_buffer.iter().fold(0xCBF2_9CE4_8422_2325u64, |h, b| (h ^ *b as u64).wrapping_mul(0x100_0000_01B3)), None)
         }
         TelemetryData::Keypad { sequence, .. } => (*sequence as u64, None),
+        TelemetryData::OverheardSealed { counter: Some(ctr), .. } => (*ctr as u64, None),
         _ => return None,
     };
     Some(((evt.mac.clone(), evt.event_type, id), counter))
@@ -1595,12 +1607,26 @@ impl Roaming {
         let mut actions: Vec<Action> = st.settle(now, &self.cfg).into_iter().map(Action::Handover).collect();
         let mut duplicate = false;
         if let Some(rssi) = raw_rssi {
+            let own = evt.overheard_short.is_none();
             st.tracker.record(&evt.mac, &gateway, rssi, now);
+            if own {
+                st.tracker.mark_sealed_delivered(&evt.mac, &owner);
+            }
             if let Some((key, counter)) = report_key(&evt) {
                 let owner_online = st.gateways.get(&owner).is_some_and(|g| g.online);
-                let own = evt.overheard_short.is_none();
                 st.tracker.note_copy(&key, &gateway, &owner, owner_online, own, now);
-                duplicate = st.tracker.is_duplicate(key, counter, now, self.cfg.dedup_window);
+                if matches!(evt.data, TelemetryData::OverheardSealed { .. }) {
+                    let owner_recent = st
+                        .tracker
+                        .links(&evt.mac)
+                        .and_then(|l| l.get(&owner))
+                        .is_some_and(|l| now.duration_since(l.last) <= self.cfg.settle);
+                    if owner_recent {
+                        st.tracker.mark_sealed_delivered(&evt.mac, &owner);
+                    }
+                } else {
+                    duplicate = st.tracker.is_duplicate(key, counter, now, self.cfg.dedup_window);
+                }
             }
             // Signal strength can be judged at once.
             actions.extend(st.consider(&evt.mac, identity, now, &self.cfg).map(Action::Handover));
