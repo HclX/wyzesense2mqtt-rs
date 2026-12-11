@@ -1258,6 +1258,12 @@ impl Firmware {
         })
         .await
         .map_err(|e| e.to_string())?;
+        if auto_confirm && backup.is_ok() {
+            // Give the CC1310 + CH554 USB bridge time to finish resetting out of SBL after
+            // backup's SBL RESET before write() immediately calls Sbl::enter(); hold the
+            // reservation across the pause so the dongle supervisor does not reattach mid-reset.
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+        }
         drop(reservation);
         let backup = backup?;
 
