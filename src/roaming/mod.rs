@@ -676,8 +676,18 @@ struct Handover {
     identity: NetworkIdentity,
 }
 
+#[derive(Debug)]
+struct Adopt {
+    sensor: String,
+    short: u16,
+    sensor_type: u8,
+    to: String,
+    identity: NetworkIdentity,
+}
+
 enum Action {
     Handover(Handover),
+    Adopt(Adopt),
     RefreshTable(String),
 }
 
@@ -1599,6 +1609,56 @@ impl Roaming {
                                 }
                                 st.conflicts.insert(evt.mac.clone(), ((Some(short), Some(other), at), now));
                             }
+                            None if known.contains(&evt.mac)
+                                && !ows::is_zero_mac(&evt.mac)
+                                && !matches!(evt.data, TelemetryData::OverheardSealed { .. }) =>
+                            {
+                                // Known sensor in state.yaml whose previous gateway was retired
+                                // across a restart: adopt it onto this online roaming gateway
+                                // (#119) and deliver the report once (deduped across gateways).
+                                let raw_rssi = report_rssi(&evt);
+                                let at = evt
+                                    .timestamp
+                                    .duration_since(std::time::SystemTime::UNIX_EPOCH)
+                                    .unwrap_or_default()
+                                    .as_secs();
+                                let mut duplicate = false;
+                                if let Some(rssi) = raw_rssi {
+                                    st.tracker.record(&evt.mac, &gateway, rssi, now);
+                                    if let Some((key, counter)) = report_key(&evt) {
+                                        duplicate =
+                                            st.tracker.is_duplicate(key, counter, now, self.cfg.dedup_window);
+                                    }
+                                }
+                                let cooling = st
+                                    .last_handover
+                                    .get(&evt.mac)
+                                    .is_some_and(|t| now.duration_since(*t) < self.cfg.cooldown);
+                                let mut actions = Vec::new();
+                                if !st.busy.contains(&evt.mac) && !cooling {
+                                    st.busy.insert(evt.mac.clone());
+                                    actions.push(Action::Adopt(Adopt {
+                                        sensor: evt.mac.clone(),
+                                        short,
+                                        sensor_type: evt.sensor_type.to_u8(),
+                                        to: gateway.clone(),
+                                        identity,
+                                    }));
+                                }
+                                drop(st);
+                                self.sensors.lock().unwrap().record_roaming_heard(
+                                    &evt.mac,
+                                    &gateway,
+                                    raw_rssi,
+                                    at,
+                                    &gateway,
+                                );
+                                if duplicate {
+                                    return (None, actions);
+                                }
+                                evt.dongle_mac = Some(gateway);
+                                return (Some(evt), actions);
+                            }
                             None => debug!("Roaming: gateway {} overheard {}, which no gateway of ours owns", gateway, evt.mac),
                         }
                         return (None, vec![]);
@@ -1664,7 +1724,66 @@ impl Roaming {
     async fn run(&self, action: Action) {
         match action {
             Action::Handover(h) => self.handover(h).await,
+            Action::Adopt(a) => self.adopt(a).await,
             Action::RefreshTable(gateway) => self.refresh_table(&gateway).await,
+        }
+    }
+
+    async fn adopt(&self, a: Adopt) {
+        let already_owned = {
+            let st = self.state.lock().unwrap();
+            st.owner_of(&a.sensor, a.identity).is_some()
+                || st.mac_of_short(a.short, a.identity).is_some_and(|m| m != a.sensor)
+        };
+        if already_owned {
+            self.state.lock().unwrap().busy.remove(&a.sensor);
+            return;
+        }
+        let sensor_type = match a.sensor_type {
+            0 => self
+                .sensors
+                .lock()
+                .unwrap()
+                .get_sensors()
+                .get(&a.sensor)
+                .map_or(0, |s| s.sensor_type.to_u8()),
+            t => t,
+        };
+        let result = match self.engine(&a.to).await {
+            Some(mut to) => to
+                .ows_add_sensor(&a.sensor, a.short, sensor_type)
+                .await
+                .map_err(|e| e.to_string()),
+            None => Err("target gateway not connected".into()),
+        };
+        let mut st = self.state.lock().unwrap();
+        st.busy.remove(&a.sensor);
+        match result {
+            Ok(()) => {
+                if let Some(g) = st.gateways.get_mut(&a.to) {
+                    g.table.retain(|s| s.mac != a.sensor);
+                    g.table.push(NvSensor {
+                        mac: a.sensor.clone(),
+                        short: a.short,
+                        sensor_type,
+                    });
+                }
+                st.last_handover.insert(a.sensor.clone(), Instant::now());
+                st.tracker.reset(&a.sensor);
+                drop(st);
+                info!(
+                    "Roaming: adopted orphaned sensor {} (short {:04X}) onto gateway {}",
+                    a.sensor, a.short, a.to
+                );
+                self.set_owner(&a.sensor, &a.to);
+            }
+            Err(e) => {
+                st.last_handover.insert(a.sensor.clone(), Instant::now());
+                warn!(
+                    "Roaming: adopting orphaned sensor {} onto gateway {} failed: {}",
+                    a.sensor, a.to, e
+                );
+            }
         }
     }
 
@@ -2196,5 +2315,100 @@ mod tests {
         // Repeated brownout reset (c=1 again after dedup window) is also accepted.
         let after_brownout = after_reboot + Duration::from_secs(60);
         assert!(!t.is_duplicate(k(1), Some(1), after_brownout, w));
+    }
+
+    #[test]
+    fn orphaned_known_sensor_is_adopted_and_deduped() {
+        use crate::protocol::telemetry::SensorType;
+        let now = later();
+        let dir = std::env::temp_dir().join(format!("ows-adopt-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let mgr = Arc::new(Mutex::new(SensorManager::new(
+            dir.join("sensors.yaml").to_string_lossy().into_owned(),
+            dir.join("state.yaml").to_string_lossy().into_owned(),
+        )));
+        // Register a known climate sensor whose old gateway was retired across a restart.
+        mgr.lock()
+            .unwrap()
+            .register_and_persist_sensor("77C681D0".into(), SensorType::ClimateV2, None)
+            .unwrap();
+
+        let (btx, _) = tokio::sync::broadcast::channel(8);
+        let engines: EnginesMap = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+        let roaming = Roaming::new(RoamingConfig::default(), engines, Arc::clone(&mgr), btx);
+
+        let id = NetworkIdentity { pan: 0x845B, short: 0x3366, ext: 0x00124B001E9FF933 };
+        {
+            let mut st = roaming.state.lock().unwrap();
+            for (mac, table) in [
+                ("778B5F63", vec![NvSensor { mac: "77C681B2".into(), short: 0x0002, sensor_type: 0x07 }]),
+                ("7779749A", vec![]),
+            ] {
+                st.gateways.insert(
+                    mac.into(),
+                    Gateway {
+                        identity: id,
+                        build: None,
+                        supported: ows::FLAG_ROAM,
+                        enabled: ows::FLAG_ROAM,
+                        wanted: ows::FLAG_ROAM,
+                        table,
+                        net_key_loaded: true,
+                        is_local: mac == "778B5F63",
+                        online: true,
+                        offline_since: None,
+                        last_flag_check: now,
+                    },
+                );
+            }
+        }
+
+        let mk_evt = |mac: &str, gw: &str, short: u16| DongleEvent {
+            mac: mac.into(),
+            timestamp: std::time::SystemTime::now(),
+            sensor_type: SensorType::ClimateV2,
+            event_type: DongleEvent::EVENT_TYPE_CLIMATE,
+            data: TelemetryData::Climate {
+                temperature: 19.5,
+                humidity: 53,
+                battery: 83,
+                rssi: -80,
+                die_temperature_c: 17,
+                event_sequence: 7280,
+            },
+            dongle_mac: Some(gw.into()),
+            overheard_short: Some(short),
+        };
+
+        // 1. First gateway overhears orphaned known sensor -> delivered + Action::Adopt queued.
+        let (out1, act1) = roaming.process(mk_evt("77C681D0", "7779749A", 0x0009), now);
+        assert!(out1.is_some());
+        assert_eq!(out1.unwrap().dongle_mac.as_deref(), Some("7779749A"));
+        assert_eq!(act1.len(), 1);
+        assert!(matches!(&act1[0], Action::Adopt(a) if a.sensor == "77C681D0" && a.short == 0x0009 && a.to == "7779749A"));
+
+        // 2. Second gateway overhears the same packet 10 ms later -> deduped and no second Adopt.
+        let (out2, act2) = roaming.process(
+            mk_evt("77C681D0", "778B5F63", 0x0009),
+            now + Duration::from_millis(10),
+        );
+        assert!(out2.is_none());
+        assert!(act2.is_empty());
+
+        // 3. Unknown sensor (not in SensorManager) is still ignored.
+        let (out3, act3) = roaming.process(mk_evt("77FFFFFF", "7779749A", 0x000A), now);
+        assert!(out3.is_none());
+        assert!(act3.is_empty());
+
+        // 4. Known sensor on a conflicting short address (0x0002 held by 77C681B2) is NOT adopted.
+        mgr.lock()
+            .unwrap()
+            .register_and_persist_sensor("77C681FF".into(), SensorType::ClimateV2, None)
+            .unwrap();
+        let (out4, act4) = roaming.process(mk_evt("77C681FF", "7779749A", 0x0002), now);
+        assert!(out4.is_none());
+        assert!(act4.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
