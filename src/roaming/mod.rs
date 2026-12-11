@@ -443,14 +443,17 @@ pub fn decide(
 
 /// The signal strength a report carries, if any.
 fn report_rssi(evt: &DongleEvent) -> Option<i8> {
-    match evt.data {
+    match &evt.data {
         TelemetryData::Heartbeat { rssi, .. }
         | TelemetryData::Alarm { rssi, .. }
         | TelemetryData::Climate { rssi, .. }
         | TelemetryData::AlarmData { rssi, .. }
         | TelemetryData::Leak { rssi, .. }
         | TelemetryData::Keypad { rssi, .. }
-        | TelemetryData::OverheardSealed { rssi, .. } => Some(rssi),
+        | TelemetryData::OverheardSealed { rssi, .. } => Some(*rssi),
+        TelemetryData::OwsInfo(info) => Some(info.rssi),
+        TelemetryData::OwsDebug(dbg) => Some(dbg.rssi),
+        TelemetryData::OwsCmdRsp(rsp) => Some(rsp.rssi),
         _ => None,
     }
 }
@@ -464,6 +467,9 @@ fn set_report_rssi(evt: &mut DongleEvent, to: i8) {
         | TelemetryData::AlarmData { rssi, .. }
         | TelemetryData::Leak { rssi, .. }
         | TelemetryData::Keypad { rssi, .. } => *rssi = to,
+        TelemetryData::OwsInfo(info) => info.rssi = to,
+        TelemetryData::OwsDebug(dbg) => dbg.rssi = to,
+        TelemetryData::OwsCmdRsp(rsp) => rsp.rssi = to,
         _ => {}
     }
 }
@@ -2408,6 +2414,151 @@ mod tests {
         let (out4, act4) = roaming.process(mk_evt("77C681FF", "7779749A", 0x0002), now);
         assert!(out4.is_none());
         assert!(act4.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sealed_ows_debug_and_info_do_not_trigger_false_owner_missing() {
+        use crate::protocol::telemetry::SensorType;
+        let dir = std::env::temp_dir().join(format!("w2m-roam-ows-debug-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mgr = Arc::new(Mutex::new(SensorManager::new(
+            dir.join("sensors.yaml").to_string_lossy().into_owned(),
+            dir.join("state.yaml").to_string_lossy().into_owned(),
+        )));
+        mgr.lock()
+            .unwrap()
+            .register_and_persist_sensor("77C685E4".into(), SensorType::LeakV2, None)
+            .unwrap();
+
+        let (btx, _) = tokio::sync::broadcast::channel(8);
+        let engines: EnginesMap = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+        let roaming = Roaming::new(RoamingConfig::default(), engines, Arc::clone(&mgr), btx);
+        let id = NetworkIdentity { pan: 0x845B, short: 0x3366, ext: 0x00124B001E9FF933 };
+        let t0 = Instant::now();
+        {
+            let mut st = roaming.state.lock().unwrap();
+            for (mac, table) in [
+                ("778B5F63", vec![NvSensor { mac: "77C685E4".into(), short: 0x0003, sensor_type: 0x03 }]),
+                ("777B42DF", vec![]),
+            ] {
+                st.gateways.insert(
+                    mac.into(),
+                    Gateway {
+                        identity: id,
+                        build: None,
+                        supported: ows::FLAG_ROAM,
+                        enabled: ows::FLAG_ROAM,
+                        wanted: ows::FLAG_ROAM,
+                        table,
+                        net_key_loaded: true,
+                        is_local: mac == "778B5F63",
+                        online: true,
+                        offline_since: None,
+                        last_flag_check: t0,
+                    },
+                );
+            }
+        }
+
+        let mk_overheard = |ctr: u64| DongleEvent {
+            mac: "00000000".into(),
+            timestamp: std::time::SystemTime::now(),
+            sensor_type: SensorType::Unknown(0),
+            event_type: ows::SUB_OVERHEARD_SEALED,
+            data: TelemetryData::OverheardSealed { rssi: -75, report_id: Some(ctr) },
+            dongle_mac: Some("777B42DF".into()),
+            overheard_short: Some(0x0003),
+        };
+
+        let mk_owner_debug = || DongleEvent {
+            mac: "77C685E4".into(),
+            timestamp: std::time::SystemTime::now(),
+            sensor_type: SensorType::LeakV2,
+            event_type: ows::SUB_SENSOR_DEBUG,
+            data: TelemetryData::OwsDebug(ows::SensorDebug {
+                timestamp_ms: 0,
+                mac: "77C685E4".into(),
+                data: vec![1, 2, 3],
+                rssi: -76,
+            }),
+            dongle_mac: Some("778B5F63".into()),
+            overheard_short: None,
+        };
+
+        let mk_owner_info = || DongleEvent {
+            mac: "77C685E4".into(),
+            timestamp: std::time::SystemTime::now(),
+            sensor_type: SensorType::LeakV2,
+            event_type: ows::SUB_SENSOR_INFO,
+            data: TelemetryData::OwsInfo(ows::SensorInfo {
+                mac: "77C685E4".into(),
+                schema: 1,
+                slot: Some(0),
+                confirmed: true,
+                gw_ours: true,
+                ota_window: false,
+                secured: true,
+                sensor_type: 3,
+                version_u32: 136704,
+                board_id: 0,
+                rssi: -76,
+                reported_at: 0,
+            }),
+            dongle_mac: Some("778B5F63".into()),
+            overheard_short: None,
+        };
+
+        let mk_owner_cmd_rsp = || DongleEvent {
+            mac: "77C685E4".into(),
+            timestamp: std::time::SystemTime::now(),
+            sensor_type: SensorType::LeakV2,
+            event_type: ows::SUB_SENSOR_CMD_RSP,
+            data: TelemetryData::OwsCmdRsp(ows::SensorCmdRsp {
+                timestamp_ms: 0,
+                mac: "77C685E4".into(),
+                seq: 1,
+                op: 1,
+                status: 0,
+                data: vec![],
+                rssi: -76,
+            }),
+            dongle_mac: Some("778B5F63".into()),
+            overheard_short: None,
+        };
+
+        // 5 rounds (> missed_reports = 3), alternating owner-first and overheard-first
+        // across OwsDebug, OwsInfo, and OwsCmdRsp. None should trigger OwnerMissing.
+        let mut now = t0;
+        for round in 0..5u64 {
+            now += Duration::from_secs(300);
+            let owner_evt = match round % 3 {
+                0 => mk_owner_debug(),
+                1 => mk_owner_info(),
+                _ => mk_owner_cmd_rsp(),
+            };
+            let overheard_evt = mk_overheard(100 + round);
+
+            let (a1, a2) = if round % 2 == 0 {
+                // Local USB owner arrives first, Wi-Fi relay OverheardSealed 20 ms later
+                let (_, a1) = roaming.process(owner_evt, now);
+                let (_, a2) = roaming.process(overheard_evt, now + Duration::from_millis(20));
+                (a1, a2)
+            } else {
+                // Relay OverheardSealed arrives first, owner arrives 20 ms later
+                let (_, a1) = roaming.process(overheard_evt, now);
+                let (_, a2) = roaming.process(owner_evt, now + Duration::from_millis(20));
+                (a1, a2)
+            };
+            assert!(a1.is_empty(), "round {}: unexpected action on first frame (len={})", round, a1.len());
+            assert!(a2.is_empty(), "round {}: unexpected action on second frame (len={})", round, a2.len());
+
+            // Settle 6 s later (> settle = 5 s): must NOT count as missed or trigger handover.
+            let settled = roaming.state.lock().unwrap().settle(now + Duration::from_secs(6), &roaming.cfg);
+            assert!(settled.is_empty(), "round {}: false OwnerMissing handover triggered: {:?}", round, settled);
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }
