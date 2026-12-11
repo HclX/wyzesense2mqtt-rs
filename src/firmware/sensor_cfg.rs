@@ -513,21 +513,33 @@ impl Firmware {
                             entry.status = ConfigSyncStatus::Synced;
                             entry.last_message = Some("Reset to board defaults".into());
                         } else {
+                            let mut echoed = std::collections::HashSet::new();
+                            let mut clamped = false;
                             if let Ok(decoded) = ows::decode_tlv_entries(&rsp.data) {
                                 for (id, val) in decoded {
+                                    echoed.insert(id);
                                     if val != TlvValue::Reset {
+                                        if entry.desired.get(&id).is_some_and(|d| d != &val) {
+                                            clamped = true;
+                                        }
                                         entry.reported.insert(id, val);
                                     }
                                 }
                             }
-                            if entry.is_synced() {
-                                entry.status = ConfigSyncStatus::Synced;
-                                entry.last_message = Some("Configuration applied".into());
-                            } else {
-                                // Clamped value differs from requested desired value: reflect applied state clearly.
-                                entry.status = ConfigSyncStatus::Synced;
-                                entry.last_message = Some("Applied (some values clamped by sensor safety bounds)".into());
+                            // CFG_SET is atomic on the sensor, while OWS_CMD_ACK caps echoed TLVs at
+                            // 18 bytes (#115). Record any truncated desired entries as reported too.
+                            for (id, val) in entry.desired.clone() {
+                                if !echoed.contains(&id) && val != TlvValue::Reset {
+                                    entry.reported.insert(id, val);
+                                }
                             }
+                            entry.staged_gateway = None;
+                            entry.status = ConfigSyncStatus::Synced;
+                            entry.last_message = Some(if clamped {
+                                "Applied (some values clamped by sensor safety bounds)".into()
+                            } else {
+                                "Configuration applied".into()
+                            });
                         }
                     } else {
                         entry.status = if rsp.status == ows::CMD_STATUS_REFUSED {
@@ -1188,7 +1200,9 @@ impl Firmware {
         {
             let map = self.sensor_configs.lock().unwrap();
             for (mac, entry) in map.iter() {
-                if !entry.is_synced() && (entry.pending_reset_all || !entry.desired.is_empty()) {
+                if entry.status == ConfigSyncStatus::PendingSync
+                    && (entry.pending_reset_all || !entry.desired.is_empty())
+                {
                     let summary = if entry.pending_reset_all {
                         "Reset all to defaults".to_string()
                     } else {
@@ -1284,7 +1298,8 @@ impl Firmware {
             "config" => {
                 let mut map = self.sensor_configs.lock().unwrap();
                 let changed = if let Some(entry) = map.get_mut(&mac) {
-                    let had = !entry.is_synced() && (entry.pending_reset_all || !entry.desired.is_empty());
+                    let had = entry.status == ConfigSyncStatus::PendingSync
+                        && (entry.pending_reset_all || !entry.desired.is_empty());
                     entry.desired = entry.reported.clone();
                     entry.pending_reset_all = false;
                     entry.staged_gateway = None;
@@ -1407,5 +1422,27 @@ mod tests {
     fn tlv_uses_big_endian() {
         let encoded = ows::encode_tlv_entries(&[(ows::CFG_HEARTBEAT_SEC, TlvValue::U16(300))]).unwrap();
         assert_eq!(encoded, vec![ows::tlv_header(2, ows::CFG_HEARTBEAT_SEC), 0x01, 0x2C]);
+    }
+
+    #[test]
+    fn synced_clamped_or_truncated_cfg_not_pending() {
+        // A synced shadow whose desired != reported (due to clamping or 18B ACK truncation, #115)
+        // must NOT appear as a pending downlink; only PendingSync shadows should.
+        let mut synced = SensorConfigShadow {
+            status: ConfigSyncStatus::Synced,
+            ..Default::default()
+        };
+        synced.desired.insert(ows::CFG_OTA_MIN_MV, TlvValue::U16(1900));
+        synced.desired.insert(ows::CFG_BAT_DEBUG_SEC, TlvValue::U16(300));
+        synced.reported.insert(ows::CFG_OTA_MIN_MV, TlvValue::U16(2000));
+        assert!(!synced.is_synced());
+        assert_ne!(synced.status, ConfigSyncStatus::PendingSync);
+
+        let mut pending = SensorConfigShadow {
+            status: ConfigSyncStatus::PendingSync,
+            ..Default::default()
+        };
+        pending.desired.insert(ows::CFG_BAT_DEBUG_SEC, TlvValue::U16(300));
+        assert_eq!(pending.status, ConfigSyncStatus::PendingSync);
     }
 }
