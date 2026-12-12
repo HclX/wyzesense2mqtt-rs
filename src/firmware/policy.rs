@@ -16,7 +16,7 @@ use super::catalog::{repo_for_product, ArtifactSource, Catalog, CatalogRule, Loc
 use crate::protocol::ows::OwsVersion;
 
 /// Default minimum sensor battery voltage for safe flash erase/write (matches `sensor_app.c` `OTA_MIN_MV`).
-pub const DEFAULT_MIN_BATTERY_MV: u32 = 2000;
+pub const DEFAULT_MIN_BATTERY_MV: u32 = 1800;
 /// Battery voltage below which we show a warning before starting OTA.
 pub const WARN_BATTERY_MV: u32 = 2300;
 /// RSSI threshold below which we warn about weak signal during OTA.
