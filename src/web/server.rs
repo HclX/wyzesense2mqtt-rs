@@ -2864,7 +2864,9 @@ const HTML_CONTENT: &str = concat!(r##"
             if (!list.length) return '';
             const anyScanning = list.some(d => d.scanning);
             const unjoined = list.filter(d => d.openwyzesense && d.openwyzesense.roaming_status === "needs_join");
-            const names = list.map(d => esc(d.name || d.mac)).join(", ");
+            const allNames = list.map(d => d.name || d.mac);
+            const shownNames = allNames.slice(0, 2).map(esc).join(", ");
+            const extraCount = allNames.length > 2 ? ` <span class="text-slate-400">+${allNames.length - 2}</span>` : "";
             const unjoinedBanner = unjoined.length
                 ? `<div class="border-t border-amber-900/50 bg-amber-950/25 px-4 sm:px-5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-200">
                     <span>🔄 <strong>${unjoined.length}</strong> gateway${unjoined.length > 1 ? 's' : ''} (${unjoined.map(g => esc(g.name || g.mac)).join(', ')}) ${unjoined.length > 1 ? 'are' : 'is'} not on the primary Roaming network yet.</span>
@@ -2880,7 +2882,7 @@ const HTML_CONTENT: &str = concat!(r##"
                         ${anyScanning ? '<span class="tag border border-amber-900 bg-amber-950/20 text-amber-400">SCANNING</span>' : ''}
                         ${unjoined.length ? `<span class="tag border border-amber-800 bg-amber-950/40 text-amber-300">${unjoined.length} needs join</span>` : ''}
                     </div>
-                    <div class="text-xs text-slate-500 font-mono truncate min-w-0">${names}</div>
+                    <div class="text-xs text-slate-500 font-mono truncate min-w-0" title="${esc(allNames.join(', '))}">${shownNames}${extraCount}</div>
                 </div>
                 ${unjoinedBanner}
                 <div id="gateways-folder-body" class="dongle-detail${gatewaysFolderOpen ? ' open' : ''}">
