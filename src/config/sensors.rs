@@ -14,6 +14,10 @@ pub struct SensorMetadata {
     pub timeout_sec: Option<u64>,
     #[serde(default)]
     pub sw_version: Option<String>,
+    /// Optional battery chemistry override (`coin_3v`, `alkaline_2x`, `alkaline_1x`, `mains`).
+    /// When omitted (`None`), chemistry is inferred from `sensor_type`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub battery_chemistry: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]

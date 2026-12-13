@@ -65,6 +65,52 @@ impl BatteryChemistry {
     }
 }
 
+/// User-selectable per-sensor battery chemistry override persisted in `sensors.yaml`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BatteryChemistryOverride {
+    /// 3V lithium coin cell (CR1632 / CR2450 / CR2032).
+    Coin3V,
+    /// Dual 1.5V AA / AAA alkaline in series (3V nominal).
+    Alkaline2x,
+    /// Single 1.5V AAA alkaline.
+    Alkaline1x,
+    /// Mains / USB powered (no battery percentage reported).
+    Mains,
+}
+
+impl BatteryChemistryOverride {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "coin_3v" | "coin" | "cr" => Some(Self::Coin3V),
+            "alkaline_2x" | "aa_2x" | "aaa_2x" | "2xaa" | "2xaaa" => Some(Self::Alkaline2x),
+            "alkaline_1x" | "aaa_1x" | "1xaaa" => Some(Self::Alkaline1x),
+            "mains" | "usb" => Some(Self::Mains),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Coin3V => "coin_3v",
+            Self::Alkaline2x => "alkaline_2x",
+            Self::Alkaline1x => "alkaline_1x",
+            Self::Mains => "mains",
+        }
+    }
+
+    /// Resolve effective battery chemistry given an optional user override and the
+    /// sensor's hardware type. Returns `None` for mains-powered or unknown devices.
+    pub fn resolve(override_str: Option<&str>, sensor_type: SensorType) -> Option<BatteryChemistry> {
+        match override_str.and_then(Self::parse) {
+            Some(Self::Coin3V) => Some(BatteryChemistry::Lithium3VCoinCell),
+            Some(Self::Alkaline2x) => Some(BatteryChemistry::Alkaline3VDualAAA),
+            Some(Self::Alkaline1x) => Some(BatteryChemistry::Alkaline1V5SingleAAA),
+            Some(Self::Mains) => None,
+            None => BatteryChemistry::for_sensor(sensor_type),
+        }
+    }
+}
+
 /// Discharge curve lookup tables: (raw_byte, capacity_percent).
 /// Points are in descending order of raw value.
 ///
@@ -73,7 +119,7 @@ impl BatteryChemistry {
 ///   voltage = raw / 32.0
 ///   raw = round(voltage × 32)
 
-// 3V lithium coin cell: very flat plateau, then steep cliff
+// 3V lithium coin cell (stock firmware — resting/idle voltage): flat plateau, then steep cliff
 const LITHIUM_3V_CURVE: &[(u8, u8)] = &[
     (99, 100),   // 3.09V — fresh (3.0V nominal = 96)
     (93,  80),   // 2.91V — still on plateau
@@ -82,6 +128,19 @@ const LITHIUM_3V_CURVE: &[(u8, u8)] = &[
     (83,  10),   // 2.59V — very low
     (80,   5),   // 2.50V — critical
     (67,   0),   // 2.09V — dead
+];
+
+// 3V lithium coin cell (OpenWyzeSense firmware — TX-loaded minimum voltage, tx_min):
+// Calibrated from Dec 2026 empirical home + test dataset (openwyzesense/docs/data/battery-debug-2026-12.md).
+// Fresh CR2450/CR1632 cells sit at ~3.2 V idle with 300–500 mV RF TX sag (tx_min ~2.7–2.9 V).
+const OWS_LITHIUM_3V_LOADED_CURVE: &[(u8, u8)] = &[
+    (98, 100),   // 3.06V — fresh low-ESR cell (sag < 200 mV)
+    (90,  85),   // 2.81V — fresh cell (~350 mV sag from ~3.2 V idle)
+    (85,  65),   // 2.66V — healthy (~350–450 mV sag)
+    (80,  40),   // 2.50V — mid-life
+    (75,  20),   // 2.34V — getting low (~500 mV sag)
+    (69,   8),   // 2.16V — replace soon (~650–750 mV sag)
+    (62,   0),   // 1.94V — critical / brownout imminent
 ];
 
 // Single AAA (1.5V): reports at half-scale, gradual slope
@@ -94,14 +153,16 @@ const ALKALINE_1V5_CURVE: &[(u8, u8)] = &[
     (32,   0),   // 1.00V — dead
 ];
 
-// Dual AAA (3V total): alkaline but at 3V scale
+// Dual AA/AAA (3V total): alkaline at 3V scale.
+// 1.84 V (raw=59) floor validated by 28-OTA endurance test (HclX/openwyzesense#169).
 const ALKALINE_3V_CURVE: &[(u8, u8)] = &[
     (99, 100),   // 3.09V — fresh
     (90,  80),   // 2.81V
     (83,  50),   // 2.59V
     (77,  25),   // 2.41V
-    (70,  10),   // 2.19V
-    (64,   0),   // 2.00V — dead
+    (70,  15),   // 2.19V
+    (64,  10),   // 2.00V — still completes 20+ full-flash OTAs on 2×AA (#169)
+    (59,   0),   // 1.84V — depleted / CC1310 BOD
 ];
 
 // Keypad battery pack: independent 0–155 raw scale (not AON_BATMON),
@@ -116,7 +177,15 @@ const KEYPAD_PACK_CURVE: &[(u8, u8)] = &[
 /// Uses piecewise linear interpolation on the discharge curve for the given chemistry.
 /// Returns 0–100.
 pub fn raw_to_capacity(raw: u8, chemistry: BatteryChemistry) -> u8 {
+    raw_to_capacity_for_sensor(raw, chemistry, false)
+}
+
+/// Convert a raw battery byte to estimated remaining capacity, accounting for whether
+/// the sensor runs OpenWyzeSense firmware (which reports TX-loaded minimum voltage `tx_min`
+/// rather than resting/idle voltage).
+pub fn raw_to_capacity_for_sensor(raw: u8, chemistry: BatteryChemistry, is_ows: bool) -> u8 {
     let curve = match chemistry {
+        BatteryChemistry::Lithium3VCoinCell if is_ows => OWS_LITHIUM_3V_LOADED_CURVE,
         BatteryChemistry::Lithium3VCoinCell => LITHIUM_3V_CURVE,
         BatteryChemistry::Alkaline1V5SingleAAA => ALKALINE_1V5_CURVE,
         BatteryChemistry::Alkaline3VDualAAA => ALKALINE_3V_CURVE,
@@ -216,7 +285,45 @@ mod tests {
 
     #[test]
     fn dual_aaa_dead() {
-        assert_eq!(raw_to_capacity(64, BatteryChemistry::Alkaline3VDualAAA), 0);
+        assert_eq!(raw_to_capacity(64, BatteryChemistry::Alkaline3VDualAAA), 10);
+        assert_eq!(raw_to_capacity(59, BatteryChemistry::Alkaline3VDualAAA), 0);
+        assert_eq!(raw_to_capacity(50, BatteryChemistry::Alkaline3VDualAAA), 0);
+    }
+
+    // --- OWS loaded coin-cell curve & overrides ---
+
+    #[test]
+    fn ows_coin_cell_loaded_curve_reflects_tx_sag() {
+        // Fresh CR2450 with ~400 mV TX sag reads tx_min ~2.81 V (raw=90) -> 85% (not 50%!)
+        assert_eq!(raw_to_capacity_for_sensor(90, BatteryChemistry::Lithium3VCoinCell, true), 85);
+        // Mid-life CR2450 at 2.50 V loaded (raw=80) -> 40% (not 5%!)
+        assert_eq!(raw_to_capacity_for_sensor(80, BatteryChemistry::Lithium3VCoinCell, true), 40);
+        // Aging cell at 2.16 V loaded (raw=69) -> 8%
+        assert_eq!(raw_to_capacity_for_sensor(69, BatteryChemistry::Lithium3VCoinCell, true), 8);
+        // Dead <= 1.94 V (raw=62) -> 0%
+        assert_eq!(raw_to_capacity_for_sensor(62, BatteryChemistry::Lithium3VCoinCell, true), 0);
+        // Stock curve stays unchanged when is_ows = false
+        assert_eq!(raw_to_capacity_for_sensor(80, BatteryChemistry::Lithium3VCoinCell, false), 5);
+    }
+
+    #[test]
+    fn chemistry_override_resolution() {
+        assert_eq!(
+            BatteryChemistryOverride::resolve(None, SensorType::ContactV1),
+            Some(BatteryChemistry::Lithium3VCoinCell)
+        );
+        assert_eq!(
+            BatteryChemistryOverride::resolve(Some("alkaline_2x"), SensorType::ContactV1),
+            Some(BatteryChemistry::Alkaline3VDualAAA)
+        );
+        assert_eq!(
+            BatteryChemistryOverride::resolve(Some("mains"), SensorType::ContactV1),
+            None
+        );
+        assert_eq!(
+            BatteryChemistryOverride::resolve(Some("auto"), SensorType::MotionV1),
+            Some(BatteryChemistry::Lithium3VCoinCell)
+        );
     }
 
     // --- Keypad pack curve ---

@@ -99,6 +99,14 @@ pub struct RenameRequest {
     pub name: String,
 }
 
+#[derive(Deserialize)]
+pub struct BatteryChemistryRequest {
+    /// `"auto"` / `null` / empty clears the override; otherwise `"coin_3v"`,
+    /// `"alkaline_2x"`, `"alkaline_1x"`, or `"mains"`.
+    #[serde(default)]
+    pub battery_chemistry: Option<String>,
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct ScanRequest {
     pub enable: bool,
@@ -184,6 +192,7 @@ fn router(shared_state: Arc<WebState>) -> Router {
         .route("/api/sensors/cached", get(list_cached_sensors))
         .route("/api/sensors/:mac", delete(unpair_sensor))
         .route("/api/sensors/:mac/rename", post(rename_sensor))
+        .route("/api/sensors/:mac/battery-chemistry", post(set_sensor_battery_chemistry))
         .route("/api/dongles/:mac/rename", post(rename_dongle))
         .route("/api/scan", get(get_scan_status).post(toggle_scan))
         .route("/api/verify", post(verify_scanned_sensor))
@@ -607,6 +616,8 @@ fn sensor_info_to_json(s: &crate::protocol::sensor::WyzeSensor) -> serde_json::V
         "last_seen": s.last_seen,
         "battery": s.battery_pct,
         "battery_raw": s.battery_raw,
+        "battery_chemistry": s.battery_chemistry,
+        "bat_debug": s.bat_debug,
         "signal": s.rssi_dbm,
         "die_temperature_c": s.die_temperature_c,
         "event_sequence": s.event_sequence,
@@ -728,6 +739,54 @@ async fn rename_sensor(
         Ok(()) => {
             let _ = state.broadcast_tx.send(());
             (StatusCode::OK, Json(json!({ "success": true, "name": name }))).into_response()
+        }
+        Err(e) => (StatusCode::NOT_FOUND, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+// --- POST /api/sensors/:mac/battery-chemistry ---
+async fn set_sensor_battery_chemistry(
+    Path(mac): Path<String>,
+    State(state): State<Arc<WebState>>,
+    Json(req): Json<BatteryChemistryRequest>,
+) -> impl IntoResponse {
+    let raw = req.battery_chemistry.as_deref().map(str::trim);
+    let effective = match raw {
+        None | Some("") | Some("auto") => None,
+        Some(v) => {
+            if crate::protocol::battery::BatteryChemistryOverride::parse(v).is_none() {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({
+                        "error": format!(
+                            "Invalid battery_chemistry '{}' (expected auto, coin_3v, alkaline_2x, alkaline_1x, or mains)",
+                            v
+                        )
+                    })),
+                )
+                    .into_response();
+            }
+            Some(v)
+        }
+    };
+
+    let result = {
+        let mut manager = state.sensor_manager.lock().unwrap();
+        manager.set_battery_chemistry(&mac, effective)
+    };
+
+    match result {
+        Ok((pct, normalized)) => {
+            let _ = state.broadcast_tx.send(());
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "success": true,
+                    "battery": pct,
+                    "battery_chemistry": normalized,
+                })),
+            )
+                .into_response()
         }
         Err(e) => (StatusCode::NOT_FOUND, Json(json!({ "error": e }))).into_response(),
     }
@@ -2237,6 +2296,18 @@ const HTML_CONTENT: &str = concat!(r##"
                 : "—";
             const gatewaySub = gatewayNamed ? `<span class="font-mono">${esc(gatewayMac)}</span>` : null;
             const volts = s.battery_raw != null ? (s.battery_raw / 32).toFixed(2) + " V" : null;
+            const batDebugSub = s.bat_debug
+                ? `idle ${(s.bat_debug.idle_mv / 1000).toFixed(2)} V · sag ${s.bat_debug.delta_mv} mV`
+                : null;
+            const batSub = [volts, batDebugSub].filter(Boolean).join(" · ") || null;
+            const chemVal = s.battery_chemistry || "auto";
+            const chemSelect = `<select onchange="setSensorBatteryChemistry('${emac}', this.value)" onclick="event.stopPropagation()" class="bg-slate-900 border border-slate-700 text-slate-200 text-xs rounded-lg px-2 py-1 focus:outline-none focus:border-teal-500 max-w-full">
+                <option value="auto"${chemVal === "auto" ? " selected" : ""}>Auto${s.ows_info ? " (OWS)" : ""}</option>
+                <option value="coin_3v"${chemVal === "coin_3v" ? " selected" : ""}>3V Coin (CR)</option>
+                <option value="alkaline_2x"${chemVal === "alkaline_2x" ? " selected" : ""}>2×AA / 2×AAA</option>
+                <option value="alkaline_1x"${chemVal === "alkaline_1x" ? " selected" : ""}>1×AAA</option>
+                <option value="mains"${chemVal === "mains" ? " selected" : ""}>Mains / USB</option>
+            </select>`;
             const conflict = s.address_conflict;
             const emac = esc(s.mac);
             return `<div class="rounded-xl border border-slate-800 bg-slate-950/70 p-3 sm:p-4">
@@ -2266,7 +2337,8 @@ const HTML_CONTENT: &str = concat!(r##"
                     ${detailCell("Status", isOffline(s) ? `<span class="text-rose-400 font-bold text-xs" title="${esc(offlineReason(s))}">● Offline</span>` : `<span class="text-emerald-400 font-bold text-xs">● Online</span>`)}
                     ${detailCell("Last seen", esc(absSeen(s.last_seen)), esc(relSeen(s.last_seen)))}
                     ${detailCell("Signal", signalInline(s.signal), sigText(s.signal).label)}
-                    ${detailCell("Battery", s.battery == null ? `${batteryIcon(null)} External power` : batteryTag(s.battery), volts)}
+                    ${detailCell("Battery", s.battery == null ? `${batteryIcon(null)} External power` : batteryTag(s.battery), batSub)}
+                    ${detailCell("Battery type", chemSelect)}
                     ${detailCell("Die temperature", s.die_temperature_c == null ? "—" : `${esc(s.die_temperature_c)} °C`)}
                     ${detailCell("Event sequence", s.event_sequence == null ? "—" : `#${esc(s.event_sequence)}`)}
                     ${detailCell("State", stateTag(s))}
@@ -4161,6 +4233,20 @@ const HTML_CONTENT: &str = concat!(r##"
                 toast(`Deleted ${mac}`, "ok");
                 await loadDongles();
             } catch (e) { toast("Delete failed", "error"); }
+        }
+
+        async function setSensorBatteryChemistry(mac, chemistry) {
+            try {
+                const r = await fetch(`${API}/api/sensors/${encodeURIComponent(mac)}/battery-chemistry`, {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({ battery_chemistry: chemistry === "auto" ? null : chemistry }),
+                });
+                const data = await r.json().catch(() => ({}));
+                if (!r.ok) { toast(data.error || "Failed to update battery type", "error"); await loadDongles(); return; }
+                toast(`Updated battery type for ${sensorName(mac)}`, "ok");
+                await loadDongles();
+            } catch (e) { toast("Failed to update battery type", "error"); await loadDongles(); }
         }
 
         // ===== Toast =====
