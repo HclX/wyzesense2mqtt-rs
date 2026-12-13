@@ -1903,19 +1903,17 @@ const HTML_CONTENT: &str = concat!(r##"
     </div>
 
     <div id="ota-manager-modal" class="modal-backdrop" onmousedown="this.dataset.bd=(event.target===this?'1':'')" onclick="if(event.target===this&&this.dataset.bd==='1')closeOtaManager()">
-        <div class="modal-panel wide p-5">
-            <div class="flex items-center justify-between gap-2 mb-3">
-                <div>
-                    <h3 class="font-bold text-base text-teal-400">⬆️ Firmware &amp; OTA Manager</h3>
-                    <div id="ota-manager-sub" class="text-[11px] text-slate-500 mt-0.5"></div>
-                </div>
-                <div class="flex items-center gap-2 shrink-0">
-                    <button onclick="fwCheckCatalog()" class="py-1.5 px-3 bg-slate-800 hover:bg-slate-700 text-teal-300 text-xs font-semibold rounded-lg border border-slate-700 transition">↻ Check updates</button>
-                    <button onclick="closeOtaManager()" class="text-slate-500 hover:text-slate-300 text-xl leading-none px-2">✕</button>
-                </div>
+        <div class="modal-panel wide p-4 sm:p-5">
+            <div class="flex items-center justify-between gap-2 mb-1.5">
+                <h3 class="font-bold text-base text-teal-400 truncate">⬆️ Firmware &amp; OTA</h3>
+                <button onclick="closeOtaManager()" aria-label="Close" class="compact-btn inline-flex items-center justify-center w-8 h-8 rounded-lg text-slate-400 hover:text-slate-100 hover:bg-slate-800 text-lg leading-none shrink-0 transition">✕</button>
             </div>
-            <div class="flex flex-wrap gap-1.5 border-b border-slate-800 pb-3 mb-4 text-xs" id="ota-manager-tabs"></div>
-            <div id="ota-manager-body" class="space-y-4"></div>
+            <div class="flex items-center justify-between gap-2 mb-3">
+                <div id="ota-manager-sub" class="text-[11px] text-slate-400 min-w-0 truncate"></div>
+                <button onclick="fwCheckCatalog()" class="compact-btn shrink-0 inline-flex items-center gap-1 h-7 px-2.5 bg-slate-800 hover:bg-slate-700 text-teal-300 text-[11px] font-semibold rounded-lg border border-slate-700 transition">↻ Check</button>
+            </div>
+            <div class="flex items-center gap-1.5 overflow-x-auto border-b border-slate-800 pb-2.5 mb-3.5 text-xs" id="ota-manager-tabs"></div>
+            <div id="ota-manager-body" class="space-y-3.5"></div>
         </div>
     </div>
 
@@ -3517,17 +3515,19 @@ const HTML_CONTENT: &str = concat!(r##"
             if (!modal || !modal.classList.contains("open")) return;
             const cat = fwData.catalog || {};
             const sum = fwData.summary || {};
-            document.getElementById("ota-manager-sub").textContent =
-                `Channel: ${cat.channel || "stable"} · OWS latest: ${cat.ows_latest || "—"} · Relay latest: ${cat.relay_latest || "—"} · Checked: ${cat.last_checked ? relSeen(cat.last_checked) : "never"}`;
+            const subEl = document.getElementById("ota-manager-sub");
+            const fullSub = `Channel: ${cat.channel || "stable"} · OWS: ${cat.ows_latest || "—"} · Relay: ${cat.relay_latest || "—"} · Checked ${cat.last_checked ? relSeen(cat.last_checked) : "never"}`;
+            subEl.textContent = `${cat.channel || "stable"} · OWS ${cat.ows_latest || "—"} · ${cat.last_checked ? relSeen(cat.last_checked) : "never"}`;
+            subEl.title = fullSub;
 
             const tabs = [
                 {id: "updates", label: `Updates${sum.total_updates ? ` (${sum.total_updates})` : ""}`},
-                {id: "queue", label: `Queue & History${sum.pending_sensors ? ` (${sum.pending_sensors})` : ""}`},
+                {id: "queue", label: `Queue${sum.pending_sensors ? ` (${sum.pending_sensors})` : ""}`},
                 {id: "overrides", label: "Overrides"},
-                {id: "local", label: `Custom Firmware (${(cat.local_artifacts || []).length})`},
+                {id: "local", label: `Local (${(cat.local_artifacts || []).length})`},
             ];
             document.getElementById("ota-manager-tabs").innerHTML = tabs.map(t =>
-                `<button onclick="otaManagerTab='${t.id}';renderOtaManager()" class="py-1.5 px-3 rounded-lg font-semibold transition ${otaManagerTab === t.id ? "bg-teal-900/50 text-teal-300 border border-teal-700/60" : "bg-slate-900 text-slate-400 hover:text-slate-200 border border-slate-800"}">${t.label}</button>`
+                `<button onclick="otaManagerTab='${t.id}';renderOtaManager()" class="compact-btn shrink-0 h-8 px-2.5 sm:px-3 rounded-lg font-semibold transition ${otaManagerTab === t.id ? "bg-teal-900/50 text-teal-300 border border-teal-700/60" : "bg-slate-900 text-slate-400 hover:text-slate-200 border border-slate-800"}">${t.label}</button>`
             ).join("");
 
             const body = document.getElementById("ota-manager-body");
@@ -3563,26 +3563,26 @@ const HTML_CONTENT: &str = concat!(r##"
                 if (availSensors.length) {
                     const selCount = availSensors.filter(p => otaSelectedSensors.has(p.mac)).length;
                     html += `<div class="space-y-2">
-                        <div class="flex flex-wrap items-center justify-between gap-2">
+                        <div class="flex items-center justify-between gap-2">
                             <div class="text-[10px] uppercase tracking-wide text-slate-500">Sensors (${availSensors.length})</div>
-                            <div class="flex items-center gap-2 text-xs">
-                                <button onclick="toggleSelectAllOtaSensors(${JSON.stringify(availSensors.map(p => p.mac)).replace(/"/g, '&quot;')})" class="text-teal-400 hover:underline">${selCount === availSensors.length ? "Clear all" : "Select all"}</button>
-                                <button ${selCount ? "" : "disabled"} onclick="openOtaConfirm('sensors',{macs:[...otaSelectedSensors]})" class="py-1.5 px-3 bg-emerald-700 hover:bg-emerald-600 disabled:opacity-40 text-white font-semibold rounded-lg">⬆️ Update selected (${selCount})…</button>
-                            </div>
+                            <button onclick="toggleSelectAllOtaSensors(${JSON.stringify(availSensors.map(p => p.mac)).replace(/"/g, '&quot;')})" class="compact-btn text-xs text-teal-400 hover:underline font-medium">${selCount === availSensors.length ? "Clear all" : "Select all"}</button>
                         </div>`
                         + availSensors.map(p => {
                             const checked = otaSelectedSensors.has(p.mac);
-                            return `<label class="flex items-center justify-between gap-3 rounded-xl border ${checked ? "border-emerald-800 bg-emerald-950/20" : "border-slate-800 bg-slate-950/60"} px-3 py-2.5 text-xs cursor-pointer">
+                            return `<label class="flex items-center justify-between gap-2.5 rounded-xl border ${checked ? "border-emerald-800 bg-emerald-950/20" : "border-slate-800 bg-slate-950/60"} px-3 py-2.5 text-xs cursor-pointer">
                                 <div class="flex items-center gap-2.5 min-w-0">
-                                    <input type="checkbox" ${checked ? "checked" : ""} onchange="toggleOtaSensorSel('${esc(p.mac)}', this.checked)" class="accent-emerald-500">
+                                    <input type="checkbox" ${checked ? "checked" : ""} onchange="toggleOtaSensorSel('${esc(p.mac)}', this.checked)" class="accent-emerald-500 shrink-0">
                                     <div class="min-w-0">
-                                        <div class="font-semibold text-slate-200 truncate">${esc(sensorName(p.mac))} <span class="font-mono text-[11px] text-teal-500/80">${esc(p.mac)}</span></div>
-                                        <div class="text-slate-400">${esc(p.current_version || "?")} → <span class="text-emerald-400 font-mono">${esc(p.target_version)}</span> · ${esc(p.rule_source)}</div>
+                                        <div class="font-semibold text-slate-200 truncate">${esc(sensorName(p.mac))}</div>
+                                        <div class="text-[11px] text-slate-400 truncate">${esc(p.current_version || "?")} → <span class="text-emerald-400 font-mono font-semibold">${esc(p.target_version)}</span> <span class="text-slate-600">· ${esc(p.mac)}</span></div>
                                     </div>
                                 </div>
-                                <button type="button" onclick="event.preventDefault();openOtaConfirm('sensors',{macs:['${esc(p.mac)}']})" class="shrink-0 py-1 px-2.5 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-lg border border-slate-700">Update…</button>
+                                <button type="button" onclick="event.preventDefault();openOtaConfirm('sensors',{macs:['${esc(p.mac)}']})" class="compact-btn shrink-0 h-8 px-3 bg-emerald-700/90 hover:bg-emerald-600 text-white font-semibold rounded-lg transition">Update</button>
                             </label>`;
                         }).join("")
+                        + (availSensors.length > 1
+                            ? `<button ${selCount ? "" : "disabled"} onclick="openOtaConfirm('sensors',{macs:[...otaSelectedSensors]})" class="w-full py-2 px-3 bg-emerald-700 hover:bg-emerald-600 disabled:opacity-40 text-white text-xs font-semibold rounded-xl transition">⬆️ Update selected (${selCount})</button>`
+                            : "")
                         + `</div>`;
                 }
                 body.innerHTML = html;
@@ -3887,13 +3887,16 @@ const HTML_CONTENT: &str = concat!(r##"
             const sum = fwData.summary || {};
             if (ub && ut) {
                 if (sum.pending_sensors) {
-                    ut.innerText = `OTA (${sum.pending_sensors} active)`;
-                    ub.className = "inline-flex items-center gap-1.5 h-8 bg-sky-950/60 hover:bg-sky-900/60 border border-sky-700/60 px-2.5 sm:px-3 rounded-full text-xs font-semibold leading-none text-sky-300 transition";
+                    ut.innerText = `${sum.pending_sensors}`;
+                    ub.title = `OTA (${sum.pending_sensors} active)`;
+                    ub.className = "inline-flex items-center gap-1 h-8 bg-sky-950/60 hover:bg-sky-900/60 border border-sky-700/60 px-2.5 sm:px-3 rounded-full text-xs font-semibold leading-none text-sky-300 transition";
                 } else if (sum.total_updates) {
-                    ut.innerText = `Updates (${sum.total_updates})`;
-                    ub.className = "inline-flex items-center gap-1.5 h-8 bg-emerald-950/60 hover:bg-emerald-900/60 border border-emerald-700/60 px-2.5 sm:px-3 rounded-full text-xs font-semibold leading-none text-emerald-300 transition";
+                    ut.innerText = `${sum.total_updates}`;
+                    ub.title = `${sum.total_updates} firmware update${sum.total_updates === 1 ? "" : "s"} available`;
+                    ub.className = "inline-flex items-center gap-1 h-8 bg-emerald-950/60 hover:bg-emerald-900/60 border border-emerald-700/60 px-2.5 sm:px-3 rounded-full text-xs font-semibold leading-none text-emerald-300 transition";
                 } else {
                     ut.innerText = "OTA";
+                    ub.title = "Firmware & OTA Manager";
                     ub.className = "inline-flex items-center gap-1.5 h-8 bg-slate-800 hover:bg-slate-700 border border-slate-700 px-2.5 sm:px-3 rounded-full text-xs font-semibold leading-none text-slate-300 transition";
                 }
             }
@@ -4149,14 +4152,13 @@ const HTML_CONTENT: &str = concat!(r##"
             const dongles = donglesData.dongles || [];
             const orphans = donglesData.unassociated_sensors || [];
             if (!dongles.length && !orphans.length) {
-                c.innerHTML = securityBanner() + fwJobCard() + updatesBanner() + downlinkQueueCard() + `<div class="text-center py-16"><div class="text-4xl mb-3">📡</div>
+                c.innerHTML = securityBanner() + fwJobCard() + downlinkQueueCard() + `<div class="text-center py-16"><div class="text-4xl mb-3">📡</div>
                     <div class="text-slate-400 text-sm">No dongles connected</div>
                     <div class="text-slate-600 text-xs mt-1">Connect a USB dongle or start a WebSocket bridge</div></div>`;
                 return;
             }
             c.innerHTML = securityBanner()
                 + fwJobCard()
-                + updatesBanner()
                 + downlinkQueueCard()
                 + gatewaysCard(dongles)
                 + sensorsCard(dongles, orphans);
