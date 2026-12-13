@@ -5363,7 +5363,32 @@ const ctx = {
   EventSource: function() {},
   fetch: async (url) => {
     if (url.endsWith("/api/dongles")) {
-      return { ok: true, status: 200, json: async () => ({ dongles: [{ mac: "77A85A36", connected: true, sensors: [] }], unassociated_sensors: [] }) };
+      return { ok: true, status: 200, json: async () => ({
+        dongles: [{
+          mac: "77A85A36",
+          connected: true,
+          sensors: [{
+            mac: "77BD514D",
+            name: "Test Contact",
+            sensor_type: "switch",
+            sw_version: "v0.2.23",
+            ows_info: { slot: "B", confirmed: true, secured: true, board: "contact-v1" },
+            last_seen: Math.floor(Date.now() / 1000) - 30,
+            battery: 65,
+            battery_raw: 85,
+            battery_chemistry: null,
+            bat_debug: { idle_mv: 2940, tx_min_mv: 2660, delta_mv: 280, reported_at: 1700000000 },
+            signal: -55,
+            die_temperature_c: 23,
+            event_sequence: 42,
+            state: { type: "contact", is_open: false },
+            dongle_mac: "77A85A36",
+            heard: [],
+            online: true,
+          }],
+        }],
+        unassociated_sensors: [],
+      }) };
     }
     if (url.endsWith("/api/roaming")) {
       return { ok: true, status: 200, json: async () => ({ enabled: true, status: { security: { state: "unconfigured", needs_setup: true } } }) };
@@ -5386,6 +5411,8 @@ vm.runInContext(scriptCode, ctx);
   await ctx.loadDongles();
   const container = els.get("dongles-container").innerHTML;
   assert(!container.includes("Failed to load"), "loadDongles must not fail when needs_setup is true");
+  assert(container.includes("setSensorBatteryChemistry('77BD514D'"), "detailCard must render battery chemistry selector");
+  assert(container.includes("idle 2.94 V · sag 280 mV"), "detailCard must render bat_debug idle/sag subtitle");
   assert(container.includes("openSecLinkModal()"), "security banner should render Set Up Network Key button");
   assert(els.get("generic-modal").classList.contains("open"), "generic modal should auto-open on needs_setup");
   assert(els.get("generic-modal-body").innerHTML.includes("seclink-pass"), "modal body should contain passphrase input");
