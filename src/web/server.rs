@@ -1821,7 +1821,10 @@ const HTML_CONTENT: &str = concat!(r##"
                 <h1 class="text-base sm:text-xl font-bold tracking-tight text-teal-400 truncate"><span class="sm:hidden">WyzeSense</span><span class="hidden sm:inline">Wyze Sense Bridge</span></h1>
                 <span class="hidden sm:inline text-xs text-slate-600 font-mono">v"##, env!("CARGO_PKG_VERSION"), r##"</span>
             </div>
-            <div class="flex items-center gap-1.5 sm:gap-3 shrink-0">
+            <div class="flex items-center gap-1.5 sm:gap-2.5 shrink-0">
+                <button onclick="loadDongles()" title="Refresh" aria-label="Refresh" class="inline-flex items-center justify-center gap-1 h-8 bg-slate-800 hover:bg-slate-700 border border-slate-700 px-2.5 sm:px-3 rounded-full text-xs font-semibold leading-none text-slate-300 transition">
+                    <span class="text-sm leading-none">↻</span><span class="hidden sm:inline">Refresh</span>
+                </button>
                 <button id="updates-btn" onclick="openOtaManager('updates')" class="inline-flex items-center gap-1.5 h-8 bg-slate-800 hover:bg-slate-700 border border-slate-700 px-2.5 sm:px-3 rounded-full text-xs font-semibold leading-none text-slate-300 transition">
                     <span class="leading-none">⬆️</span><span id="updates-btn-text">OTA</span>
                 </button>
@@ -1834,10 +1837,6 @@ const HTML_CONTENT: &str = concat!(r##"
     </header>
 
     <main class="flex-1 max-w-5xl w-full mx-auto px-3 sm:px-6 py-4 sm:py-6 flex flex-col gap-4 sm:gap-5">
-        <div class="flex items-center justify-between">
-            <h2 class="text-lg font-bold text-teal-400 flex items-center"><span class="mr-2">🔋</span> Devices</h2>
-            <button onclick="loadDongles()" class="text-xs text-teal-400 hover:underline">Refresh</button>
-        </div>
         <div id="dongles-container" class="space-y-4">
             <div class="text-center text-sm text-slate-500 py-12">Loading devices...</div>
         </div>
