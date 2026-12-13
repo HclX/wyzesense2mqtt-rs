@@ -2295,6 +2295,7 @@ const HTML_CONTENT: &str = concat!(r##"
                 ? `<span class="${gatewayNamed ? 'font-semibold text-slate-200' : 'font-mono'}">${esc(gatewayLabel)}</span>`
                 : "—";
             const gatewaySub = gatewayNamed ? `<span class="font-mono">${esc(gatewayMac)}</span>` : null;
+            const emac = esc(s.mac);
             const volts = s.battery_raw != null ? (s.battery_raw / 32).toFixed(2) + " V" : null;
             const batDebugSub = s.bat_debug
                 ? `idle ${(s.bat_debug.idle_mv / 1000).toFixed(2)} V · sag ${s.bat_debug.delta_mv} mV`
@@ -2309,7 +2310,6 @@ const HTML_CONTENT: &str = concat!(r##"
                 <option value="mains"${chemVal === "mains" ? " selected" : ""}>Mains / USB</option>
             </select>`;
             const conflict = s.address_conflict;
-            const emac = esc(s.mac);
             return `<div class="rounded-xl border border-slate-800 bg-slate-950/70 p-3 sm:p-4">
                 <div class="flex items-center justify-between gap-2 mb-3">
                     <div class="min-w-0">
