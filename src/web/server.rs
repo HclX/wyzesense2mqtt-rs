@@ -1822,10 +1822,10 @@ const HTML_CONTENT: &str = concat!(r##"
                 <span class="hidden sm:inline text-xs text-slate-600 font-mono">v"##, env!("CARGO_PKG_VERSION"), r##"</span>
             </div>
             <div class="flex items-center gap-1.5 sm:gap-3 shrink-0">
-                <button id="updates-btn" onclick="openOtaManager('updates')" class="inline-flex items-center gap-1.5 bg-slate-800 hover:bg-slate-700 border border-slate-700 px-2.5 sm:px-3 py-1.5 rounded-full text-xs font-semibold text-slate-300 transition">
-                    <span>⬆️</span><span id="updates-btn-text">OTA</span>
+                <button id="updates-btn" onclick="openOtaManager('updates')" class="inline-flex items-center gap-1.5 h-8 bg-slate-800 hover:bg-slate-700 border border-slate-700 px-2.5 sm:px-3 rounded-full text-xs font-semibold leading-none text-slate-300 transition">
+                    <span class="leading-none">⬆️</span><span id="updates-btn-text">OTA</span>
                 </button>
-                <div class="flex items-center space-x-1.5 sm:space-x-2 bg-slate-800 px-2.5 sm:px-3 py-1.5 rounded-full text-xs font-semibold text-slate-400" id="header-badge">
+                <div class="inline-flex items-center space-x-1.5 sm:space-x-2 h-8 bg-slate-800 border border-transparent px-2.5 sm:px-3 rounded-full text-xs font-semibold leading-none text-slate-400" id="header-badge">
                     <span class="w-2 h-2 rounded-full bg-slate-600" id="status-dot"></span>
                     <span id="status-text">Connecting...</span>
                 </div>
@@ -3875,24 +3875,24 @@ const HTML_CONTENT: &str = concat!(r##"
             if (n > 0) {
                 dot.className = "w-2 h-2 rounded-full bg-teal-400";
                 txt.innerHTML = `${n} <span class="hidden sm:inline">dongle${n > 1 ? "s" : ""} </span>online`;
-                badge.className = "flex items-center space-x-1.5 sm:space-x-2 bg-teal-900/20 border border-teal-800/30 px-2.5 sm:px-3 py-1.5 rounded-full text-xs font-semibold text-teal-400";
+                badge.className = "inline-flex items-center space-x-1.5 sm:space-x-2 h-8 bg-teal-900/20 border border-teal-800/30 px-2.5 sm:px-3 rounded-full text-xs font-semibold leading-none text-teal-400";
             } else {
                 dot.className = "w-2 h-2 rounded-full bg-rose-500 animate-pulse";
                 txt.innerText = "No dongles";
-                badge.className = "flex items-center space-x-1.5 sm:space-x-2 bg-slate-800 px-2.5 sm:px-3 py-1.5 rounded-full text-xs font-semibold text-slate-400";
+                badge.className = "inline-flex items-center space-x-1.5 sm:space-x-2 h-8 bg-slate-800 border border-transparent px-2.5 sm:px-3 rounded-full text-xs font-semibold leading-none text-slate-400";
             }
             const ub = document.getElementById("updates-btn"), ut = document.getElementById("updates-btn-text");
             const sum = fwData.summary || {};
             if (ub && ut) {
                 if (sum.pending_sensors) {
                     ut.innerText = `OTA (${sum.pending_sensors} active)`;
-                    ub.className = "inline-flex items-center gap-1.5 bg-sky-950/60 hover:bg-sky-900/60 border border-sky-700/60 px-3 py-1.5 rounded-full text-xs font-semibold text-sky-300 transition";
+                    ub.className = "inline-flex items-center gap-1.5 h-8 bg-sky-950/60 hover:bg-sky-900/60 border border-sky-700/60 px-2.5 sm:px-3 rounded-full text-xs font-semibold leading-none text-sky-300 transition";
                 } else if (sum.total_updates) {
                     ut.innerText = `Updates (${sum.total_updates})`;
-                    ub.className = "inline-flex items-center gap-1.5 bg-emerald-950/60 hover:bg-emerald-900/60 border border-emerald-700/60 px-3 py-1.5 rounded-full text-xs font-semibold text-emerald-300 transition";
+                    ub.className = "inline-flex items-center gap-1.5 h-8 bg-emerald-950/60 hover:bg-emerald-900/60 border border-emerald-700/60 px-2.5 sm:px-3 rounded-full text-xs font-semibold leading-none text-emerald-300 transition";
                 } else {
                     ut.innerText = "OTA";
-                    ub.className = "inline-flex items-center gap-1.5 bg-slate-800 hover:bg-slate-700 border border-slate-700 px-3 py-1.5 rounded-full text-xs font-semibold text-slate-300 transition";
+                    ub.className = "inline-flex items-center gap-1.5 h-8 bg-slate-800 hover:bg-slate-700 border border-slate-700 px-2.5 sm:px-3 rounded-full text-xs font-semibold leading-none text-slate-300 transition";
                 }
             }
         }
