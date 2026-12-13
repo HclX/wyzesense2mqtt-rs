@@ -1806,26 +1806,30 @@ const HTML_CONTENT: &str = concat!(r##"
         .modal-backdrop.open { display: flex; }
         .modal-panel { background: #0f172a; border: 1px solid #1e293b; border-radius: 1rem; width: 90%; max-width: 460px; max-height: 85vh; overflow-y: auto; box-shadow: 0 25px 50px rgba(0, 0, 0, .5); }
         .modal-panel.wide { max-width: 760px; }
-        /* Touch: keep controls at least 40px tall on phones. */
+        /* Touch: keep controls at least 40px tall on phones, except compact header/inline pills. */
         @media (max-width: 639px) {
             button { min-height: 40px; }
+            header button, .compact-btn { min-height: 0; }
             .modal-panel { width: calc(100% - 1.5rem); }
         }
     </style>
 </head>
 <body class="bg-slate-950 text-slate-100 min-h-screen flex flex-col">
     <header class="border-b border-slate-800 bg-slate-900/50 backdrop-blur sticky top-0 z-50">
-        <div class="max-w-5xl w-full mx-auto px-4 sm:px-6 py-3 flex items-center justify-between gap-2">
-            <div class="flex items-center space-x-3 min-w-0">
-                <span class="text-2xl">📡</span>
-                <h1 class="text-lg sm:text-xl font-bold tracking-tight text-teal-400 truncate">Wyze Sense Bridge</h1>
+        <div class="max-w-5xl w-full mx-auto px-3 sm:px-6 py-2.5 sm:py-3 flex items-center justify-between gap-2">
+            <div class="flex items-center space-x-2 sm:space-x-3 min-w-0">
+                <span class="text-xl sm:text-2xl">📡</span>
+                <h1 class="text-base sm:text-xl font-bold tracking-tight text-teal-400 truncate"><span class="sm:hidden">WyzeSense</span><span class="hidden sm:inline">Wyze Sense Bridge</span></h1>
                 <span class="hidden sm:inline text-xs text-slate-600 font-mono">v"##, env!("CARGO_PKG_VERSION"), r##"</span>
             </div>
-            <div class="flex items-center gap-2 sm:gap-3 shrink-0">
-                <button id="updates-btn" onclick="openOtaManager('updates')" class="inline-flex items-center gap-1.5 bg-slate-800 hover:bg-slate-700 border border-slate-700 px-3 py-1.5 rounded-full text-xs font-semibold text-slate-300 transition">
-                    <span>⬆️</span><span id="updates-btn-text">OTA</span>
+            <div class="flex items-center gap-1.5 sm:gap-2.5 shrink-0">
+                <button onclick="loadDongles()" title="Refresh" aria-label="Refresh" class="inline-flex items-center justify-center gap-1 h-8 bg-slate-800 hover:bg-slate-700 border border-slate-700 px-2.5 sm:px-3 rounded-full text-xs font-semibold leading-none text-slate-300 transition">
+                    <span class="text-sm leading-none">↻</span><span class="hidden sm:inline">Refresh</span>
                 </button>
-                <div class="flex items-center space-x-2 bg-slate-800 px-3 py-1.5 rounded-full text-xs font-semibold text-slate-400" id="header-badge">
+                <button id="updates-btn" onclick="openOtaManager('updates')" class="inline-flex items-center gap-1.5 h-8 bg-slate-800 hover:bg-slate-700 border border-slate-700 px-2.5 sm:px-3 rounded-full text-xs font-semibold leading-none text-slate-300 transition">
+                    <span class="leading-none">⬆️</span><span id="updates-btn-text">OTA</span>
+                </button>
+                <div class="inline-flex items-center space-x-1.5 sm:space-x-2 h-8 bg-slate-800 border border-transparent px-2.5 sm:px-3 rounded-full text-xs font-semibold leading-none text-slate-400" id="header-badge">
                     <span class="w-2 h-2 rounded-full bg-slate-600" id="status-dot"></span>
                     <span id="status-text">Connecting...</span>
                 </div>
@@ -1833,11 +1837,7 @@ const HTML_CONTENT: &str = concat!(r##"
         </div>
     </header>
 
-    <main class="flex-1 max-w-5xl w-full mx-auto px-4 sm:px-6 py-6 flex flex-col gap-5">
-        <div class="flex items-center justify-between">
-            <h2 class="text-lg font-bold text-teal-400 flex items-center"><span class="mr-2">🔋</span> Devices</h2>
-            <button onclick="loadDongles()" class="text-xs text-teal-400 hover:underline">Refresh</button>
-        </div>
+    <main class="flex-1 max-w-5xl w-full mx-auto px-3 sm:px-6 py-4 sm:py-6 flex flex-col gap-4 sm:gap-5">
         <div id="dongles-container" class="space-y-4">
             <div class="text-center text-sm text-slate-500 py-12">Loading devices...</div>
         </div>
@@ -1903,19 +1903,17 @@ const HTML_CONTENT: &str = concat!(r##"
     </div>
 
     <div id="ota-manager-modal" class="modal-backdrop" onmousedown="this.dataset.bd=(event.target===this?'1':'')" onclick="if(event.target===this&&this.dataset.bd==='1')closeOtaManager()">
-        <div class="modal-panel wide p-5">
-            <div class="flex items-center justify-between gap-2 mb-3">
-                <div>
-                    <h3 class="font-bold text-base text-teal-400">⬆️ Firmware &amp; OTA Manager</h3>
-                    <div id="ota-manager-sub" class="text-[11px] text-slate-500 mt-0.5"></div>
-                </div>
-                <div class="flex items-center gap-2 shrink-0">
-                    <button onclick="fwCheckCatalog()" class="py-1.5 px-3 bg-slate-800 hover:bg-slate-700 text-teal-300 text-xs font-semibold rounded-lg border border-slate-700 transition">↻ Check updates</button>
-                    <button onclick="closeOtaManager()" class="text-slate-500 hover:text-slate-300 text-xl leading-none px-2">✕</button>
-                </div>
+        <div class="modal-panel wide p-4 sm:p-5">
+            <div class="flex items-center justify-between gap-2 mb-1.5">
+                <h3 class="font-bold text-base text-teal-400 truncate">⬆️ Firmware &amp; OTA</h3>
+                <button onclick="closeOtaManager()" aria-label="Close" class="compact-btn inline-flex items-center justify-center w-8 h-8 rounded-lg text-slate-400 hover:text-slate-100 hover:bg-slate-800 text-lg leading-none shrink-0 transition">✕</button>
             </div>
-            <div class="flex flex-wrap gap-1.5 border-b border-slate-800 pb-3 mb-4 text-xs" id="ota-manager-tabs"></div>
-            <div id="ota-manager-body" class="space-y-4"></div>
+            <div class="flex items-center justify-between gap-2 mb-3">
+                <div id="ota-manager-sub" class="text-[11px] text-slate-400 min-w-0 truncate"></div>
+                <button onclick="fwCheckCatalog()" class="compact-btn shrink-0 inline-flex items-center gap-1 h-7 px-2.5 bg-slate-800 hover:bg-slate-700 text-teal-300 text-[11px] font-semibold rounded-lg border border-slate-700 transition">↻ Check</button>
+            </div>
+            <div class="flex items-center gap-1.5 overflow-x-auto border-b border-slate-800 pb-2.5 mb-3.5 text-xs" id="ota-manager-tabs"></div>
+            <div id="ota-manager-body" class="space-y-3.5"></div>
         </div>
     </div>
 
@@ -2105,11 +2103,25 @@ const HTML_CONTENT: &str = concat!(r##"
             else if (pct < 50) c = "text-amber-400 bg-amber-950/30 border-amber-900/30";
             return `<span class="tag border ${c}">${batteryIcon(pct)}${pct}%</span>`;
         }
-        function detailCell(label, value, sub) {
-            return `<div class="min-w-0">
+        function detailCell(label, value, sub, cls = "") {
+            return `<div class="min-w-0 ${cls}">
                 <div class="text-[10px] uppercase tracking-wide text-slate-600">${label}</div>
                 <div class="mt-0.5 text-xs text-slate-300 break-words">${value}${sub ? `<span class="text-slate-600"> · ${sub}</span>` : ''}</div>
             </div>`;
+        }
+        function owsMicroTag(s) {
+            if (!s.ows_info) return "";
+            const lock = s.ows_info.secured ? "🔒" : "";
+            return `<span class="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-bold tracking-wide bg-teal-950/70 text-teal-300 border border-teal-800/60 shrink-0" title="OpenWyzeSense firmware${s.ows_info.secured ? ' (AES-CCM secured)' : ''}">OWS${lock}</span>`;
+        }
+        function typeIcon(t) {
+            const s = (t || "").toLowerCase();
+            if (s.includes("contact") || s.includes("switch")) return "🚪";
+            if (s.includes("motion")) return "🏃";
+            if (s.includes("climate")) return "🌡️";
+            if (s.includes("leak")) return "💧";
+            if (s.includes("keypad")) return "⌨️";
+            return "📡";
         }
         function conflictText(c) {
             const gw = dongleName(c.gateway);
@@ -2310,34 +2322,37 @@ const HTML_CONTENT: &str = concat!(r##"
                 <option value="mains"${chemVal === "mains" ? " selected" : ""}>Mains / USB</option>
             </select>`;
             const conflict = s.address_conflict;
-            return `<div class="rounded-xl border border-slate-800 bg-slate-950/70 p-3 sm:p-4">
-                <div class="flex items-center justify-between gap-2 mb-3">
-                    <div class="min-w-0">
-                        <div class="font-semibold text-sm text-slate-200 truncate">${esc(s.name || s.mac)}</div>
+            return `<div class="sm:rounded-xl sm:border sm:border-slate-800 sm:bg-slate-950/70 border-t border-slate-800/60 pt-3 sm:p-4">
+                <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 mb-3">
+                    <div class="hidden sm:block min-w-0">
+                        <div class="flex items-center gap-1.5 min-w-0">
+                            <span class="font-semibold text-sm text-slate-200 truncate">${esc(s.name || s.mac)}</span>
+                            ${owsMicroTag(s)}
+                        </div>
                         <div class="font-mono text-[11px] text-teal-500/80">${emac}</div>
                     </div>
-                    <div class="shrink-0 flex items-center gap-1.5">
-                        ${s.ows_info && !s.ows_info.secured && roamingData.status?.security?.state === "active" && !(fwData.enrolling_secured || []).includes(s.mac) ? `<button onclick="enrollSecured('${emac}')" class="inline-flex items-center gap-1.5 py-1.5 px-3 bg-emerald-950/50 hover:bg-emerald-900/60 text-emerald-300 text-xs font-semibold rounded-lg border border-emerald-800/60 transition">🔒 Enroll</button>` : ""}
-                        ${s.ows_info ? `<button onclick="openSensorCfg('${emac}')" class="inline-flex items-center gap-1.5 py-1.5 px-3 bg-teal-950/40 hover:bg-teal-900/60 text-teal-300 text-xs font-semibold rounded-lg border border-teal-800/60 transition">⚙️ Config</button>` : ""}
-                        <button onclick="openRename('${emac}')" class="inline-flex items-center gap-1.5 py-1.5 px-3 bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold rounded-lg border border-slate-700 transition">✏️ Rename</button>
-                        <button onclick="deleteSensor('${emac}')" class="inline-flex items-center gap-1.5 py-1.5 px-3 bg-rose-950/40 hover:bg-rose-900/60 text-rose-300 text-xs font-semibold rounded-lg border border-rose-900/50 transition">🗑️ Delete</button>
+                    <div class="grid grid-cols-3 sm:flex sm:shrink-0 items-center gap-1.5 w-full sm:w-auto">
+                        ${s.ows_info && !s.ows_info.secured && roamingData.status?.security?.state === "active" && !(fwData.enrolling_secured || []).includes(s.mac) ? `<button onclick="enrollSecured('${emac}')" class="inline-flex items-center justify-center gap-1 py-1.5 px-2.5 sm:px-3 bg-emerald-950/50 hover:bg-emerald-900/60 text-emerald-300 text-xs font-semibold rounded-lg border border-emerald-800/60 transition">🔒 Enroll</button>` : ""}
+                        ${s.ows_info ? `<button onclick="openSensorCfg('${emac}')" class="inline-flex items-center justify-center gap-1 py-1.5 px-2.5 sm:px-3 bg-teal-950/40 hover:bg-teal-900/60 text-teal-300 text-xs font-semibold rounded-lg border border-teal-800/60 transition">⚙️ Config</button>` : ""}
+                        <button onclick="openRename('${emac}')" class="inline-flex items-center justify-center gap-1 py-1.5 px-2.5 sm:px-3 bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold rounded-lg border border-slate-700 transition">✏️ Rename</button>
+                        <button onclick="deleteSensor('${emac}')" class="inline-flex items-center justify-center gap-1 py-1.5 px-2.5 sm:px-3 bg-rose-950/40 hover:bg-rose-900/60 text-rose-300 text-xs font-semibold rounded-lg border border-rose-900/50 transition">🗑️ Delete</button>
                     </div>
                 </div>
-                <div class="grid grid-cols-2 sm:grid-cols-4 gap-x-4 gap-y-3">
+                <div class="grid grid-cols-2 sm:grid-cols-4 gap-x-3 sm:gap-x-4 gap-y-2.5 sm:gap-y-3">
                     ${detailCell("Sensor type", esc(typeLabel(s.sensor_type)))}
                     ${detailCell(
                         "Firmware",
                         s.ows_info
-                            ? `${esc(s.sw_version)} <button onclick="fwRefreshSensorInfo('${emac}')" title="Request version check-in on next poll" class="ml-1 text-teal-400 hover:text-teal-300">↻</button>`
+                            ? `${esc(s.sw_version)} <button onclick="fwRefreshSensorInfo('${emac}')" title="Request version check-in on next poll" class="compact-btn ml-1 text-teal-400 hover:text-teal-300">↻</button>`
                             : esc(s.sw_version || "Unknown"),
-                        s.ows_info ? `Slot ${esc(s.ows_info.slot)} · ${s.ows_info.confirmed ? "confirmed" : "probation"}${s.ows_info.board ? ` · ${esc(s.ows_info.board)}` : ""}` : null
+                        s.ows_info ? `Slot ${esc(s.ows_info.slot)} · ${s.ows_info.confirmed ? "confirmed" : "probation"}${s.ows_info.board ? ` · ${esc(s.ows_info.board)}` : ""}` : "Stock"
                     )}
                     ${detailCell("MAC", `<span class="font-mono">${emac}</span>`)}
                     ${detailCell("Gateway", gatewayValue, gatewaySub)}
                     ${detailCell("Status", isOffline(s) ? `<span class="text-rose-400 font-bold text-xs" title="${esc(offlineReason(s))}">● Offline</span>` : `<span class="text-emerald-400 font-bold text-xs">● Online</span>`)}
                     ${detailCell("Last seen", esc(absSeen(s.last_seen)), esc(relSeen(s.last_seen)))}
                     ${detailCell("Signal", signalInline(s.signal), sigText(s.signal).label)}
-                    ${detailCell("Battery", s.battery == null ? `${batteryIcon(null)} External power` : batteryTag(s.battery), batSub)}
+                    ${detailCell("Battery", s.battery == null ? `${batteryIcon(null)} External power` : batteryTag(s.battery), batSub, "col-span-2 sm:col-span-1")}
                     ${detailCell("Battery type", chemSelect)}
                     ${detailCell("Die temperature", s.die_temperature_c == null ? "—" : `${esc(s.die_temperature_c)} °C`)}
                     ${detailCell("Event sequence", s.event_sequence == null ? "—" : `#${esc(s.event_sequence)}`)}
@@ -2495,7 +2510,10 @@ const HTML_CONTENT: &str = concat!(r##"
             return `<tr data-sensor-row="${emac}" class="sensor-row cursor-pointer text-xs border-t border-slate-800/40${open ? ' open' : ''}${isOffline(s) ? ' offline' : ''}" onclick="toggleSensor('${emac}')" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();toggleSensor('${emac}')}" tabindex="0">
                     <td class="py-2.5 pl-3 pr-1 w-6"><span data-sensor-chev="${emac}" class="chevron text-slate-500 text-[10px]${open ? ' open' : ''}">▶</span></td>
                     <td class="py-2.5 px-2">
-                        <div class="font-semibold text-slate-200 truncate max-w-[11rem]">${esc(s.name || s.mac)}</div>
+                        <div class="flex items-center gap-1.5 min-w-0">
+                            <span class="font-semibold text-slate-200 truncate max-w-[11rem]">${esc(s.name || s.mac)}</span>
+                            ${owsMicroTag(s)}
+                        </div>
                         <div class="font-mono text-[11px] text-teal-500/80">${emac}</div>
                         ${isOffline(s) ? `<div class="mt-1">${offlineTag(s)}</div>` : ""}
                     </td>
@@ -2516,25 +2534,36 @@ const HTML_CONTENT: &str = concat!(r##"
         function mobileCard(s, d) {
             const open = openSensors.has(s.mac);
             const emac = esc(s.mac);
-            return `<div data-sensor-row="${emac}" class="sensor-card border-b border-slate-800/50 last:border-b-0${open ? ' open' : ''}${isOffline(s) ? ' offline' : ''}">
-                <button class="w-full text-left px-4 py-3 flex items-start gap-3" onclick="toggleSensor('${emac}')">
+            const batInline = s.battery == null
+                ? `<span class="text-sky-400 font-medium">🔌 Mains</span>`
+                : `<span class="font-semibold ${s.battery <= 15 ? 'text-rose-400' : s.battery <= 35 ? 'text-amber-400' : 'text-emerald-400'}">🔋 ${s.battery}%</span>`;
+            const sigInline = s.signal != null
+                ? `<span class="font-mono ${sigText(s.signal).cls}">${s.signal} dBm</span>`
+                : "";
+            const alerts = `${updateBadge(s, d)}${conflictBadge(s)}${offlineTag(s)}`;
+            return `<div data-sensor-row="${emac}" class="sensor-card border-b border-slate-800/50 last:border-b-0 border-l-2 ${s.ows_info ? 'border-l-teal-500/70' : 'border-l-transparent'}${open ? ' open' : ''}${isOffline(s) ? ' offline' : ''}">
+                <button class="w-full text-left px-3 py-2.5 flex items-start gap-2.5" onclick="toggleSensor('${emac}')">
                     <span data-sensor-chev="${emac}" class="chevron ${open ? 'open ' : ''}mt-1 text-slate-500 text-[10px]">▶</span>
                     <div class="min-w-0 flex-1">
-                        <div class="flex items-start justify-between gap-2">
-                            <div class="min-w-0">
-                                <div class="font-semibold text-sm text-slate-100 truncate">${esc(s.name || s.mac)}</div>
-                                <div class="font-mono text-[11px] text-teal-500/80 truncate">${emac}</div>
+                        <div class="flex items-center justify-between gap-2">
+                            <div class="flex items-center gap-1.5 min-w-0">
+                                <span class="font-semibold text-sm text-slate-100 truncate">${esc(s.name || s.mac)}</span>
+                                ${owsMicroTag(s)}
                             </div>
                             <div class="shrink-0">${stateTag(s)}</div>
                         </div>
-                        <div class="mt-2 flex flex-wrap items-center gap-1.5">${typeTag(s)}${securityBadge(s)}${gatewayTag(s, d)}${updateBadge(s, d)}${conflictBadge(s)}${batteryTag(s.battery)}${offlineTag(s)}</div>
-                        <div class="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-slate-500">
-                            ${signalInline(s.signal)}
-                            <span>Seen ${relSeen(s.last_seen)}</span>
+                        <div class="mt-1 flex items-center flex-wrap gap-x-2 gap-y-0.5 text-[11px] text-slate-400">
+                            <span>${typeIcon(s.sensor_type)} ${esc(typeLabel(s.sensor_type).split(" ")[0])}</span>
+                            <span class="text-slate-700">·</span>
+                            ${batInline}
+                            ${sigInline ? `<span class="text-slate-700">·</span>${sigInline}` : ""}
+                            <span class="text-slate-700">·</span>
+                            <span class="text-slate-500">${relSeen(s.last_seen)}</span>
                         </div>
+                        ${alerts ? `<div class="mt-1.5 flex flex-wrap items-center gap-1">${alerts}</div>` : ""}
                     </div>
                 </button>
-                <div data-sensor-wrap="${emac}" class="detail-wrap${open ? ' open' : ''}"><div class="detail-inner"><div class="px-4 pb-3">${detailCard(s, d)}</div></div></div>
+                <div data-sensor-wrap="${emac}" class="detail-wrap${open ? ' open' : ''}"><div class="detail-inner"><div class="px-3 pb-3">${detailCard(s, d)}</div></div></div>
             </div>`;
         }
 
@@ -2548,12 +2577,12 @@ const HTML_CONTENT: &str = concat!(r##"
                 const arrow = active ? (sensorSort.dir === "asc" ? " ▲" : " ▼") : "";
                 return `<th onclick="clickSensorSort('${c.key}')" class="py-1.5 px-2 cursor-pointer select-none hover:text-slate-300 transition ${active ? 'text-teal-400 font-bold' : ''}">${c.label}${arrow}</th>`;
             }).join("");
-            const sortControls = `<div class="flex items-center gap-1.5 text-xs" onclick="event.stopPropagation()" onkeydown="event.stopPropagation()">
-                <span class="text-slate-500">Sort:</span>
-                <select onchange="changeSensorSortKey(this.value)" class="bg-slate-950 border border-slate-800 text-slate-200 text-xs font-semibold rounded-lg px-2.5 py-1 focus:outline-none focus:border-teal-500">
+            const sortControls = `<div class="flex items-center gap-1 sm:gap-1.5 text-xs shrink-0" onclick="event.stopPropagation()" onkeydown="event.stopPropagation()">
+                <span class="hidden sm:inline text-slate-500">Sort:</span>
+                <select onchange="changeSensorSortKey(this.value)" class="h-8 bg-slate-950 border border-slate-800 text-slate-200 text-xs font-semibold rounded-lg px-2 sm:px-2.5 focus:outline-none focus:border-teal-500">
                     ${SORT_COLS.map(c => `<option value="${c.key}" ${sensorSort.key === c.key ? 'selected' : ''}>${c.label}</option>`).join("")}
                 </select>
-                <button onclick="toggleSensorSortDir()" class="py-1 px-2.5 bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold rounded-lg border border-slate-700 transition" title="Toggle sort direction">${sensorSort.dir === "asc" ? "▲ Asc" : "▼ Desc"}</button>
+                <button onclick="toggleSensorSortDir()" class="compact-btn inline-flex items-center justify-center h-8 px-2.5 bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold leading-none rounded-lg border border-slate-700 transition" title="Toggle sort direction"><span class="sm:hidden">${sensorSort.dir === "asc" ? "▲" : "▼"}</span><span class="hidden sm:inline">${sensorSort.dir === "asc" ? "▲ Asc" : "▼ Desc"}</span></button>
             </div>`;
             const offlineCount = items.filter(({s}) => isOffline(s)).length;
             const body = !items.length
@@ -2580,7 +2609,7 @@ const HTML_CONTENT: &str = concat!(r##"
                 </div>
                 <div id="sensors-folder-body" class="dongle-detail${sensorsFolderOpen ? ' open' : ''}">
                     <div class="dongle-detail-inner">
-                        <div class="border-t border-slate-800/60 px-2 py-1">${body}</div>
+                        <div class="border-t border-slate-800/60 sm:px-2 py-0.5 sm:py-1">${body}</div>
                     </div>
                 </div>
             </div>`;
@@ -2607,14 +2636,17 @@ const HTML_CONTENT: &str = concat!(r##"
             const o = d.openwyzesense;
             const conn = d.transport === "bridge" ? (d.remote_addr || "—") : (d.device_path || "—");
             const emac = esc(d.mac);
-            return `<div class="border-t border-slate-800/50 bg-slate-950/40 px-4 sm:px-5 py-4">
-                <div class="flex items-start justify-between gap-2 mb-3">
-                    <div class="min-w-0">
+            return `<div class="border-t border-slate-800/50 bg-slate-950/40 px-3 sm:px-5 py-3 sm:py-4">
+                <div class="flex items-center justify-between gap-2 mb-3">
+                    <div class="hidden sm:block min-w-0">
                         <div class="text-[10px] uppercase tracking-wide text-slate-600 mb-1">Dongle</div>
                         <div class="font-semibold text-sm text-slate-200 break-all">${esc(d.name || ("Dongle " + d.mac))}</div>
                         <div class="font-mono text-[11px] text-teal-500/80">${emac}</div>
                     </div>
-                    <button onclick="openDongleRename('${emac}')" class="shrink-0 inline-flex items-center gap-1.5 py-1.5 px-3 bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold rounded-lg border border-slate-700 transition">✏️ Rename</button>
+                    <div class="flex items-center gap-2 w-full sm:w-auto">
+                        <button data-pair-btn="${emac}" onclick="toggleScan('${emac}')" class="sm:hidden flex-1 py-1.5 px-3 ${scanState[d.mac]?.active ? 'bg-rose-700 hover:bg-rose-600' : 'bg-teal-600 hover:bg-teal-500'} text-white text-xs font-semibold rounded-lg transition">${scanState[d.mac]?.active ? '⏹ Stop scan' : '📡 Pair sensor'}</button>
+                        <button onclick="openDongleRename('${emac}')" class="shrink-0 inline-flex items-center gap-1.5 py-1.5 px-3 bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold rounded-lg border border-slate-700 transition">✏️ Rename</button>
+                    </div>
                 </div>
                 <div class="grid grid-cols-2 sm:grid-cols-4 gap-x-4 gap-y-3">
                     ${detailCell("Transport", d.transport === "bridge" ? "🌐 Bridge" : "🔌 Local")}
@@ -2712,8 +2744,8 @@ const HTML_CONTENT: &str = concat!(r##"
             const pairBtn = `<button data-pair-btn="${emac}" onclick="toggleScan('${emac}')" class="w-full py-2.5 ${scanning ? 'bg-rose-700 hover:bg-rose-600' : 'bg-teal-600 hover:bg-teal-500'} text-white text-xs font-semibold rounded-lg transition">${scanning ? `⏹ Stop scan${ss.secondsLeft != null ? ` (${ss.secondsLeft}s)` : ""}` : "📡 Pair new sensor"}</button>`;
             return `<div class="mt-4 border-t border-slate-800/60 pt-3">
                 ${needsJoinBanner}
-                <div class="text-[10px] uppercase tracking-wide text-slate-600 mb-2">⚙️ Actions</div>
-                <div class="grid grid-cols-1 lg:grid-cols-2 gap-3">
+                <div class="hidden sm:block text-[10px] uppercase tracking-wide text-slate-600 mb-2">⚙️ Actions</div>
+                <div class="hidden sm:grid grid-cols-1 lg:grid-cols-2 gap-3">
                     <div class="rounded-xl border border-slate-800 bg-slate-900/40 p-3">
                         <div class="text-xs font-semibold text-slate-300 mb-1">📡 Pairing center</div>
                         <p class="text-[11px] text-slate-500 mb-2">Put the sensor in pairing mode, then start scanning. Scan auto-stops after 60 seconds.</p>
@@ -2734,6 +2766,27 @@ const HTML_CONTENT: &str = concat!(r##"
                         <div data-hex-log="${emac}" class="rounded-lg border border-slate-800 bg-slate-950 p-2 mt-2 font-mono text-[11px] text-emerald-400 min-h-[44px] max-h-[120px] overflow-y-auto overflow-x-hidden break-all space-y-0.5">${hexLogHtml(d.mac)}</div>
                     </div>
                 </div>
+                <details class="sm:hidden rounded-xl border border-slate-800 bg-slate-900/40">
+                    <summary class="px-3 py-2.5 text-xs font-semibold text-slate-300 cursor-pointer select-none flex items-center justify-between">
+                        <span>⚙️ Advanced &amp; Debug</span>
+                        <span class="text-[11px] font-normal text-slate-500">Purge · Hex console</span>
+                    </summary>
+                    <div class="px-3 pb-3 pt-1 space-y-3 border-t border-slate-800/60">
+                        <div>
+                            <div class="text-xs font-semibold text-slate-300 mb-1">🧹 Maintenance</div>
+                            <p class="text-[11px] text-slate-500 mb-2">Remove invalid or ghost sensor entries from the dongle's NVRAM.</p>
+                            <button onclick="runFix('${emac}', this)" class="w-full py-2 bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold rounded-lg border border-slate-700 transition">Purge ghost sensors</button>
+                        </div>
+                        <div>
+                            <div class="text-xs font-semibold text-slate-300 mb-1">💻 Hex console</div>
+                            <div class="flex gap-2">
+                                <input data-hex-input="${emac}" placeholder="AA,55,43..." class="flex-1 min-w-0 bg-slate-950 border border-slate-800 text-xs rounded-lg px-2.5 py-1.5 font-mono focus:outline-none focus:border-teal-500">
+                                <button onclick="sendRaw('${emac}')" class="shrink-0 py-1.5 px-3 bg-slate-800 hover:bg-slate-700 font-semibold text-xs rounded-lg border border-slate-700 transition">Send</button>
+                            </div>
+                            <div data-hex-log="${emac}" class="rounded-lg border border-slate-800 bg-slate-950 p-2 mt-2 font-mono text-[11px] text-emerald-400 min-h-[40px] max-h-[100px] overflow-y-auto overflow-x-hidden break-all space-y-0.5">${hexLogHtml(d.mac)}</div>
+                        </div>
+                    </div>
+                </details>
             </div>`;
         }
 
@@ -2746,8 +2799,11 @@ const HTML_CONTENT: &str = concat!(r##"
             if (!hexLogs[mac]) hexLogs[mac] = [];
             hexLogs[mac].push({text, cls: cls || ''});
             if (hexLogs[mac].length > 200) hexLogs[mac].shift();
-            const el = document.querySelector(`[data-hex-log="${CSS.escape(mac)}"]`);
-            if (el) { el.innerHTML = hexLogHtml(mac); el.scrollTop = el.scrollHeight; }
+            const html = hexLogHtml(mac);
+            document.querySelectorAll(`[data-hex-log="${CSS.escape(mac)}"]`).forEach(el => {
+                el.innerHTML = html;
+                el.scrollTop = el.scrollHeight;
+            });
         }
 
         function dongleCard(d) {
@@ -2758,24 +2814,42 @@ const HTML_CONTENT: &str = concat!(r##"
             const tr = d.transport === "bridge"
                 ? `<span class="tag border border-violet-900 bg-violet-950/20 text-violet-400">🌐 Bridge</span><span class="text-xs text-slate-500 font-mono ml-1">${esc(d.remote_addr || "?")}</span>`
                 : `<span class="tag border border-teal-900 bg-teal-950/20 text-teal-400">🔌 Local</span><span class="text-xs text-slate-500 font-mono ml-1">${esc(d.device_path || "?")}</span>`;
+            const mobileSummary = [
+                d.openwyzesense ? `OWS ${esc(d.openwyzesense.version || "")}`.trim() : "Stock",
+                `${n} sensor${n !== 1 ? 's' : ''}`,
+                d.transport === "bridge" ? "Bridge" : "USB",
+                d.openwyzesense?.net_key_loaded ? "🔒" : (d.openwyzesense && roamingData.status?.security?.state === 'active' ? "⚠️ No key" : ""),
+            ].filter(Boolean).join(" · ");
             return `<div class="border-t border-slate-800/60 first:border-t-0">
-                <div class="px-4 sm:px-5 py-3.5 flex items-center gap-3 cursor-pointer hover:bg-slate-800/40 transition" onclick="toggleDongleDetails('${emac}')" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();toggleDongleDetails('${emac}')}" tabindex="0">
+                <div class="px-3 sm:px-5 py-2.5 sm:py-3.5 flex items-center gap-2.5 sm:gap-3 cursor-pointer hover:bg-slate-800/40 transition" onclick="toggleDongleDetails('${emac}')" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();toggleDongleDetails('${emac}')}" tabindex="0">
                     <span data-dongle-chev="${emac}" class="chevron text-slate-500 text-[10px] shrink-0${open ? ' open' : ''}">▶</span>
                     ${dot}
-                    <div class="min-w-0">
-                        <div class="flex items-center gap-2 flex-wrap">
-                            <span class="font-bold text-sm break-all">🕹️ ${esc(d.name || ("Dongle " + d.mac))}</span>
-                            ${d.scanning ? '<span class="tag border border-amber-900 bg-amber-950/20 text-amber-400">SCANNING</span>' : ''}
-                            <span class="tag border border-slate-800 text-slate-400">${n} sensor${n !== 1 ? 's' : ''}</span>
-                            ${d.openwyzesense ? `<span class="tag border border-emerald-900 bg-emerald-950/20 text-emerald-400">OpenWyzeSense ${esc(d.openwyzesense.version || "")}${d.openwyzesense.roaming ? ' · roaming' : ''}</span>` : (d.transport !== 'bridge' ? '<span class="tag border border-slate-800 text-slate-500">Stock firmware</span>' : '')}
-                            ${d.openwyzesense && d.openwyzesense.net_key_loaded ? `<span class="tag border border-emerald-900 bg-emerald-950/20 text-emerald-400" title="Secured-link network key loaded in gateway RAM">🔒 Key loaded</span>` : (d.openwyzesense && roamingData.status?.security?.state === 'active' ? `<span class="tag border border-amber-800 bg-amber-950/40 text-amber-300" title="Network key not loaded on this gateway yet">⚠️ No key</span>` : '')}
-                            ${d.openwyzesense && d.openwyzesense.roaming_status === 'needs_join' ? `<span class="tag border border-amber-800 bg-amber-950/40 text-amber-300">Not on Roaming network</span>` : ''}
+                    <div class="min-w-0 flex-1">
+                        <div class="sm:hidden">
+                            <div class="flex items-center justify-between gap-2">
+                                <span class="font-bold text-sm text-slate-100 truncate">${esc(d.name || ("Dongle " + d.mac))}</span>
+                                <div class="shrink-0 flex items-center gap-1">
+                                    ${d.scanning ? '<span class="tag border border-amber-900 bg-amber-950/20 text-amber-400">SCAN</span>' : ''}
+                                    ${d.openwyzesense?.roaming_status === 'needs_join' ? '<span class="tag border border-amber-800 bg-amber-950/40 text-amber-300">Join</span>' : `<span class="font-mono text-[11px] text-slate-500">${emac}</span>`}
+                                </div>
+                            </div>
+                            <div class="text-[11px] text-slate-400 truncate mt-0.5">${mobileSummary}</div>
                         </div>
-                        <div class="flex items-center gap-2 mt-0.5 flex-wrap">
-                            <span class="text-xs text-slate-500 font-mono">${emac}</span>
-                            <span class="text-slate-700">·</span>
-                            <span class="text-xs text-slate-500 font-mono">${esc(d.version || 'Unknown firmware')}</span>
-                            <span class="text-slate-700">·</span> ${tr}
+                        <div class="hidden sm:block">
+                            <div class="flex items-center gap-2 flex-wrap">
+                                <span class="font-bold text-sm break-all">🕹️ ${esc(d.name || ("Dongle " + d.mac))}</span>
+                                ${d.scanning ? '<span class="tag border border-amber-900 bg-amber-950/20 text-amber-400">SCANNING</span>' : ''}
+                                <span class="tag border border-slate-800 text-slate-400">${n} sensor${n !== 1 ? 's' : ''}</span>
+                                ${d.openwyzesense ? `<span class="tag border border-emerald-900 bg-emerald-950/20 text-emerald-400">OpenWyzeSense ${esc(d.openwyzesense.version || "")}${d.openwyzesense.roaming ? ' · roaming' : ''}</span>` : (d.transport !== 'bridge' ? '<span class="tag border border-slate-800 text-slate-500">Stock firmware</span>' : '')}
+                                ${d.openwyzesense && d.openwyzesense.net_key_loaded ? `<span class="tag border border-emerald-900 bg-emerald-950/20 text-emerald-400" title="Secured-link network key loaded in gateway RAM">🔒 Key loaded</span>` : (d.openwyzesense && roamingData.status?.security?.state === 'active' ? `<span class="tag border border-amber-800 bg-amber-950/40 text-amber-300" title="Network key not loaded on this gateway yet">⚠️ No key</span>` : '')}
+                                ${d.openwyzesense && d.openwyzesense.roaming_status === 'needs_join' ? `<span class="tag border border-amber-800 bg-amber-950/40 text-amber-300">Not on Roaming network</span>` : ''}
+                            </div>
+                            <div class="flex items-center gap-2 mt-0.5 flex-wrap">
+                                <span class="text-xs text-slate-500 font-mono">${emac}</span>
+                                <span class="text-slate-700">·</span>
+                                <span class="text-xs text-slate-500 font-mono">${esc(d.version || 'Unknown firmware')}</span>
+                                <span class="text-slate-700">·</span> ${tr}
+                            </div>
                         </div>
                     </div>
                 </div>
@@ -2788,7 +2862,9 @@ const HTML_CONTENT: &str = concat!(r##"
             if (!list.length) return '';
             const anyScanning = list.some(d => d.scanning);
             const unjoined = list.filter(d => d.openwyzesense && d.openwyzesense.roaming_status === "needs_join");
-            const names = list.map(d => esc(d.name || d.mac)).join(", ");
+            const allNames = list.map(d => d.name || d.mac);
+            const shownNames = allNames.slice(0, 2).map(esc).join(", ");
+            const extraCount = allNames.length > 2 ? ` <span class="text-slate-400">+${allNames.length - 2}</span>` : "";
             const unjoinedBanner = unjoined.length
                 ? `<div class="border-t border-amber-900/50 bg-amber-950/25 px-4 sm:px-5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-200">
                     <span>🔄 <strong>${unjoined.length}</strong> gateway${unjoined.length > 1 ? 's' : ''} (${unjoined.map(g => esc(g.name || g.mac)).join(', ')}) ${unjoined.length > 1 ? 'are' : 'is'} not on the primary Roaming network yet.</span>
@@ -2804,7 +2880,7 @@ const HTML_CONTENT: &str = concat!(r##"
                         ${anyScanning ? '<span class="tag border border-amber-900 bg-amber-950/20 text-amber-400">SCANNING</span>' : ''}
                         ${unjoined.length ? `<span class="tag border border-amber-800 bg-amber-950/40 text-amber-300">${unjoined.length} needs join</span>` : ''}
                     </div>
-                    <div class="text-xs text-slate-500 font-mono truncate min-w-0">${names}</div>
+                    <div class="text-xs text-slate-500 font-mono truncate min-w-0" title="${esc(allNames.join(', '))}">${shownNames}${extraCount}</div>
                 </div>
                 ${unjoinedBanner}
                 <div id="gateways-folder-body" class="dongle-detail${gatewaysFolderOpen ? ' open' : ''}">
@@ -3013,7 +3089,8 @@ const HTML_CONTENT: &str = concat!(r##"
             } catch (e) { toast("Purge failed", "error"); }
         }
         async function sendRaw(mac) {
-            const input = document.querySelector(`[data-hex-input="${CSS.escape(mac)}"]`);
+            const inputs = [...document.querySelectorAll(`[data-hex-input="${CSS.escape(mac)}"]`)];
+            const input = inputs.find(el => el.offsetParent !== null) || inputs.find(el => el.value.trim()) || inputs[0];
             if (!input) return;
             const raw = input.value.trim();
             if (!raw) return;
@@ -3438,17 +3515,19 @@ const HTML_CONTENT: &str = concat!(r##"
             if (!modal || !modal.classList.contains("open")) return;
             const cat = fwData.catalog || {};
             const sum = fwData.summary || {};
-            document.getElementById("ota-manager-sub").textContent =
-                `Channel: ${cat.channel || "stable"} · OWS latest: ${cat.ows_latest || "—"} · Relay latest: ${cat.relay_latest || "—"} · Checked: ${cat.last_checked ? relSeen(cat.last_checked) : "never"}`;
+            const subEl = document.getElementById("ota-manager-sub");
+            const fullSub = `Channel: ${cat.channel || "stable"} · OWS: ${cat.ows_latest || "—"} · Relay: ${cat.relay_latest || "—"} · Checked ${cat.last_checked ? relSeen(cat.last_checked) : "never"}`;
+            subEl.textContent = `${cat.channel || "stable"} · OWS ${cat.ows_latest || "—"} · ${cat.last_checked ? relSeen(cat.last_checked) : "never"}`;
+            subEl.title = fullSub;
 
             const tabs = [
                 {id: "updates", label: `Updates${sum.total_updates ? ` (${sum.total_updates})` : ""}`},
-                {id: "queue", label: `Queue & History${sum.pending_sensors ? ` (${sum.pending_sensors})` : ""}`},
+                {id: "queue", label: `Queue${sum.pending_sensors ? ` (${sum.pending_sensors})` : ""}`},
                 {id: "overrides", label: "Overrides"},
-                {id: "local", label: `Custom Firmware (${(cat.local_artifacts || []).length})`},
+                {id: "local", label: `Local (${(cat.local_artifacts || []).length})`},
             ];
             document.getElementById("ota-manager-tabs").innerHTML = tabs.map(t =>
-                `<button onclick="otaManagerTab='${t.id}';renderOtaManager()" class="py-1.5 px-3 rounded-lg font-semibold transition ${otaManagerTab === t.id ? "bg-teal-900/50 text-teal-300 border border-teal-700/60" : "bg-slate-900 text-slate-400 hover:text-slate-200 border border-slate-800"}">${t.label}</button>`
+                `<button onclick="otaManagerTab='${t.id}';renderOtaManager()" class="compact-btn shrink-0 h-8 px-2.5 sm:px-3 rounded-lg font-semibold transition ${otaManagerTab === t.id ? "bg-teal-900/50 text-teal-300 border border-teal-700/60" : "bg-slate-900 text-slate-400 hover:text-slate-200 border border-slate-800"}">${t.label}</button>`
             ).join("");
 
             const body = document.getElementById("ota-manager-body");
@@ -3484,26 +3563,26 @@ const HTML_CONTENT: &str = concat!(r##"
                 if (availSensors.length) {
                     const selCount = availSensors.filter(p => otaSelectedSensors.has(p.mac)).length;
                     html += `<div class="space-y-2">
-                        <div class="flex flex-wrap items-center justify-between gap-2">
+                        <div class="flex items-center justify-between gap-2">
                             <div class="text-[10px] uppercase tracking-wide text-slate-500">Sensors (${availSensors.length})</div>
-                            <div class="flex items-center gap-2 text-xs">
-                                <button onclick="toggleSelectAllOtaSensors(${JSON.stringify(availSensors.map(p => p.mac)).replace(/"/g, '&quot;')})" class="text-teal-400 hover:underline">${selCount === availSensors.length ? "Clear all" : "Select all"}</button>
-                                <button ${selCount ? "" : "disabled"} onclick="openOtaConfirm('sensors',{macs:[...otaSelectedSensors]})" class="py-1.5 px-3 bg-emerald-700 hover:bg-emerald-600 disabled:opacity-40 text-white font-semibold rounded-lg">⬆️ Update selected (${selCount})…</button>
-                            </div>
+                            <button onclick="toggleSelectAllOtaSensors(${JSON.stringify(availSensors.map(p => p.mac)).replace(/"/g, '&quot;')})" class="compact-btn text-xs text-teal-400 hover:underline font-medium">${selCount === availSensors.length ? "Clear all" : "Select all"}</button>
                         </div>`
                         + availSensors.map(p => {
                             const checked = otaSelectedSensors.has(p.mac);
-                            return `<label class="flex items-center justify-between gap-3 rounded-xl border ${checked ? "border-emerald-800 bg-emerald-950/20" : "border-slate-800 bg-slate-950/60"} px-3 py-2.5 text-xs cursor-pointer">
+                            return `<label class="flex items-center justify-between gap-2.5 rounded-xl border ${checked ? "border-emerald-800 bg-emerald-950/20" : "border-slate-800 bg-slate-950/60"} px-3 py-2.5 text-xs cursor-pointer">
                                 <div class="flex items-center gap-2.5 min-w-0">
-                                    <input type="checkbox" ${checked ? "checked" : ""} onchange="toggleOtaSensorSel('${esc(p.mac)}', this.checked)" class="accent-emerald-500">
+                                    <input type="checkbox" ${checked ? "checked" : ""} onchange="toggleOtaSensorSel('${esc(p.mac)}', this.checked)" class="accent-emerald-500 shrink-0">
                                     <div class="min-w-0">
-                                        <div class="font-semibold text-slate-200 truncate">${esc(sensorName(p.mac))} <span class="font-mono text-[11px] text-teal-500/80">${esc(p.mac)}</span></div>
-                                        <div class="text-slate-400">${esc(p.current_version || "?")} → <span class="text-emerald-400 font-mono">${esc(p.target_version)}</span> · ${esc(p.rule_source)}</div>
+                                        <div class="font-semibold text-slate-200 truncate">${esc(sensorName(p.mac))}</div>
+                                        <div class="text-[11px] text-slate-400 truncate">${esc(p.current_version || "?")} → <span class="text-emerald-400 font-mono font-semibold">${esc(p.target_version)}</span> <span class="text-slate-600">· ${esc(p.mac)}</span></div>
                                     </div>
                                 </div>
-                                <button type="button" onclick="event.preventDefault();openOtaConfirm('sensors',{macs:['${esc(p.mac)}']})" class="shrink-0 py-1 px-2.5 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-lg border border-slate-700">Update…</button>
+                                <button type="button" onclick="event.preventDefault();openOtaConfirm('sensors',{macs:['${esc(p.mac)}']})" class="compact-btn shrink-0 h-8 px-3 bg-emerald-700/90 hover:bg-emerald-600 text-white font-semibold rounded-lg transition">Update</button>
                             </label>`;
                         }).join("")
+                        + (availSensors.length > 1
+                            ? `<button ${selCount ? "" : "disabled"} onclick="openOtaConfirm('sensors',{macs:[...otaSelectedSensors]})" class="w-full py-2 px-3 bg-emerald-700 hover:bg-emerald-600 disabled:opacity-40 text-white text-xs font-semibold rounded-xl transition">⬆️ Update selected (${selCount})</button>`
+                            : "")
                         + `</div>`;
                 }
                 body.innerHTML = html;
@@ -3797,25 +3876,28 @@ const HTML_CONTENT: &str = concat!(r##"
             const n = (donglesData.dongles || []).length;
             if (n > 0) {
                 dot.className = "w-2 h-2 rounded-full bg-teal-400";
-                txt.innerText = `${n} dongle${n > 1 ? "s" : ""} online`;
-                badge.className = "flex items-center space-x-2 bg-teal-900/20 border border-teal-800/30 px-3 py-1.5 rounded-full text-xs font-semibold text-teal-400";
+                txt.innerHTML = `${n} <span class="hidden sm:inline">dongle${n > 1 ? "s" : ""} </span>online`;
+                badge.className = "inline-flex items-center space-x-1.5 sm:space-x-2 h-8 bg-teal-900/20 border border-teal-800/30 px-2.5 sm:px-3 rounded-full text-xs font-semibold leading-none text-teal-400";
             } else {
                 dot.className = "w-2 h-2 rounded-full bg-rose-500 animate-pulse";
                 txt.innerText = "No dongles";
-                badge.className = "flex items-center space-x-2 bg-slate-800 px-3 py-1.5 rounded-full text-xs font-semibold text-slate-400";
+                badge.className = "inline-flex items-center space-x-1.5 sm:space-x-2 h-8 bg-slate-800 border border-transparent px-2.5 sm:px-3 rounded-full text-xs font-semibold leading-none text-slate-400";
             }
             const ub = document.getElementById("updates-btn"), ut = document.getElementById("updates-btn-text");
             const sum = fwData.summary || {};
             if (ub && ut) {
                 if (sum.pending_sensors) {
-                    ut.innerText = `OTA (${sum.pending_sensors} active)`;
-                    ub.className = "inline-flex items-center gap-1.5 bg-sky-950/60 hover:bg-sky-900/60 border border-sky-700/60 px-3 py-1.5 rounded-full text-xs font-semibold text-sky-300 transition";
+                    ut.innerText = `${sum.pending_sensors}`;
+                    ub.title = `OTA (${sum.pending_sensors} active)`;
+                    ub.className = "inline-flex items-center gap-1 h-8 bg-sky-950/60 hover:bg-sky-900/60 border border-sky-700/60 px-2.5 sm:px-3 rounded-full text-xs font-semibold leading-none text-sky-300 transition";
                 } else if (sum.total_updates) {
-                    ut.innerText = `Updates (${sum.total_updates})`;
-                    ub.className = "inline-flex items-center gap-1.5 bg-emerald-950/60 hover:bg-emerald-900/60 border border-emerald-700/60 px-3 py-1.5 rounded-full text-xs font-semibold text-emerald-300 transition";
+                    ut.innerText = `${sum.total_updates}`;
+                    ub.title = `${sum.total_updates} firmware update${sum.total_updates === 1 ? "" : "s"} available`;
+                    ub.className = "inline-flex items-center gap-1 h-8 bg-emerald-950/60 hover:bg-emerald-900/60 border border-emerald-700/60 px-2.5 sm:px-3 rounded-full text-xs font-semibold leading-none text-emerald-300 transition";
                 } else {
                     ut.innerText = "OTA";
-                    ub.className = "inline-flex items-center gap-1.5 bg-slate-800 hover:bg-slate-700 border border-slate-700 px-3 py-1.5 rounded-full text-xs font-semibold text-slate-300 transition";
+                    ub.title = "Firmware & OTA Manager";
+                    ub.className = "inline-flex items-center gap-1.5 h-8 bg-slate-800 hover:bg-slate-700 border border-slate-700 px-2.5 sm:px-3 rounded-full text-xs font-semibold leading-none text-slate-300 transition";
                 }
             }
         }
@@ -4070,14 +4152,13 @@ const HTML_CONTENT: &str = concat!(r##"
             const dongles = donglesData.dongles || [];
             const orphans = donglesData.unassociated_sensors || [];
             if (!dongles.length && !orphans.length) {
-                c.innerHTML = securityBanner() + fwJobCard() + updatesBanner() + downlinkQueueCard() + `<div class="text-center py-16"><div class="text-4xl mb-3">📡</div>
+                c.innerHTML = securityBanner() + fwJobCard() + downlinkQueueCard() + `<div class="text-center py-16"><div class="text-4xl mb-3">📡</div>
                     <div class="text-slate-400 text-sm">No dongles connected</div>
                     <div class="text-slate-600 text-xs mt-1">Connect a USB dongle or start a WebSocket bridge</div></div>`;
                 return;
             }
             c.innerHTML = securityBanner()
                 + fwJobCard()
-                + updatesBanner()
                 + downlinkQueueCard()
                 + gatewaysCard(dongles)
                 + sensorsCard(dongles, orphans);
@@ -5411,8 +5492,10 @@ vm.runInContext(scriptCode, ctx);
   await ctx.loadDongles();
   const container = els.get("dongles-container").innerHTML;
   assert(!container.includes("Failed to load"), "loadDongles must not fail when needs_setup is true");
+  assert(container.includes("OWS🔒"), "OWS sensor should render OWS micro-badge");
   assert(container.includes("setSensorBatteryChemistry('77BD514D'"), "detailCard must render battery chemistry selector");
   assert(container.includes("idle 2.94 V · sag 280 mV"), "detailCard must render bat_debug idle/sag subtitle");
+  assert(container.includes("Advanced &amp; Debug"), "dongleActions should include mobile Advanced & Debug details");
   assert(container.includes("openSecLinkModal()"), "security banner should render Set Up Network Key button");
   assert(els.get("generic-modal").classList.contains("open"), "generic modal should auto-open on needs_setup");
   assert(els.get("generic-modal-body").innerHTML.includes("seclink-pass"), "modal body should contain passphrase input");
