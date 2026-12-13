@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::time::SystemTime;
-use crate::protocol::battery::{BatteryChemistry, raw_to_capacity};
+use crate::protocol::battery::{BatteryChemistryOverride, raw_to_capacity_for_sensor};
 use crate::protocol::keypad::KeypadEvent;
 use crate::protocol::telemetry::{DongleEvent, SensorType, TelemetryData};
 
@@ -54,6 +54,15 @@ impl Default for SensorState {
 // WyzeSensor: Unified device struct
 // ---------------------------------------------------------
 
+/// Latest battery debug telemetry snapshot received via OWS `0x53F1` sub `0x26` (`OWS_BAT_DEBUG`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BatteryDebugSnapshot {
+    pub idle_mv: u16,
+    pub tx_min_mv: u16,
+    pub delta_mv: i32,
+    pub at: u64,
+}
+
 /// Unified device struct for all Wyze Sense devices (sensors and actuators).
 /// Replaces the previous trait-based polymorphic design with composition.
 pub struct WyzeSensor {
@@ -69,6 +78,11 @@ pub struct WyzeSensor {
     /// Stored for diagnostic purposes; battery_pct is derived from this via
     /// per-chemistry discharge curve lookup.
     pub battery_raw: Option<u8>,
+    /// Optional per-sensor battery chemistry override (`coin_3v`, `alkaline_2x`, `alkaline_1x`, `mains`).
+    /// When `None`, chemistry is inferred from `sensor_type` (with OWS sensors using the loaded curve).
+    pub battery_chemistry: Option<String>,
+    /// Latest in-memory OWS battery debug snapshot (`idle_mv`, `tx_min_mv`, `delta_mv`), not persisted.
+    pub bat_debug: Option<BatteryDebugSnapshot>,
     pub rssi_dbm: i8,
     /// On-chip die temperature in °C (from AON_BATMON:TEMP). This is the
     /// temperature of the sensor's CC1310 MCU die, NOT ambient temperature.
@@ -262,6 +276,8 @@ impl WyzeSensor {
             timeout_sec: default_timeout,
             battery_pct: default_battery,
             battery_raw: None,
+            battery_chemistry: None,
+            bat_debug: None,
             rssi_dbm: -60,
             die_temperature_c: None,
             event_sequence: None,
@@ -296,6 +312,28 @@ impl WyzeSensor {
         matches!(self.state, SensorState::Chime)
     }
 
+    /// Recomputes `battery_pct` from `battery_raw`, `battery_chemistry`, `sensor_type`, and `ows_info`.
+    pub fn recompute_battery_pct(&mut self) {
+        if matches!(
+            self.battery_chemistry.as_deref().and_then(BatteryChemistryOverride::parse),
+            Some(BatteryChemistryOverride::Mains)
+        ) || self.sensor_type == SensorType::Chime
+        {
+            self.battery_pct = None;
+            return;
+        }
+        if let Some(b) = self.battery_raw {
+            let is_ows = self.ows_info.is_some();
+            let pct = match BatteryChemistryOverride::resolve(self.battery_chemistry.as_deref(), self.sensor_type) {
+                Some(chemistry) => raw_to_capacity_for_sensor(b, chemistry, is_ows),
+                None => b.min(100),
+            };
+            self.battery_pct = Some(pct);
+        } else if self.battery_pct.is_none() {
+            self.battery_pct = Some(100);
+        }
+    }
+
     /// Restores persisted telemetry state and computes whether the sensor is
     /// currently online from `last_seen` and `timeout_sec`.
     fn restore_from_cached(&mut self, cached: &PersistedSensorState, now: u64) {
@@ -320,6 +358,7 @@ impl WyzeSensor {
         self.last_seen = cached.last_seen;
         self.state = cached.state.clone();
         self.is_online = now.saturating_sub(self.last_seen) <= self.timeout_sec;
+        self.recompute_battery_pct();
     }
 
     /// Update common metadata (battery, rssi, online status, last_seen) from a telemetry event.
@@ -359,12 +398,21 @@ impl WyzeSensor {
                 self.sw_version = format!("OWS {}", info.version_string());
                 self.ows_info = Some(info.clone());
                 self.rssi_dbm = info.rssi;
+                self.recompute_battery_pct();
                 (None, None, None, None)
             }
             TelemetryData::OwsDebug(dbg) => {
                 self.rssi_dbm = dbg.rssi;
                 if dbg.data.first() == Some(&0x01) && dbg.data.len() >= 13 {
+                    let idle_mv = u16::from_be_bytes([dbg.data[1], dbg.data[2]]);
+                    let tx_min_mv = u16::from_be_bytes([dbg.data[3], dbg.data[4]]);
                     self.die_temperature_c = Some(dbg.data[11] as i8);
+                    self.bat_debug = Some(BatteryDebugSnapshot {
+                        idle_mv,
+                        tx_min_mv,
+                        delta_mv: idle_mv as i32 - tx_min_mv as i32,
+                        at: self.last_seen,
+                    });
                 }
                 (None, None, None, None)
             }
@@ -376,14 +424,9 @@ impl WyzeSensor {
         };
 
         if let (Some(b), Some(r)) = (battery, rssi) {
-            // Only update battery for battery-powered devices
-            if self.battery_pct.is_some() {
+            if self.sensor_type != SensorType::Chime {
                 self.battery_raw = Some(b);
-                let pct = match BatteryChemistry::for_sensor(self.sensor_type) {
-                    Some(chemistry) => raw_to_capacity(b, chemistry),
-                    None => b.min(100), // Unknown chemistry: pass through raw
-                };
-                self.battery_pct = Some(pct);
+                self.recompute_battery_pct();
             }
             self.rssi_dbm = r;
         }
@@ -891,6 +934,9 @@ impl SensorManager {
                         if let Some(ref v) = m.sw_version {
                             sensor.sw_version = v.clone();
                         }
+                        if m.battery_chemistry.is_some() {
+                            sensor.battery_chemistry = m.battery_chemistry.clone();
+                        }
                     }
                     sensor.restore_from_cached(cached, now);
                     sensor.dongle_mac = cached.dongle_mac.clone();
@@ -992,20 +1038,28 @@ impl SensorManager {
                             r#type: None, // Type is managed in state.yaml, not config
                             timeout_sec: persisted_timeout,
                             sw_version: None,
+                            battery_chemistry: None,
                         });
                         config_changed = true;
                     }
 
-                    // Load sw_version from config metadata if available
+                    // Load sw_version and battery_chemistry from config metadata if available
                     if let Some(m) = sensors_config.sensors.get(mac) {
                         if let Some(ref v) = m.sw_version {
                             sensor.sw_version = v.clone();
                         }
+                        sensor.battery_chemistry = m
+                            .battery_chemistry
+                            .as_deref()
+                            .and_then(BatteryChemistryOverride::parse)
+                            .map(|c| c.as_str().to_string());
                     }
 
                     // Restore full state from system state cache if available
                     if let Some(cached) = system_state.sensors.get(mac) {
                         sensor.restore_from_cached(cached, now);
+                    } else {
+                        sensor.recompute_battery_pct();
                     }
                     self.sensors.insert(mac.clone(), sensor);
                 }
@@ -1040,6 +1094,12 @@ impl SensorManager {
                 if let Some(ref v) = metadata.sw_version {
                     sensor.sw_version = v.clone();
                 }
+                sensor.battery_chemistry = metadata
+                    .battery_chemistry
+                    .as_deref()
+                    .and_then(BatteryChemistryOverride::parse)
+                    .map(|c| c.as_str().to_string());
+                sensor.recompute_battery_pct();
                 updated += 1;
             }
         }
@@ -1168,12 +1228,20 @@ impl SensorManager {
             sensor.dongle_mac = prev.dongle_mac.clone();
         }
 
+        let existing_chemistry = config
+            .sensors
+            .get(&mac)
+            .and_then(|m| m.battery_chemistry.clone());
+        sensor.battery_chemistry = existing_chemistry.clone();
+        sensor.recompute_battery_pct();
+
         // 4. Update metadata in config (name + timeout only, no type)
         config.sensors.insert(mac.clone(), SensorMetadata {
             name,
             r#type: None, // Type is managed in state.yaml
             timeout_sec: custom_timeout,
             sw_version: version.map(|v| v.to_string()),
+            battery_chemistry: existing_chemistry,
         });
 
         self.sensors.insert(mac.clone(), sensor);
@@ -1208,12 +1276,57 @@ impl SensorManager {
             r#type: None,
             timeout_sec: Some(timeout_sec),
             sw_version: None,
+            battery_chemistry: None,
         });
         metadata.name = name.to_string();
         config
             .save_to_yaml_atomic(&self.config_path)
             .map_err(|e| e.to_string())?;
         Ok(())
+    }
+
+    /// Sets or clears a sensor's battery chemistry override, persists it to `sensors.yaml`
+    /// and `state.yaml`, and immediately recomputes `battery_pct`.
+    pub fn set_battery_chemistry(
+        &mut self,
+        mac: &str,
+        chemistry: Option<&str>,
+    ) -> Result<(Option<u8>, Option<String>), String> {
+        let normalized = match chemistry.map(str::trim).filter(|s| !s.is_empty()) {
+            None => None,
+            Some(s) if s.eq_ignore_ascii_case("auto") => None,
+            Some(s) => {
+                let parsed = BatteryChemistryOverride::parse(s)
+                    .ok_or_else(|| format!("unknown battery_chemistry '{}' (expected auto, coin_3v, alkaline_2x, alkaline_1x, mains)", s))?;
+                Some(parsed.as_str().to_string())
+            }
+        };
+
+        let (name, timeout_sec, new_pct) = {
+            let sensor = self
+                .sensors
+                .get_mut(mac)
+                .ok_or_else(|| format!("sensor {} not found", mac))?;
+            sensor.battery_chemistry = normalized.clone();
+            sensor.recompute_battery_pct();
+            (sensor.friendly_name.clone(), sensor.timeout_sec, sensor.battery_pct)
+        };
+
+        let mut config =
+            SensorsConfig::load_from_yaml(&self.config_path).map_err(|e| e.to_string())?;
+        let metadata = config.sensors.entry(mac.to_string()).or_insert_with(|| SensorMetadata {
+            name,
+            r#type: None,
+            timeout_sec: Some(timeout_sec),
+            sw_version: None,
+            battery_chemistry: None,
+        });
+        metadata.battery_chemistry = normalized.clone();
+        config
+            .save_to_yaml_atomic(&self.config_path)
+            .map_err(|e| e.to_string())?;
+        let _ = self.save_state_to_disk();
+        Ok((new_pct, normalized))
     }
 
     /// Deletes a sensor from both configuration files and in-memory registry
@@ -1942,6 +2055,104 @@ mod tests {
         assert_eq!(rs.sensor_type, SensorType::LeakV2);
         assert!(matches!(rs.state, SensorState::Leak { is_wet: true, .. }));
         assert_eq!(rs.ows_info.as_ref().unwrap().board_id, 0x5759_4331);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn ows_battery_curve_and_chemistry_override_persist_and_recompute() {
+        let dir = std::env::temp_dir().join(format!(
+            "w2m_bat_chem_{}_{}",
+            std::process::id(),
+            SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config_path = dir.join("sensors.yaml");
+        let state_path = dir.join("state.yaml");
+
+        let mut manager = SensorManager::new(
+            config_path.to_string_lossy().to_string(),
+            state_path.to_string_lossy().to_string(),
+        );
+
+        // 1. Contact v1 reports raw=85 (2.66 V) before OWS info is seen -> stock coin curve (~23%).
+        let evt = DongleEvent {
+            mac: "7779519F".to_string(),
+            timestamp: SystemTime::now(),
+            sensor_type: SensorType::ContactV1,
+            event_type: 0xA2,
+            data: TelemetryData::Alarm {
+                state: 0,
+                battery: 85,
+                rssi: -55,
+                die_temperature_c: 22,
+                event_sequence: 1,
+            },
+            dongle_mac: Some("77A85A36".to_string()),
+            overheard_short: None,
+        };
+        assert!(manager.dispatch_event(&evt));
+        assert_eq!(manager.get_sensors()["7779519F"].battery_pct, Some(17));
+
+        // 2. Once OWS_SENSOR_INFO arrives, recomputes using OWS loaded coin-cell curve (92%).
+        let info = crate::protocol::ows::SensorInfo {
+            mac: "7779519F".to_string(),
+            schema: 1,
+            slot: Some(0),
+            confirmed: true,
+            gw_ours: true,
+            ota_window: false,
+            secured: false,
+            sensor_type: 0x01,
+            board_id: 0x5759_4331,
+            version_u32: 0x0002_1700,
+            rssi: -55,
+            reported_at: 1_700_000_000,
+        };
+        let ows_evt = DongleEvent {
+            mac: "7779519F".to_string(),
+            timestamp: SystemTime::now(),
+            sensor_type: SensorType::ContactV1,
+            event_type: 0xC4,
+            data: TelemetryData::OwsInfo(info),
+            dongle_mac: Some("77A85A36".to_string()),
+            overheard_short: None,
+        };
+        assert!(manager.dispatch_event(&ows_evt));
+        assert_eq!(manager.get_sensors()["7779519F"].battery_pct, Some(65));
+
+        // 3. Override to 2xAA alkaline (e.g. AA-modded Contact v1) -> 2.66 V is 59% on alkaline curve.
+        let (pct, norm) = manager
+            .set_battery_chemistry("7779519F", Some("alkaline_2x"))
+            .unwrap();
+        assert_eq!(norm.as_deref(), Some("alkaline_2x"));
+        assert_eq!(pct, Some(59));
+        assert_eq!(manager.get_sensors()["7779519F"].battery_pct, Some(59));
+
+        // 4. Reload from sensors.yaml + state.yaml preserves the override and curve.
+        let mut reloaded = SensorManager::new(
+            config_path.to_string_lossy().to_string(),
+            state_path.to_string_lossy().to_string(),
+        );
+        reloaded.load_sensors(&["7779519F".to_string()]).unwrap();
+        reloaded.load_all_from_state().unwrap();
+        let rs = &reloaded.get_sensors()["7779519F"];
+        assert_eq!(rs.battery_chemistry.as_deref(), Some("alkaline_2x"));
+        assert_eq!(rs.battery_pct, Some(59));
+
+        // 5. Override to mains -> battery_pct becomes None (External power).
+        let (pct_mains, norm_mains) = reloaded
+            .set_battery_chemistry("7779519F", Some("mains"))
+            .unwrap();
+        assert_eq!(norm_mains.as_deref(), Some("mains"));
+        assert_eq!(pct_mains, None);
+
+        // 6. Clear override ("auto") -> back to OWS loaded coin-cell curve (65%).
+        let (pct_auto, norm_auto) = reloaded
+            .set_battery_chemistry("7779519F", Some("auto"))
+            .unwrap();
+        assert_eq!(norm_auto, None);
+        assert_eq!(pct_auto, Some(65));
 
         let _ = std::fs::remove_dir_all(dir);
     }
