@@ -1806,9 +1806,10 @@ const HTML_CONTENT: &str = concat!(r##"
         .modal-backdrop.open { display: flex; }
         .modal-panel { background: #0f172a; border: 1px solid #1e293b; border-radius: 1rem; width: 90%; max-width: 460px; max-height: 85vh; overflow-y: auto; box-shadow: 0 25px 50px rgba(0, 0, 0, .5); }
         .modal-panel.wide { max-width: 760px; }
-        /* Touch: keep controls at least 40px tall on phones. */
+        /* Touch: keep controls at least 40px tall on phones, except compact header/inline pills. */
         @media (max-width: 639px) {
             button { min-height: 40px; }
+            header button, .compact-btn { min-height: 0; }
             .modal-panel { width: calc(100% - 1.5rem); }
         }
     </style>
