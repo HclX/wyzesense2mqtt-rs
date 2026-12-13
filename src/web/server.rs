@@ -2343,7 +2343,7 @@ const HTML_CONTENT: &str = concat!(r##"
                     ${detailCell(
                         "Firmware",
                         s.ows_info
-                            ? `${esc(s.sw_version)} <button onclick="fwRefreshSensorInfo('${emac}')" title="Request version check-in on next poll" class="ml-1 text-teal-400 hover:text-teal-300">↻</button>`
+                            ? `${esc(s.sw_version)} <button onclick="fwRefreshSensorInfo('${emac}')" title="Request version check-in on next poll" class="compact-btn ml-1 text-teal-400 hover:text-teal-300">↻</button>`
                             : esc(s.sw_version || "Unknown"),
                         s.ows_info ? `Slot ${esc(s.ows_info.slot)} · ${s.ows_info.confirmed ? "confirmed" : "probation"}${s.ows_info.board ? ` · ${esc(s.ows_info.board)}` : ""}` : "Stock"
                     )}
@@ -2579,10 +2579,10 @@ const HTML_CONTENT: &str = concat!(r##"
             }).join("");
             const sortControls = `<div class="flex items-center gap-1 sm:gap-1.5 text-xs shrink-0" onclick="event.stopPropagation()" onkeydown="event.stopPropagation()">
                 <span class="hidden sm:inline text-slate-500">Sort:</span>
-                <select onchange="changeSensorSortKey(this.value)" class="bg-slate-950 border border-slate-800 text-slate-200 text-xs font-semibold rounded-lg px-2 sm:px-2.5 py-1 focus:outline-none focus:border-teal-500">
+                <select onchange="changeSensorSortKey(this.value)" class="h-8 bg-slate-950 border border-slate-800 text-slate-200 text-xs font-semibold rounded-lg px-2 sm:px-2.5 focus:outline-none focus:border-teal-500">
                     ${SORT_COLS.map(c => `<option value="${c.key}" ${sensorSort.key === c.key ? 'selected' : ''}>${c.label}</option>`).join("")}
                 </select>
-                <button onclick="toggleSensorSortDir()" class="py-1 px-2 sm:px-2.5 bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold rounded-lg border border-slate-700 transition" title="Toggle sort direction"><span class="sm:hidden">${sensorSort.dir === "asc" ? "▲" : "▼"}</span><span class="hidden sm:inline">${sensorSort.dir === "asc" ? "▲ Asc" : "▼ Desc"}</span></button>
+                <button onclick="toggleSensorSortDir()" class="compact-btn inline-flex items-center justify-center h-8 px-2.5 bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold leading-none rounded-lg border border-slate-700 transition" title="Toggle sort direction"><span class="sm:hidden">${sensorSort.dir === "asc" ? "▲" : "▼"}</span><span class="hidden sm:inline">${sensorSort.dir === "asc" ? "▲ Asc" : "▼ Desc"}</span></button>
             </div>`;
             const offlineCount = items.filter(({s}) => isOffline(s)).length;
             const body = !items.length
