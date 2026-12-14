@@ -115,6 +115,7 @@ impl Default for BridgeConfig {
 }
 
 fn default_hysteresis_db() -> f32 { 10.0 }
+fn default_offline_gateway_forget_days() -> u64 { 7 }
 fn default_ota_channel() -> String { "stable".to_string() }
 fn default_ota_check_hours() -> u64 { 6 }
 fn default_ota_pending_hours() -> u64 { 48 }
@@ -232,6 +233,10 @@ pub struct OwsSettings {
     /// to every OpenWyzeSense gateway's RAM on connect (`OWS_SUB_NET_KEY`, `0x07`).
     #[serde(default)]
     pub network_key: Option<String>,
+    /// Automatically forget offline gateways and prune stale `heard` entries after
+    /// this many days of inactivity (`0` disables automatic pruning). Default: 7 days.
+    #[serde(default = "default_offline_gateway_forget_days")]
+    pub offline_gateway_forget_days: u64,
 }
 
 impl Default for OwsSettings {
@@ -243,6 +248,7 @@ impl Default for OwsSettings {
             firmware_source: None,
             ota: OtaConfig::default(),
             network_key: None,
+            offline_gateway_forget_days: default_offline_gateway_forget_days(),
         }
     }
 }

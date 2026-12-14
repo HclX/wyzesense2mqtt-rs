@@ -500,6 +500,50 @@ async fn run_daemon(
         }
     });
 
+    // Periodic sweep: automatically forget offline gateways & prune stale `heard` entries
+    // after `openwyzesense.offline_gateway_forget_days` (default 7 days; 0 = disabled).
+    let forget_days = config.openwyzesense.offline_gateway_forget_days;
+    if forget_days > 0 {
+        let max_age_secs = forget_days.saturating_mul(86_400);
+        let engines_prune = Arc::clone(&engines);
+        let sm_prune = Arc::clone(&sensor_manager);
+        let roaming_prune = roaming.clone();
+        let bcast_prune = broadcast_tx.clone();
+        tokio::spawn(async move {
+            // Wait 60s after startup so local/bridge gateways have a chance to reconnect first.
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            let mut interval = tokio::time::interval(Duration::from_secs(3600));
+            loop {
+                interval.tick().await;
+                let online: std::collections::HashSet<String> = {
+                    engines_prune.lock().await.keys().cloned().collect()
+                };
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs();
+                let forgotten = {
+                    let mut mgr = sm_prune.lock().unwrap();
+                    mgr.prune_stale_offline_gateways(&online, max_age_secs, now)
+                };
+                if !forgotten.is_empty() {
+                    info!(
+                        "Auto-forgot {} stale offline gateway(s) older than {}d: {:?}",
+                        forgotten.len(),
+                        forget_days,
+                        forgotten
+                    );
+                    if let Some(ref r) = roaming_prune {
+                        for mac in &forgotten {
+                            r.forget_gateway(mac);
+                        }
+                    }
+                    let _ = bcast_prune.send(());
+                }
+            }
+        });
+    }
+
     // Route B: Web REST Control Server (if enabled)
     if config.web.enabled {
         start_web_server(Arc::clone(&engines), Arc::clone(&sensor_manager), broadcast_tx.clone(), engine_tx.clone(), config.web.port, config.bridge.auth_token.clone(), dongle_status_tx.clone(), roaming.clone(), firmware.clone(), "config/dongles.yaml".to_string()).await?;

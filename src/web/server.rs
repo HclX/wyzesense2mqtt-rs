@@ -877,6 +877,9 @@ async fn forget_dongle(
         let mut manager = state.sensor_manager.lock().unwrap();
         manager.forget_gateway(&mac_up)
     };
+    if let Some(r) = &state.roaming {
+        r.forget_gateway(&mac_up);
+    }
     let name_removed = {
         let mut names = state.dongle_names.lock().unwrap();
         let had = names.dongles.remove(&mac_up).is_some();

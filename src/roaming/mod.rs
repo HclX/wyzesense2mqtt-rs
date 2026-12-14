@@ -254,6 +254,16 @@ impl Tracker {
         }
     }
 
+    /// Removes all cached link/copy entries for a forgotten gateway.
+    pub fn remove_gateway(&mut self, gateway: &str) {
+        for map in self.links.values_mut() {
+            map.remove(gateway);
+        }
+        for p in self.pending.values_mut() {
+            p.copies.remove(gateway);
+        }
+    }
+
     /// Marks any in-flight `OverheardSealed` pending entries for `sensor` as
     /// delivered by `owner` (since the owner's decrypted report uses a different
     /// `event_type`/sequence namespace than the raw `SL_FRAME` session counter).
@@ -1423,6 +1433,16 @@ impl Roaming {
             // keep their events coming meanwhile.
             info!("Gateway {} offline", gateway);
         }
+    }
+
+    /// Removes a forgotten offline gateway from roaming's in-memory gateway table,
+    /// owner map, and signal tracker.
+    pub fn forget_gateway(&self, gateway: &str) {
+        let mut st = self.state.lock().unwrap();
+        st.gateways.remove(gateway);
+        st.owners.retain(|_, owner| owner != gateway);
+        st.tracker.remove_gateway(gateway);
+        info!("Forgot offline gateway {} from roaming state", gateway);
     }
 
     /// Removes a deleted sensor from every gateway's cached table, the owner

@@ -956,6 +956,63 @@ impl SensorManager {
         Ok(removed || touched_sensors)
     }
 
+    /// Automatically forgets persisted offline gateways and prunes stale `heard`
+    /// entries for offline gateways older than `max_age_secs` (`0` = disabled).
+    /// Returns the list of forgotten gateway MACs.
+    pub fn prune_stale_offline_gateways(
+        &mut self,
+        online_macs: &std::collections::HashSet<String>,
+        max_age_secs: u64,
+        now: u64,
+    ) -> Vec<String> {
+        if max_age_secs == 0 {
+            return Vec::new();
+        }
+        let stale_gws: Vec<String> = self
+            .gateways
+            .iter()
+            .filter(|(mac, gw)| {
+                !online_macs.contains(*mac) && now.saturating_sub(gw.last_seen) >= max_age_secs
+            })
+            .map(|(mac, _)| mac.clone())
+            .collect();
+
+        let mut dirty = false;
+        for mac in &stale_gws {
+            if self.gateways.remove(mac).is_some() {
+                dirty = true;
+            }
+            self.roaming_owners.retain(|_, owner| owner != mac);
+        }
+
+        for sensor in self.sensors.values_mut() {
+            let before = sensor.heard.len();
+            sensor.heard.retain(|gw_mac, &mut (_, at)| {
+                if online_macs.contains(gw_mac) {
+                    return true;
+                }
+                if stale_gws.iter().any(|m| m == gw_mac) {
+                    return false;
+                }
+                now.saturating_sub(at) < max_age_secs
+            });
+            if sensor.heard.len() != before {
+                dirty = true;
+            }
+            if let Some(ref dm) = sensor.dongle_mac {
+                if stale_gws.iter().any(|m| m == dm) {
+                    sensor.dongle_mac = None;
+                    dirty = true;
+                }
+            }
+        }
+
+        if dirty {
+            let _ = self.save_state_to_disk();
+        }
+        stale_gws
+    }
+
     /// Load ALL sensors from state.yaml at startup. This is the single source of truth.
     /// Sensors are loaded with their persisted dongle_mac (if any).
     pub fn load_all_from_state(&mut self) -> Result<usize, Box<dyn std::error::Error>> {
@@ -2206,6 +2263,67 @@ mod tests {
             .unwrap();
         assert_eq!(norm_auto, None);
         assert_eq!(pct_auto, Some(65));
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn prune_stale_offline_gateways_cleans_gateways_and_heard() {
+        let dir = std::env::temp_dir().join(format!(
+            "w2m_prune_gw_{}_{}",
+            std::process::id(),
+            SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config_path = dir.join("sensors.yaml");
+        let state_path = dir.join("state.yaml");
+
+        let mut manager = SensorManager::new(
+            config_path.to_string_lossy().to_string(),
+            state_path.to_string_lossy().to_string(),
+        );
+        let now = 2_000_000_000u64;
+        let ttl = 7 * 86_400;
+
+        manager.upsert_gateway(PersistedGatewayState {
+            mac: "OLDGW001".into(),
+            transport: "bridge".into(),
+            version: None,
+            device_path: None,
+            remote_addr: Some("192.168.1.99".into()),
+            last_seen: now - ttl - 10,
+            ows_version: Some("0.2.18".into()),
+            roaming: true,
+        });
+        manager.upsert_gateway(PersistedGatewayState {
+            mac: "FRESH002".into(),
+            transport: "local".into(),
+            version: None,
+            device_path: Some("/dev/hidraw0".into()),
+            remote_addr: None,
+            last_seen: now - 3600,
+            ows_version: Some("0.2.23".into()),
+            roaming: true,
+        });
+
+        let mut s = WyzeSensor::new("77BD514D".into(), SensorType::ContactV1, "Door".into());
+        s.dongle_mac = Some("OLDGW001".into());
+        s.heard.insert("OLDGW001".into(), (-70, now - ttl - 10));
+        s.heard.insert("GHOST003".into(), (-85, now - ttl - 100));
+        s.heard.insert("FRESH002".into(), (-55, now - 60));
+        manager.sensors.insert("77BD514D".into(), s);
+
+        let online: std::collections::HashSet<String> = ["FRESH002".to_string()].into_iter().collect();
+        let forgotten = manager.prune_stale_offline_gateways(&online, ttl, now);
+        assert_eq!(forgotten, vec!["OLDGW001".to_string()]);
+        assert!(!manager.get_gateways().contains_key("OLDGW001"));
+        assert!(manager.get_gateways().contains_key("FRESH002"));
+
+        let sensor = &manager.get_sensors()["77BD514D"];
+        assert_eq!(sensor.dongle_mac, None);
+        assert!(!sensor.heard.contains_key("OLDGW001"));
+        assert!(!sensor.heard.contains_key("GHOST003"));
+        assert!(sensor.heard.contains_key("FRESH002"));
 
         let _ = std::fs::remove_dir_all(dir);
     }
