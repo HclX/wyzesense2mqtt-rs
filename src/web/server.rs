@@ -215,6 +215,9 @@ fn router(shared_state: Arc<WebState>) -> Router {
         .route("/api/firmware/dismiss", post(firmware_dismiss))
         .route("/api/firmware/restore", post(firmware_restore))
         .route("/api/firmware/relay", post(firmware_relay))
+        .route("/api/firmware/gateways/batch", post(firmware_gateways_batch))
+        .route("/api/firmware/gateways/batch/cancel", post(firmware_gateways_batch_cancel))
+        .route("/api/firmware/gateways/batch/dismiss", post(firmware_gateways_batch_dismiss))
         .route("/api/firmware/sensors", post(firmware_sensors))
         .route("/api/firmware/sensors/cancel", post(firmware_sensors_cancel))
         .route("/api/firmware/sensors/dismiss", post(firmware_sensors_dismiss))
@@ -1073,8 +1076,23 @@ struct FirmwareRequest {
 }
 
 #[derive(Deserialize)]
+struct GatewayBatchItemRequest {
+    kind: crate::firmware::GatewayBatchKind,
+    mac: String,
+    #[serde(default)]
+    plan_hash: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct GatewayBatchRequest {
+    items: Vec<GatewayBatchItemRequest>,
+    #[serde(default)]
+    password: Option<String>,
+}
+
+#[derive(Deserialize)]
 struct FirmwarePlanRequest {
-    /// `"dongle"`, `"relay"`, or `"sensors"`.
+    /// `"dongle"`, `"relay"`, `"gateways"`, or `"sensors"`.
     kind: String,
     #[serde(default)]
     mac: Option<String>,
@@ -1082,6 +1100,8 @@ struct FirmwarePlanRequest {
     macs: Vec<String>,
     #[serde(default)]
     gateway: Option<String>,
+    #[serde(default)]
+    items: Vec<GatewayBatchItemRequest>,
 }
 
 fn firmware_result(r: Result<crate::firmware::Job, String>) -> (StatusCode, Json<serde_json::Value>) {
@@ -1138,6 +1158,23 @@ async fn firmware_plan(
                 Ok(plan) => (StatusCode::OK, Json(json!({ "plans": [plan] }))),
                 Err(e) => (StatusCode::CONFLICT, Json(json!({ "error": e }))),
             }
+        }
+        "gateways" => {
+            if req.items.is_empty() {
+                return (StatusCode::BAD_REQUEST, Json(json!({ "error": "choose at least one gateway" })));
+            }
+            let mut plans = Vec::new();
+            for item in &req.items {
+                let res = match item.kind {
+                    crate::firmware::GatewayBatchKind::Dongle => f.plan_for_dongle(&item.mac).await,
+                    crate::firmware::GatewayBatchKind::Relay => f.plan_for_relay(&item.mac).await,
+                };
+                match res {
+                    Ok(p) => plans.push(p),
+                    Err(e) => return (StatusCode::CONFLICT, Json(json!({ "error": e }))),
+                }
+            }
+            (StatusCode::OK, Json(json!({ "plans": plans })))
         }
         "sensors" => {
             let mut macs = req.macs;
@@ -1206,6 +1243,39 @@ async fn firmware_relay(State(state): State<Arc<WebState>>, Json(req): Json<Firm
         ),
         None => firmware_unavailable(),
     }
+}
+
+// POST /api/firmware/gateways/batch {items: [{kind, mac, plan_hash?}], password?}: rolling gateway update
+async fn firmware_gateways_batch(
+    State(state): State<Arc<WebState>>,
+    Json(req): Json<GatewayBatchRequest>,
+) -> impl IntoResponse {
+    let Some(f) = &state.firmware else { return firmware_unavailable() };
+    let items = req
+        .items
+        .into_iter()
+        .map(|it| (it.kind, it.mac, it.plan_hash))
+        .collect();
+    match f.start_gateway_batch(items, req.password).await {
+        Ok(batch) => (StatusCode::OK, Json(json!({ "gateway_batch": batch }))),
+        Err(e) => (StatusCode::CONFLICT, Json(json!({ "error": e }))),
+    }
+}
+
+// POST /api/firmware/gateways/batch/cancel: cancel remaining queued gateways in the active rolling batch
+async fn firmware_gateways_batch_cancel(State(state): State<Arc<WebState>>) -> impl IntoResponse {
+    let Some(f) = &state.firmware else { return firmware_unavailable() };
+    match f.cancel_gateway_batch() {
+        Ok(batch) => (StatusCode::OK, Json(json!({ "gateway_batch": batch }))),
+        Err(e) => (StatusCode::CONFLICT, Json(json!({ "error": e }))),
+    }
+}
+
+// POST /api/firmware/gateways/batch/dismiss: dismiss a finished rolling gateway batch banner
+async fn firmware_gateways_batch_dismiss(State(state): State<Arc<WebState>>) -> impl IntoResponse {
+    let Some(f) = &state.firmware else { return firmware_unavailable() };
+    let dismissed = f.dismiss_gateway_batch();
+    (StatusCode::OK, Json(json!({ "dismissed": dismissed })))
 }
 
 #[derive(Deserialize)]
@@ -2132,7 +2202,10 @@ const HTML_CONTENT: &str = concat!(r##"
 
         // ===== OTA / firmware state =====
         function fwBusy() {
-            return !!(fwData.job && ["download","backup","review","flash","replug","restart"].includes(fwData.job.step));
+            return !!(
+                (fwData.job && ["download","backup","review","flash","replug","restart"].includes(fwData.job.step))
+                || fwData.gateway_batch?.active
+            );
         }
         function sensorPlan(mac) {
             return fwData.plans?.sensors?.[mac] || null;
@@ -3401,8 +3474,10 @@ const HTML_CONTENT: &str = concat!(r##"
             const actEl = document.getElementById("ota-confirm-actions");
             titleEl.textContent = kind === "sensors"
                 ? `⬆️ Confirm Sensor OTA (${plans.length} sensor${plans.length > 1 ? "s" : ""})`
-                : kind === "relay" ? "⬆️ Confirm Relay Firmware Update"
-                : "⬆️ Confirm USB Dongle Firmware Update";
+                : kind === "gateways"
+                    ? `⬆️ Confirm Rolling Gateway Update (${plans.length})`
+                    : kind === "relay" ? "⬆️ Confirm Relay Firmware Update"
+                    : "⬆️ Confirm USB Dongle Firmware Update";
 
             const hasBlockers = plans.some(p => (p.blockers || []).length > 0);
             const allWarnings = [...new Set(plans.flatMap(p => p.warnings || []))];
@@ -3452,6 +3527,10 @@ const HTML_CONTENT: &str = concat!(r##"
                 ? `<div class="rounded-xl border border-slate-800 bg-slate-900/50 px-3 py-2 text-[11px] text-slate-400">
                     After confirming, updates are persisted in the pending queue and start automatically on each sensor's next heartbeat/wake-up (~2.5 min transfer per sensor; short-press &lt; 1 s if you want it to start right away).
                 </div>`
+                : kind === "gateways"
+                    ? `<div class="rounded-xl border border-slate-800 bg-slate-900/50 px-3 py-2 text-[11px] text-slate-400">
+                        Gateways update <b>sequentially (one at a time)</b> so your RF network stays covered. Each gateway must finish and reconnect before the next starts; if any gateway fails, the remaining batch stops automatically.
+                    </div>${opts?.auth ? `<div><label class="block text-[10px] uppercase tracking-wide text-slate-500 mb-1">Relay admin password (optional, not stored)</label><input id="ota-confirm-relay-pw" type="password" placeholder="Leave blank to try bridge auth token" class="w-full bg-slate-950 border border-slate-800 text-sm rounded-xl px-3 py-2 focus:outline-none focus:border-teal-500"></div>` : ""}`
                 : kind === "relay"
                     ? `<div class="rounded-xl border border-slate-800 bg-slate-900/50 px-3 py-2 text-[11px] text-slate-400">
                         The relay uploads the image, reboots (~1 min), syncs its contact-board radio, and automatically rolls back if it cannot rejoin Wi-Fi.
@@ -3486,6 +3565,16 @@ const HTML_CONTENT: &str = concat!(r##"
                 const password = document.getElementById("ota-confirm-relay-pw")?.value || null;
                 ok = (await fwPost("relay", {dongle: plans[0].mac, password, plan_hash: plans[0].plan_hash})).ok;
                 if (ok) toast(`Relay update started on ${dongleName(plans[0].mac)}`, "ok");
+            } else if (kind === "gateways") {
+                fwDismissed = null;
+                const password = document.getElementById("ota-confirm-relay-pw")?.value || null;
+                const items = (opts.items || []).map((it, idx) => ({
+                    kind: it.kind,
+                    mac: it.mac,
+                    plan_hash: plans[idx]?.plan_hash || null,
+                }));
+                ok = (await fwPost("gateways/batch", {items, password})).ok;
+                if (ok) toast(`Started rolling update for ${items.length} gateways`, "ok");
             } else if (kind === "sensors") {
                 const expected_plans = {};
                 const sensors = plans.map(p => { expected_plans[p.mac] = p.plan_hash; return p.mac; });
@@ -3546,7 +3635,14 @@ const HTML_CONTENT: &str = concat!(r##"
                     html += `<div class="text-center py-8 text-xs text-slate-500">All identified devices are up to date (or already queued).</div>`;
                 }
                 if (dPlans.length || rPlans.length) {
-                    html += `<div class="space-y-2"><div class="text-[10px] uppercase tracking-wide text-slate-500">Gateways &amp; Relays</div>`
+                    const allGwItems = [
+                        ...dPlans.map(p => ({kind: "dongle", mac: p.mac})),
+                        ...rPlans.map(p => ({kind: "relay", mac: p.mac})),
+                    ];
+                    const anyRelayAuth = rPlans.some(p => !!fwData.dongles?.[p.mac]?.relay?.auth);
+                    const batchJson = JSON.stringify({items: allGwItems, auth: anyRelayAuth}).replace(/"/g, '&quot;');
+                    const busy = fwBusy();
+                    html += `<div class="space-y-2"><div class="flex items-center justify-between gap-2"><div class="text-[10px] uppercase tracking-wide text-slate-500">Gateways &amp; Relays (${allGwItems.length})</div>${allGwItems.length >= 2 ? `<button ${busy ? "disabled" : ""} onclick="openOtaConfirm('gateways', ${batchJson})" class="compact-btn h-7 px-2.5 bg-emerald-700 hover:bg-emerald-600 disabled:opacity-40 text-white text-xs font-semibold rounded-lg transition">⬆️ Update all (${allGwItems.length})</button>` : ""}</div>`
                         + dPlans.map(p => `<div class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-800 bg-slate-950/60 px-3 py-2.5 text-xs">
                             <div><span class="font-semibold text-slate-200">🔌 ${esc(dongleName(p.mac))}</span> <span class="font-mono text-slate-500">${esc(p.mac)}</span><div class="text-slate-400 mt-0.5">${esc(p.current_version || "stock")} → <span class="text-emerald-400 font-mono">${esc(p.target_version)}</span> · ${esc(p.rule_source)}</div></div>
                             <button onclick="openOtaConfirm('dongle',{mac:'${esc(p.mac)}'})" class="py-1.5 px-3 bg-emerald-700 hover:bg-emerald-600 text-white font-semibold rounded-lg">Update…</button>
@@ -3828,10 +3924,59 @@ const HTML_CONTENT: &str = concat!(r##"
             </div>`;
         }
 
+        async function fwCancelGatewayBatch() {
+            const {ok, data} = await fwPost("gateways/batch/cancel");
+            if (!ok) { toast(data?.error || "Cancel failed", "error"); return; }
+            toast("Remaining gateway updates cancelled (active gateway will finish safely)", "ok");
+        }
+        async function fwDismissGatewayBatch() {
+            await fwPost("gateways/batch/dismiss");
+        }
+        function fwGatewayBatchCard() {
+            const b = fwData.gateway_batch;
+            if (!b || !(b.items || []).length) return "";
+            const total = b.items.length;
+            const done = b.items.filter(i => i.status === "done").length;
+            const failed = b.items.filter(i => i.status === "failed").length;
+            const pill = (st) => {
+                if (st === "done") return `<span class="tag border border-emerald-900 bg-emerald-950/30 text-emerald-400">✓ done</span>`;
+                if (st === "running") return `<span class="tag border border-sky-800 bg-sky-950/40 text-sky-300">🔄 updating</span>`;
+                if (st === "settling") return `<span class="tag border border-teal-800 bg-teal-950/40 text-teal-300">⏳ reconnecting</span>`;
+                if (st === "failed") return `<span class="tag border border-rose-900 bg-rose-950/40 text-rose-300">✕ failed</span>`;
+                if (st === "skipped") return `<span class="tag border border-amber-900 bg-amber-950/30 text-amber-300">⏭ skipped</span>`;
+                if (st === "cancelled") return `<span class="tag border border-slate-700 bg-slate-800 text-slate-400">cancelled</span>`;
+                return `<span class="tag border border-slate-800 bg-slate-900 text-slate-400">queued</span>`;
+            };
+            const rows = b.items.map(it => `<div class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-800/80 bg-slate-950/50 px-3 py-1.5 text-xs">
+                <div class="min-w-0">
+                    <span class="font-semibold text-slate-200">${it.kind === "relay" ? "🌐" : "🔌"} ${esc(dongleName(it.mac))}</span>
+                    <span class="font-mono text-[11px] text-slate-500 ml-1">${esc(it.mac)}</span>
+                    ${it.message ? `<div class="text-[11px] text-slate-400 mt-0.5 break-words">${esc(it.message)}</div>` : ""}
+                </div>
+                ${pill(it.status)}
+            </div>`).join("");
+            const actionBtn = b.active
+                ? `<button onclick="fwCancelGatewayBatch()" class="compact-btn py-1.5 px-3 bg-rose-950/50 hover:bg-rose-900/60 text-rose-200 text-xs font-semibold rounded-lg border border-rose-800/70 transition">Cancel remaining</button>`
+                : `<button onclick="fwDismissGatewayBatch()" class="compact-btn py-1.5 px-3 bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold rounded-lg border border-slate-700 transition">Dismiss</button>`;
+            const heading = b.active
+                ? `🔄 Rolling gateway update (${done}/${total} done)`
+                : failed
+                    ? `⚠️ Rolling gateway update stopped (${done}/${total} done, ${failed} failed)`
+                    : `✅ Rolling gateway update finished (${done}/${total})`;
+            return `<div class="bg-slate-900 rounded-2xl border ${failed ? "border-rose-900/80" : "border-teal-900/80"} shadow-xl px-4 sm:px-5 py-3.5 mb-3">
+                <div class="flex items-center justify-between gap-2 mb-2.5">
+                    <div class="font-bold text-sm ${failed ? "text-rose-300" : "text-teal-300"}">${heading}</div>
+                    ${actionBtn}
+                </div>
+                <div class="space-y-1.5">${rows}</div>
+            </div>`;
+        }
+
         // ===== Firmware job cards =====
         function fwJobCard() {
+            const batchHtml = fwGatewayBatchCard();
             const j = fwData.job;
-            if (!j || j.id === fwDismissed || j.step === "cancelled") return "";
+            if (!j || j.id === fwDismissed || j.step === "cancelled") return batchHtml;
             const pct = j.total ? Math.floor(j.done * 100 / j.total) : null;
             const bar = pct === null ? "" : `<div class="w-full bg-slate-800 rounded-full h-2 mt-2"><div class="bg-emerald-500 h-2 rounded-full transition-all" style="width:${pct}%"></div></div>`;
             const what = j.kind === "restore" ? "Restoring stock firmware"
@@ -3862,7 +4007,7 @@ const HTML_CONTENT: &str = concat!(r##"
                     buttons = dismiss; break;
                 case "failed": body = `<span class="text-rose-400">Failed: ${esc(j.message)}</span>`; buttons = dismiss; break;
             }
-            return `<div class="bg-slate-900 rounded-2xl border border-emerald-900 shadow-xl px-5 py-4 mb-4">
+            return batchHtml + `<div class="bg-slate-900 rounded-2xl border border-emerald-900 shadow-xl px-5 py-4 mb-4">
                 <div class="font-bold text-sm text-emerald-400 break-words">🔧 ${what} · dongle ${esc(dongleName(j.dongle))}</div>
                 <div class="text-xs text-slate-400 mt-1 break-words">${body}</div>${bar}
                 ${buttons ? `<div class="flex flex-wrap gap-2 mt-3">${buttons}</div>` : ""}
