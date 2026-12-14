@@ -144,6 +144,48 @@ pub struct BackupMeta {
     pub dir: String,
 }
 
+/// Target kind inside a sequential rolling gateway update batch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GatewayBatchKind {
+    Dongle,
+    Relay,
+}
+
+/// Lifecycle state of one item in a rolling gateway update batch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GatewayBatchStatus {
+    Queued,
+    Running,
+    Settling,
+    Done,
+    Failed,
+    Skipped,
+    Cancelled,
+}
+
+/// One gateway/relay entry in a sequential rolling update batch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GatewayBatchItem {
+    pub kind: GatewayBatchKind,
+    pub mac: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_hash: Option<String>,
+    pub status: GatewayBatchStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+/// Snapshot of the active or most recent sequential rolling gateway update batch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GatewayBatch {
+    pub id: u64,
+    pub active: bool,
+    pub cancel_requested: bool,
+    pub items: Vec<GatewayBatchItem>,
+}
+
 /// One persisted OTA audit log record (`state/ota_history.json`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OtaHistoryEntry {
@@ -209,6 +251,8 @@ pub struct Firmware {
     next_id: Mutex<u64>,
     /// The current (or last) sensor update summary (for dashboard & tests).
     sensor_job: Arc<Mutex<Option<SensorJob>>>,
+    /// Active or most recent sequential rolling gateway/relay batch update.
+    gateway_batch: Arc<Mutex<Option<GatewayBatch>>>,
     /// Set to stop all running sensor updates.
     sensor_cancel: Arc<tokio::sync::Notify>,
     /// Persistent per-sensor runtime configuration shadows (`state/sensor_configs.yaml`).
@@ -322,6 +366,7 @@ impl Firmware {
             release: Mutex::new(None),
             next_id: Mutex::new(max_id + 1),
             sensor_job: Arc::new(Mutex::new(None)),
+            gateway_batch: Arc::new(Mutex::new(None)),
             sensor_cancel: Arc::new(tokio::sync::Notify::new()),
             sensor_configs_path,
             sensor_configs: Arc::new(Mutex::new(sensor_configs)),
@@ -1103,6 +1148,7 @@ impl Firmware {
                 "pending_downlinks": downlink_queue.len(),
             },
             "job": self.job(),
+            "gateway_batch": self.gateway_batch(),
             "sensor_job": self.sensor_job(),
             "sensor_queue": queue,
             "downlink_queue": downlink_queue,
@@ -1339,6 +1385,281 @@ impl Firmware {
         self.release.lock().unwrap().take();
         let _ = self.broadcast_tx.send(());
         Ok(())
+    }
+
+    /// Returns the active or most recent sequential rolling gateway batch.
+    pub fn gateway_batch(&self) -> Option<GatewayBatch> {
+        self.gateway_batch.lock().unwrap().clone()
+    }
+
+    /// Requests cancellation of any remaining queued gateways in the active rolling batch.
+    /// The gateway currently being flashed is allowed to finish safely rather than interrupting
+    /// mid-flash.
+    pub fn cancel_gateway_batch(&self) -> Result<GatewayBatch, String> {
+        let updated = {
+            let mut slot = self.gateway_batch.lock().unwrap();
+            let batch = slot
+                .as_mut()
+                .filter(|b| b.active)
+                .ok_or("no rolling gateway update batch is running")?;
+            batch.cancel_requested = true;
+            for item in &mut batch.items {
+                if item.status == GatewayBatchStatus::Queued {
+                    item.status = GatewayBatchStatus::Cancelled;
+                    item.message = Some("Cancelled before starting".into());
+                }
+            }
+            batch.clone()
+        };
+        let _ = self.broadcast_tx.send(());
+        Ok(updated)
+    }
+
+    /// Dismisses a finished rolling gateway batch banner from the dashboard.
+    pub fn dismiss_gateway_batch(&self) -> bool {
+        let mut slot = self.gateway_batch.lock().unwrap();
+        if slot.as_ref().is_some_and(|b| !b.active) {
+            *slot = None;
+            drop(slot);
+            let _ = self.broadcast_tx.send(());
+            return true;
+        }
+        false
+    }
+
+    fn update_batch(&self, f: impl FnOnce(&mut GatewayBatch)) {
+        let mut slot = self.gateway_batch.lock().unwrap();
+        if let Some(b) = slot.as_mut() {
+            f(b);
+        }
+        drop(slot);
+        let _ = self.broadcast_tx.send(());
+    }
+
+    /// Starts a sequential rolling firmware update across one or more gateways/relays.
+    ///
+    /// Gateways are updated strictly one at a time; after each gateway finishes flashing,
+    /// the worker waits for it to reconnect online before starting the next gateway.
+    /// If any gateway fails (or fails to reconnect), remaining queued items are marked
+    /// `Skipped` so a bad image cannot take down every gateway at once.
+    pub async fn start_gateway_batch(
+        self: &Arc<Self>,
+        req_items: Vec<(GatewayBatchKind, String, Option<String>)>,
+        password: Option<String>,
+    ) -> Result<GatewayBatch, String> {
+        if req_items.is_empty() {
+            return Err("no gateways specified for rolling update".into());
+        }
+        if self.job().is_some_and(|j| j.step.active()) {
+            return Err("a firmware job is already running".into());
+        }
+        if self.gateway_batch().is_some_and(|b| b.active) {
+            return Err("a rolling gateway update batch is already running".into());
+        }
+
+        // Deduplicate (kind, MAC) preserving caller order and pre-validate plans.
+        let mut seen = std::collections::HashSet::new();
+        let mut items: Vec<GatewayBatchItem> = Vec::new();
+        for (kind, raw_mac, expected_hash) in req_items {
+            let mac = raw_mac.trim().to_ascii_uppercase();
+            if mac.is_empty() || !seen.insert((kind, mac.clone())) {
+                continue;
+            }
+            let plan = match kind {
+                GatewayBatchKind::Dongle => self.plan_for_dongle(&mac).await?,
+                GatewayBatchKind::Relay => self.plan_for_relay(&mac).await?,
+            };
+            if let Some(ref want) = expected_hash {
+                if plan.plan_hash != *want {
+                    return Err(format!(
+                        "plan changed for {} before confirmation; refresh and review again",
+                        mac
+                    ));
+                }
+            }
+            if !plan.blockers.is_empty() {
+                return Err(format!("{}: {}", mac, plan.blockers.join("; ")));
+            }
+            items.push(GatewayBatchItem {
+                kind,
+                mac,
+                plan_hash: Some(plan.plan_hash),
+                status: GatewayBatchStatus::Queued,
+                message: None,
+            });
+        }
+        if items.is_empty() {
+            return Err("no valid gateways specified for rolling update".into());
+        }
+
+        let batch = GatewayBatch {
+            id: self.alloc_id(),
+            active: true,
+            cancel_requested: false,
+            items: items.clone(),
+        };
+        *self.gateway_batch.lock().unwrap() = Some(batch.clone());
+        let _ = self.broadcast_tx.send(());
+
+        let me = Arc::clone(self);
+        tokio::spawn(async move {
+            for idx in 0..items.len() {
+                let cancelled = me
+                    .gateway_batch()
+                    .map_or(true, |b| b.cancel_requested);
+                if cancelled {
+                    me.update_batch(|b| {
+                        for it in &mut b.items[idx..] {
+                            if it.status == GatewayBatchStatus::Queued {
+                                it.status = GatewayBatchStatus::Cancelled;
+                                it.message = Some("Cancelled before starting".into());
+                            }
+                        }
+                    });
+                    break;
+                }
+
+                let item = items[idx].clone();
+                me.update_batch(|b| {
+                    if let Some(it) = b.items.get_mut(idx) {
+                        it.status = GatewayBatchStatus::Running;
+                        it.message = None;
+                    }
+                });
+
+                let started = match item.kind {
+                    GatewayBatchKind::Dongle => {
+                        me.start_install_confirmed(&item.mac, item.plan_hash.as_deref()).await
+                    }
+                    GatewayBatchKind::Relay => {
+                        me.start_relay_update_confirmed(
+                            &item.mac,
+                            password.clone(),
+                            item.plan_hash.as_deref(),
+                        )
+                        .await
+                    }
+                };
+
+                let job_id = match started {
+                    Ok(j) => j.id,
+                    Err(e) => {
+                        me.update_batch(|b| {
+                            if let Some(it) = b.items.get_mut(idx) {
+                                it.status = GatewayBatchStatus::Failed;
+                                it.message = Some(e);
+                            }
+                            for rest in &mut b.items[idx + 1..] {
+                                if rest.status == GatewayBatchStatus::Queued {
+                                    rest.status = GatewayBatchStatus::Skipped;
+                                    rest.message = Some("Stopped after previous gateway failure".into());
+                                }
+                            }
+                        });
+                        break;
+                    }
+                };
+
+                // Wait for the single gateway job to reach a terminal state.
+                let final_job = loop {
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    if let Some(j) = me.job() {
+                        if j.id == job_id && !j.step.active() {
+                            break j;
+                        }
+                    } else {
+                        break Job {
+                            id: job_id,
+                            kind: JobKind::Install,
+                            dongle: item.mac.clone(),
+                            device_path: String::new(),
+                            step: Step::Failed,
+                            phase: None,
+                            done: 0,
+                            total: 0,
+                            message: Some("job state disappeared".into()),
+                            current: None,
+                            target: None,
+                            rule_source: None,
+                            backup: None,
+                            carried: None,
+                            dropped: Vec::new(),
+                        };
+                    }
+                };
+
+                if final_job.step != Step::Done {
+                    let is_cancelled = final_job.step == Step::Cancelled;
+                    me.update_batch(|b| {
+                        if let Some(it) = b.items.get_mut(idx) {
+                            it.status = if is_cancelled {
+                                GatewayBatchStatus::Cancelled
+                            } else {
+                                GatewayBatchStatus::Failed
+                            };
+                            it.message = final_job.message.clone();
+                        }
+                        for rest in &mut b.items[idx + 1..] {
+                            if rest.status == GatewayBatchStatus::Queued {
+                                rest.status = GatewayBatchStatus::Skipped;
+                                rest.message = Some("Stopped after previous gateway failure".into());
+                            }
+                        }
+                    });
+                    break;
+                }
+
+                // If more gateways remain, wait for this gateway to reconnect online so we never
+                // take two gateways offline at the same time.
+                if idx + 1 < items.len() {
+                    me.update_batch(|b| {
+                        if let Some(it) = b.items.get_mut(idx) {
+                            it.status = GatewayBatchStatus::Settling;
+                            it.message = Some("Waiting for gateway to reconnect…".into());
+                        }
+                    });
+                    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+                    let mut reconnected = false;
+                    while tokio::time::Instant::now() < deadline {
+                        if me.engines.lock().await.contains_key(&item.mac) {
+                            reconnected = true;
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(500)).await;
+                    }
+                    if !reconnected {
+                        me.update_batch(|b| {
+                            if let Some(it) = b.items.get_mut(idx) {
+                                it.status = GatewayBatchStatus::Failed;
+                                it.message = Some("Gateway did not reconnect within 30s".into());
+                            }
+                            for rest in &mut b.items[idx + 1..] {
+                                if rest.status == GatewayBatchStatus::Queued {
+                                    rest.status = GatewayBatchStatus::Skipped;
+                                    rest.message = Some("Stopped after previous gateway failed to reconnect".into());
+                                }
+                            }
+                        });
+                        break;
+                    }
+                    // Brief settle pause so roaming network key re-push completes.
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                }
+
+                me.update_batch(|b| {
+                    if let Some(it) = b.items.get_mut(idx) {
+                        it.status = GatewayBatchStatus::Done;
+                        it.message = None;
+                    }
+                });
+            }
+
+            me.update_batch(|b| {
+                b.active = false;
+            });
+        });
+
+        Ok(batch)
     }
 
     /// Restore stock firmware from the newest stock backup of this dongle.
@@ -1605,4 +1926,79 @@ fn explain(e: &ows_host::Error, step: &str) -> String {
             .to_string();
     }
     format!("{}: {}", step, text)
+}
+
+#[cfg(test)]
+mod batch_tests {
+    use super::*;
+
+    fn test_firmware(dir: &Path) -> Arc<Firmware> {
+        let sensor_manager = Arc::new(Mutex::new(crate::protocol::sensor::SensorManager::new(
+            dir.join("sensors.yaml").to_string_lossy().to_string(),
+            dir.join("state.yaml").to_string_lossy().to_string(),
+        )));
+        let (event_tx, _event_rx) = tokio::sync::mpsc::channel(8);
+        let (status_tx, _status_rx) = tokio::sync::mpsc::channel(8);
+        let (broadcast_tx, _) = tokio::sync::broadcast::channel(8);
+        let engines: EnginesMap = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+        let local = LocalDongles::new(
+            engines.clone(),
+            sensor_manager,
+            event_tx,
+            status_tx,
+            broadcast_tx.clone(),
+        );
+        Firmware::new(local, engines, None, broadcast_tx, dir, None)
+    }
+
+    #[tokio::test]
+    async fn gateway_batch_cancel_and_dismiss_lifecycle() {
+        let dir = std::env::temp_dir().join(format!(
+            "w2m_gw_batch_{}_{}",
+            std::process::id(),
+            unix_now()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fw = test_firmware(&dir);
+
+        // Empty batch rejected.
+        assert!(fw.start_gateway_batch(vec![], None).await.is_err());
+
+        // Seed an active batch with 1 running + 2 queued items.
+        *fw.gateway_batch.lock().unwrap() = Some(GatewayBatch {
+            id: 42,
+            active: true,
+            cancel_requested: false,
+            items: vec![
+                GatewayBatchItem {
+                    kind: GatewayBatchKind::Dongle,
+                    mac: "77A85A36".into(),
+                    plan_hash: None,
+                    status: GatewayBatchStatus::Running,
+                    message: None,
+                },
+                GatewayBatchItem {
+                    kind: GatewayBatchKind::Relay,
+                    mac: "77A9B885".into(),
+                    plan_hash: None,
+                    status: GatewayBatchStatus::Queued,
+                    message: None,
+                },
+            ],
+        });
+
+        // Cancelling marks queued items cancelled while letting the running gateway finish.
+        let cancelled = fw.cancel_gateway_batch().unwrap();
+        assert!(cancelled.cancel_requested);
+        assert_eq!(cancelled.items[0].status, GatewayBatchStatus::Running);
+        assert_eq!(cancelled.items[1].status, GatewayBatchStatus::Cancelled);
+
+        // Cannot dismiss while active; can dismiss once inactive.
+        assert!(!fw.dismiss_gateway_batch());
+        fw.update_batch(|b| b.active = false);
+        assert!(fw.dismiss_gateway_batch());
+        assert!(fw.gateway_batch().is_none());
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }
