@@ -2880,6 +2880,15 @@ const HTML_CONTENT: &str = concat!(r##"
             });
         }
 
+        async function fwDismissGatewayUpdate(jobId) {
+            if (jobId != null) {
+                fwDismissed = jobId;
+                await fwPost("dismiss", {id: jobId});
+            }
+            if (fwData.gateway_batch && !fwData.gateway_batch.active) {
+                await fwPost("gateways/batch/dismiss");
+            }
+        }
         function gatewayBatchItemFor(mac) {
             const items = fwData.gateway_batch?.items || [];
             // Prefer an active/failed item if both dongle and relay exist for the same MAC.
@@ -2956,14 +2965,18 @@ const HTML_CONTENT: &str = concat!(r##"
                     case "replug": msg = `⚠️ <b>Action needed</b>: unplug the USB dongle and plug it back in to finish.`; break;
                     case "done":
                         msg = `✓ Firmware update complete${targetTxt}.`;
-                        actions = `<button onclick="fwDismissJob(${activeJob.id})" class="compact-btn h-7 px-2.5 bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold rounded-lg border border-slate-700">Dismiss</button>`;
+                        actions = `<button onclick="fwDismissGatewayUpdate(${activeJob.id})" class="compact-btn h-7 px-2.5 bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold rounded-lg border border-slate-700">Dismiss</button>`;
                         break;
                     case "failed":
                         msg = `⚠️ <b>Update failed</b>: ${esc(activeJob.message || "unknown error")}`;
-                        actions = `<button onclick="fwDismissJob(${activeJob.id})" class="compact-btn h-7 px-2.5 bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold rounded-lg border border-slate-700">Dismiss</button>`;
+                        actions = `<button onclick="fwDismissGatewayUpdate(${activeJob.id})" class="compact-btn h-7 px-2.5 bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold rounded-lg border border-slate-700">Dismiss</button>`;
                         break;
                 }
             } else if (bi) {
+                const canDismissBatch = !fwData.gateway_batch?.active;
+                const dismissBatchBtn = canDismissBatch
+                    ? `<button onclick="fwDismissGatewayUpdate(null)" class="compact-btn h-7 px-2.5 bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold rounded-lg border border-slate-700">Dismiss</button>`
+                    : "";
                 if (bi.status === "queued") {
                     msg = `⏳ Queued for rolling update (${bi.kind === "relay" ? "Relay" : "Gateway"})`;
                     if (fwData.gateway_batch?.active) {
@@ -2975,12 +2988,16 @@ const HTML_CONTENT: &str = concat!(r##"
                     msg = `⏳ ${esc(bi.message || "Waiting for gateway to reconnect…")}`;
                 } else if (bi.status === "done") {
                     msg = `✓ Rolling update complete.`;
+                    actions = dismissBatchBtn;
                 } else if (bi.status === "failed") {
                     msg = `⚠️ <b>Update failed</b>: ${esc(bi.message || "unknown error")}`;
+                    actions = dismissBatchBtn;
                 } else if (bi.status === "skipped") {
                     msg = `⏭ Skipped: ${esc(bi.message || "previous gateway failed")}`;
+                    actions = dismissBatchBtn;
                 } else if (bi.status === "cancelled") {
                     msg = `Cancelled before starting.`;
+                    actions = dismissBatchBtn;
                 }
             }
             if (!msg) return "";
