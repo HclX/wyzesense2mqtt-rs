@@ -394,10 +394,21 @@ async fn test_dongle_disconnect_cleanup() {
     let disconnected = harness.await_dongle_disconnect("DONGLE_A", 3000).await;
     assert!(disconnected, "DONGLE_A should have disconnected");
 
-    // Verify: only DONGLE_B remains
+    // Verify: DONGLE_B stays online, DONGLE_A stays visible as offline until forgotten
     let body = harness.get_dongles().await;
     let dongles = body["dongles"].as_array().unwrap();
-    assert_eq!(dongles.len(), 1, "Only 1 dongle should remain");
+    let online: Vec<_> = dongles.iter().filter(|d| d["online"] == true).collect();
+    assert_eq!(online.len(), 1, "Only 1 dongle should remain online");
+    assert_eq!(online[0]["mac"], "DONGLE_B");
+    let offline_a = dongles.iter().find(|d| d["mac"] == "DONGLE_A").expect("DONGLE_A should remain persisted as offline");
+    assert_eq!(offline_a["online"], false);
+
+    // Forgetting offline DONGLE_A via DELETE /api/dongles/:mac removes it from the list
+    let resp = harness.client.delete(format!("{}/api/dongles/DONGLE_A", harness.base_url)).send().await.unwrap();
+    assert_eq!(resp.status(), 200);
+    let body = harness.get_dongles().await;
+    let dongles = body["dongles"].as_array().unwrap();
+    assert_eq!(dongles.len(), 1, "Only 1 dongle should remain after forgetting DONGLE_A");
     assert_eq!(dongles[0]["mac"], "DONGLE_B");
 
     // Verify SENSORA1 is no longer associated with DONGLE_A
@@ -707,12 +718,15 @@ async fn test_three_dongle_lifecycle() {
     let ok = harness.await_dongle_disconnect("DONGLE_B", 3000).await;
     assert!(ok, "DONGLE_B should disconnect");
 
-    // Verify: 2 dongles remain
+    // Verify: 2 dongles remain online while DONGLE_B is marked offline
     let body = harness.get_dongles().await;
     let dongles = body["dongles"].as_array().unwrap();
-    assert_eq!(dongles.len(), 2, "Should have 2 dongles after disconnect");
-    assert!(dongles.iter().all(|d| d["mac"] != "DONGLE_B"),
-        "DONGLE_B should be gone");
+    let online: Vec<_> = dongles.iter().filter(|d| d["online"] == true).collect();
+    assert_eq!(online.len(), 2, "Should have 2 online dongles after disconnect");
+    assert!(online.iter().all(|d| d["mac"] != "DONGLE_B"),
+        "DONGLE_B should not be online");
+    let offline_b = dongles.iter().find(|d| d["mac"] == "DONGLE_B").expect("DONGLE_B should stay listed as offline");
+    assert_eq!(offline_b["online"], false);
 
     // Re-pair SENSORB1 (from dead DONGLE_B) onto DONGLE_A via scan + verify + assign
     let resp = harness.set_scan("DONGLE_A", true).await;
