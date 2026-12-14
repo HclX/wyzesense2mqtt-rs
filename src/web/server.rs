@@ -193,6 +193,7 @@ fn router(shared_state: Arc<WebState>) -> Router {
         .route("/api/sensors/:mac", delete(unpair_sensor))
         .route("/api/sensors/:mac/rename", post(rename_sensor))
         .route("/api/sensors/:mac/battery-chemistry", post(set_sensor_battery_chemistry))
+        .route("/api/dongles/:mac", delete(forget_dongle))
         .route("/api/dongles/:mac/rename", post(rename_dongle))
         .route("/api/scan", get(get_scan_status).post(toggle_scan))
         .route("/api/verify", post(verify_scanned_sensor))
@@ -534,11 +535,38 @@ async fn list_dongles(
         .keys()
         .map(|mac| (mac.clone(), state.roaming.as_ref().and_then(|r| r.gateway_json(mac))))
         .collect();
-    let manager = state.sensor_manager.lock().unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let mut manager = state.sensor_manager.lock().unwrap();
     let names = state.dongle_names.lock().unwrap();
 
+    // Persist connected gateways so they remain visible (with online=false) during OTA reboots or outages.
+    for (mac, engine) in engines.iter() {
+        let ows_entry = ows.get(mac).and_then(|o| o.as_ref());
+        manager.upsert_gateway(crate::config::state::PersistedGatewayState {
+            mac: mac.clone(),
+            transport: engine.transport_label.clone(),
+            version: engine.dongle_version().map(|s| s.to_string()),
+            device_path: engine.device_path.clone(),
+            remote_addr: engine.remote_addr.clone(),
+            last_seen: now,
+            ows_version: ows_entry
+                .and_then(|o| o.get("version"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string()),
+            roaming: ows_entry
+                .and_then(|o| o.get("roaming"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+        });
+    }
+
     // Group sensors by dongle_mac from the single source of truth (SensorManager)
+    let mut listed_macs: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut dongles: Vec<serde_json::Value> = engines.iter().map(|(mac, engine)| {
+        listed_macs.insert(mac.clone());
         let sensors: Vec<serde_json::Value> = manager.get_sensors().values()
             .filter(|s| s.dongle_mac.as_deref() == Some(mac.as_str()))
             .map(|s| with_conflict(sensor_info_to_json(s)))
@@ -553,21 +581,55 @@ async fn list_dongles(
             "transport": engine.transport_label,
             "device_path": engine.device_path,
             "remote_addr": engine.remote_addr,
+            "online": true,
+            "last_seen": now,
             "sensors": sensors,
             "sensor_count": sensor_count,
             // OpenWyzeSense firmware details, null for a stock dongle
             "openwyzesense": ows.get(mac).cloned().flatten(),
         })
     }).collect();
+
+    // Include persisted offline gateways (e.g. currently rebooting for OTA or disconnected).
+    for (mac, gw) in manager.get_gateways().iter() {
+        if engines.contains_key(mac) {
+            continue;
+        }
+        listed_macs.insert(mac.clone());
+        let sensors: Vec<serde_json::Value> = manager.get_sensors().values()
+            .filter(|s| s.dongle_mac.as_deref() == Some(mac.as_str()))
+            .map(|s| with_conflict(sensor_info_to_json(s)))
+            .collect();
+        let sensor_count = sensors.len();
+        let ows_offline = gw.ows_version.as_ref().map(|v| serde_json::json!({
+            "version": v,
+            "roaming": gw.roaming,
+        }));
+        dongles.push(serde_json::json!({
+            "mac": mac,
+            "name": names.name_of(mac),
+            "version": gw.version,
+            "scanning": false,
+            "transport": gw.transport,
+            "device_path": gw.device_path,
+            "remote_addr": gw.remote_addr,
+            "online": false,
+            "last_seen": gw.last_seen,
+            "sensors": sensors,
+            "sensor_count": sensor_count,
+            "openwyzesense": ows_offline,
+        }));
+    }
+
     dongles.sort_by_key(|d| {
         let mac = d["mac"].as_str().unwrap_or("");
         let label = d["name"].as_str().filter(|s| !s.is_empty()).unwrap_or(mac);
         (label.to_ascii_lowercase(), mac.to_string())
     });
 
-    // Unassociated or offline-gateway sensors: dongle_mac is None or points to a gateway not in `engines`
+    // Unassociated sensors: dongle_mac is None or points to a gateway not in `dongles`
     let unassociated: Vec<serde_json::Value> = manager.get_sensors().values()
-        .filter(|s| s.dongle_mac.as_deref().is_none_or(|m| !engines.contains_key(m)))
+        .filter(|s| s.dongle_mac.as_deref().is_none_or(|m| !listed_macs.contains(m)))
         .map(|s| with_conflict(sensor_info_to_json(s)))
         .collect();
 
@@ -792,6 +854,52 @@ async fn set_sensor_battery_chemistry(
                 .into_response()
         }
         Err(e) => (StatusCode::NOT_FOUND, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+// --- DELETE /api/dongles/:mac ---
+async fn forget_dongle(
+    Path(mac): Path<String>,
+    State(state): State<Arc<WebState>>,
+) -> impl IntoResponse {
+    let mac_up = mac.trim().to_ascii_uppercase();
+    {
+        let engines = state.engines.lock().await;
+        if engines.contains_key(&mac_up) {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({ "error": format!("Gateway {} is currently online; disconnect it before forgetting", mac_up) })),
+            )
+                .into_response();
+        }
+    }
+    let removed = {
+        let mut manager = state.sensor_manager.lock().unwrap();
+        manager.forget_gateway(&mac_up)
+    };
+    let name_removed = {
+        let mut names = state.dongle_names.lock().unwrap();
+        let had = names.dongles.remove(&mac_up).is_some();
+        if had {
+            let _ = names.save_to_yaml_atomic(&state.dongle_config_path);
+        }
+        had
+    };
+    match removed {
+        Ok(was_known) if was_known || name_removed => {
+            let _ = state.broadcast_tx.send(());
+            (StatusCode::OK, Json(json!({ "success": true, "mac": mac_up }))).into_response()
+        }
+        Ok(_) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("Offline gateway {} not found", mac_up) })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("Could not forget gateway: {}", e) })),
+        )
+            .into_response(),
     }
 }
 
@@ -2710,6 +2818,11 @@ const HTML_CONTENT: &str = concat!(r##"
             const o = d.openwyzesense;
             const conn = d.transport === "bridge" ? (d.remote_addr || "—") : (d.device_path || "—");
             const emac = esc(d.mac);
+            const offline = d.online === false;
+            const updating = gatewayIsUpdating(d.mac);
+            const forgetBtn = offline && !updating
+                ? `<button onclick="forgetDongle('${emac}')" class="shrink-0 inline-flex items-center gap-1.5 py-1.5 px-3 bg-rose-950/40 hover:bg-rose-900/60 text-rose-300 text-xs font-semibold rounded-lg border border-rose-900/50 transition">🗑️ Forget</button>`
+                : "";
             return `<div class="border-t border-slate-800/50 bg-slate-950/40 px-3 sm:px-5 py-3 sm:py-4">
                 <div class="flex items-center justify-between gap-2 mb-3">
                     <div class="hidden sm:block min-w-0">
@@ -2718,11 +2831,13 @@ const HTML_CONTENT: &str = concat!(r##"
                         <div class="font-mono text-[11px] text-teal-500/80">${emac}</div>
                     </div>
                     <div class="flex items-center gap-2 w-full sm:w-auto">
-                        <button data-pair-btn="${emac}" onclick="toggleScan('${emac}')" class="sm:hidden flex-1 py-1.5 px-3 ${scanState[d.mac]?.active ? 'bg-rose-700 hover:bg-rose-600' : 'bg-teal-600 hover:bg-teal-500'} text-white text-xs font-semibold rounded-lg transition">${scanState[d.mac]?.active ? '⏹ Stop scan' : '📡 Pair sensor'}</button>
+                        <button data-pair-btn="${emac}" ${offline ? 'disabled' : ''} onclick="toggleScan('${emac}')" class="sm:hidden flex-1 py-1.5 px-3 disabled:opacity-40 disabled:cursor-not-allowed ${scanState[d.mac]?.active ? 'bg-rose-700 hover:bg-rose-600' : 'bg-teal-600 hover:bg-teal-500'} text-white text-xs font-semibold rounded-lg transition">${scanState[d.mac]?.active ? '⏹ Stop scan' : '📡 Pair sensor'}</button>
                         <button onclick="openDongleRename('${emac}')" class="shrink-0 inline-flex items-center gap-1.5 py-1.5 px-3 bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold rounded-lg border border-slate-700 transition">✏️ Rename</button>
+                        ${forgetBtn}
                     </div>
                 </div>
                 <div class="grid grid-cols-2 sm:grid-cols-4 gap-x-4 gap-y-3">
+                    ${detailCell("Status", updating ? `<span class="text-sky-400 font-bold text-xs">● Updating</span>` : (offline ? `<span class="text-rose-400 font-bold text-xs">● Offline</span>` : `<span class="text-emerald-400 font-bold text-xs">● Online</span>`), d.last_seen ? relSeen(d.last_seen) : null)}
                     ${detailCell("Transport", d.transport === "bridge" ? "🌐 Bridge" : "🔌 Local")}
                     ${detailCell("Connection", `<span class="font-mono break-all">${esc(conn)}</span>`)}
                     ${detailCell("Firmware", esc(d.version || "Unknown"))}
@@ -2730,10 +2845,9 @@ const HTML_CONTENT: &str = concat!(r##"
                     ${detailCell("Network", `<span class="font-mono text-[11px] break-all">${esc(o?.network || "—")}</span>`)}
                     ${detailCell("Roaming", o ? (o.roaming ? "On" : "Off") : "Not supported")}
                     ${detailCell("Flags", o ? `<span class="font-mono text-[11px]">${esc(o.flags_supported || "—")} / ${esc(o.flags_enabled || "—")}</span>` : "—", o ? "supported / enabled" : null)}
-                    ${detailCell("Build ID", `<span class="font-mono text-[11px] break-all">${esc(o?.build?.id || "—")}</span>`)}
                 </div>
-                ${dongleFirmware(d)}
-                ${dongleActions(d)}
+                ${offline ? "" : dongleFirmware(d)}
+                ${offline ? "" : dongleActions(d)}
             </div>`;
         }
 
@@ -2896,6 +3010,14 @@ const HTML_CONTENT: &str = concat!(r##"
                 || items.find(i => i.mac === mac)
                 || null;
         }
+        function gatewayIsUpdating(mac) {
+            const j = fwData.job;
+            if (j && j.dongle === mac && j.id !== fwDismissed && ["download", "backup", "review", "flash", "restart", "replug"].includes(j.step)) {
+                return true;
+            }
+            const bi = gatewayBatchItemFor(mac);
+            return !!(bi && ["running", "settling"].includes(bi.status));
+        }
         function gatewayNeedsInput(mac) {
             const j = fwData.job;
             if (j && j.dongle === mac && j.id !== fwDismissed && ["review", "replug", "failed"].includes(j.step)) {
@@ -3014,19 +3136,22 @@ const HTML_CONTENT: &str = concat!(r##"
             const n = (d.sensors || []).length;
             const open = openDongles.has(d.mac);
             const emac = esc(d.mac);
-            const dot = `<span class="w-2.5 h-2.5 rounded-full shrink-0 ${d.scanning ? 'bg-amber-400 animate-pulse' : 'bg-teal-400'}"></span>`;
+            const isUpdating = gatewayIsUpdating(d.mac);
+            const isOfflineGw = d.online === false && !isUpdating;
+            const dot = `<span class="w-2.5 h-2.5 rounded-full shrink-0 ${isUpdating ? 'bg-sky-400 animate-pulse' : isOfflineGw ? 'bg-rose-500' : d.scanning ? 'bg-amber-400 animate-pulse' : 'bg-teal-400'}"></span>`;
             const tr = d.transport === "bridge"
                 ? `<span class="tag border border-violet-900 bg-violet-950/20 text-violet-400">🌐 Bridge</span><span class="text-xs text-slate-500 font-mono ml-1">${esc(d.remote_addr || "?")}</span>`
                 : `<span class="tag border border-teal-900 bg-teal-950/20 text-teal-400">🔌 Local</span><span class="text-xs text-slate-500 font-mono ml-1">${esc(d.device_path || "?")}</span>`;
             const mobileSummary = [
-                d.openwyzesense ? `OWS ${esc(d.openwyzesense.version || "")}`.trim() : "Stock",
+                isOfflineGw ? `Offline${d.last_seen ? ` · ${relSeen(d.last_seen)}` : ""}` : (d.openwyzesense ? `OWS ${esc(d.openwyzesense.version || "")}`.trim() : "Stock"),
                 `${n} sensor${n !== 1 ? 's' : ''}`,
                 d.transport === "bridge" ? "Bridge" : "USB",
-                d.openwyzesense?.net_key_loaded ? "🔒" : (d.openwyzesense && roamingData.status?.security?.state === 'active' ? "⚠️ No key" : ""),
+                !isOfflineGw && d.openwyzesense?.net_key_loaded ? "🔒" : (!isOfflineGw && d.openwyzesense && roamingData.status?.security?.state === 'active' ? "⚠️ No key" : ""),
             ].filter(Boolean).join(" · ");
             const otaBadge = gatewayOtaBadge(d);
             const otaStrip = dongleOtaStrip(d);
-            return `<div class="border-t border-slate-800/60 first:border-t-0">
+            const offlineTagGw = isOfflineGw ? `<span class="tag border border-rose-900 bg-rose-950/40 text-rose-400">Offline</span>` : "";
+            return `<div class="border-t border-slate-800/60 first:border-t-0${isOfflineGw ? ' bg-rose-950/15' : ''}">
                 <div class="px-3 sm:px-5 py-2.5 sm:py-3.5 flex items-center gap-2.5 sm:gap-3 cursor-pointer hover:bg-slate-800/40 transition" onclick="toggleDongleDetails('${emac}')" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();toggleDongleDetails('${emac}')}" tabindex="0">
                     <span data-dongle-chev="${emac}" class="chevron text-slate-500 text-[10px] shrink-0${open ? ' open' : ''}">▶</span>
                     ${dot}
@@ -3036,8 +3161,9 @@ const HTML_CONTENT: &str = concat!(r##"
                                 <span class="font-bold text-sm text-slate-100 truncate">${esc(d.name || ("Dongle " + d.mac))}</span>
                                 <div class="shrink-0 flex items-center gap-1">
                                     ${otaBadge}
+                                    ${offlineTagGw}
                                     ${d.scanning ? '<span class="tag border border-amber-900 bg-amber-950/20 text-amber-400">SCAN</span>' : ''}
-                                    ${d.openwyzesense?.roaming_status === 'needs_join' ? '<span class="tag border border-amber-800 bg-amber-950/40 text-amber-300">Join</span>' : (otaBadge ? '' : `<span class="font-mono text-[11px] text-slate-500">${emac}</span>`)}
+                                    ${!isOfflineGw && d.openwyzesense?.roaming_status === 'needs_join' ? '<span class="tag border border-amber-800 bg-amber-950/40 text-amber-300">Join</span>' : (otaBadge || offlineTagGw ? '' : `<span class="font-mono text-[11px] text-slate-500">${emac}</span>`)}
                                 </div>
                             </div>
                             <div class="text-[11px] text-slate-400 truncate mt-0.5">${mobileSummary}</div>
@@ -3046,6 +3172,7 @@ const HTML_CONTENT: &str = concat!(r##"
                             <div class="flex items-center gap-2 flex-wrap">
                                 <span class="font-bold text-sm break-all">🕹️ ${esc(d.name || ("Dongle " + d.mac))}</span>
                                 ${otaBadge}
+                                ${offlineTagGw}
                                 ${d.scanning ? '<span class="tag border border-amber-900 bg-amber-950/20 text-amber-400">SCANNING</span>' : ''}
                                 <span class="tag border border-slate-800 text-slate-400">${n} sensor${n !== 1 ? 's' : ''}</span>
                                 ${d.openwyzesense ? `<span class="tag border border-emerald-900 bg-emerald-950/20 text-emerald-400">OpenWyzeSense ${esc(d.openwyzesense.version || "")}${d.openwyzesense.roaming ? ' · roaming' : ''}</span>` : (d.transport !== 'bridge' ? '<span class="tag border border-slate-800 text-slate-500">Stock firmware</span>' : '')}
@@ -3070,6 +3197,7 @@ const HTML_CONTENT: &str = concat!(r##"
             const list = dongles || [];
             if (!list.length) return '';
             const anyScanning = list.some(d => d.scanning);
+            const offlineGwCount = list.filter(d => d.online === false && !gatewayIsUpdating(d.mac)).length;
             const anyGwAttention = list.some(d => gatewayNeedsInput(d.mac));
             const gwBatch = fwData.gateway_batch;
             const gwBatchBadge = gwBatch?.active
@@ -3091,6 +3219,7 @@ const HTML_CONTENT: &str = concat!(r##"
                         <span id="gateways-folder-chev" class="chevron text-slate-500 text-[10px] shrink-0${gatewaysFolderOpen ? ' open' : ''}">▶</span>
                         <span class="font-bold text-sm text-slate-200">🕹️ Gateways</span>
                         <span class="tag border border-slate-800 text-slate-400">${list.length}</span>
+                        ${offlineGwCount ? `<span class="tag border border-rose-900 bg-rose-950/40 text-rose-400">${offlineGwCount} offline</span>` : ''}
                         ${anyGwAttention ? '<span class="tag border border-amber-700 bg-amber-950/50 text-amber-300">⚠️</span>' : ''}
                         ${gwBatchBadge}
                         ${anyScanning ? '<span class="tag border border-amber-900 bg-amber-950/20 text-amber-400">SCANNING</span>' : ''}
@@ -4206,7 +4335,7 @@ const HTML_CONTENT: &str = concat!(r##"
         function updateHeader() {
             const dot = document.getElementById("status-dot"), txt = document.getElementById("status-text");
             const badge = document.getElementById("header-badge");
-            const n = (donglesData.dongles || []).length;
+            const n = (donglesData.dongles || []).filter(d => d.online !== false).length;
             if (n > 0) {
                 dot.className = "w-2 h-2 rounded-full bg-teal-400";
                 txt.innerHTML = `${n} <span class="hidden sm:inline">dongle${n > 1 ? "s" : ""} </span>online`;
@@ -4635,6 +4764,18 @@ const HTML_CONTENT: &str = concat!(r##"
             render();
             if (!openSensors.has(mac)) toggleSensor(mac);
             document.querySelector(`[data-sensor-row="${CSS.escape(mac)}"]`)?.scrollIntoView({block: "nearest"});
+        }
+
+        async function forgetDongle(mac) {
+            if (!confirm(`Forget offline gateway ${dongleName(mac)} (${mac})? This removes it from the dashboard and clears its history.`)) return;
+            try {
+                const r = await fetch(`${API}/api/dongles/${encodeURIComponent(mac)}`, { method: "DELETE" });
+                const data = await r.json().catch(() => ({}));
+                if (!r.ok) { toast(data.error || "Forget failed", "error"); return; }
+                openDongles.delete(mac);
+                toast(`Forgot gateway ${mac}`, "ok");
+                await loadDongles();
+            } catch (e) { toast("Forget failed", "error"); }
         }
 
         async function deleteSensor(mac) {

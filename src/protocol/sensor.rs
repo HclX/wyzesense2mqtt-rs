@@ -836,7 +836,7 @@ impl WyzeSensor {
 // Sensor Manager
 // ---------------------------------------------------------
 use crate::config::sensors::{SensorsConfig, SensorMetadata};
-use crate::config::state::{SystemState, PersistedSensorState};
+use crate::config::state::{SystemState, PersistedGatewayState, PersistedSensorState};
 use tracing::{info, warn, error};
 
 pub struct SensorManager {
@@ -851,6 +851,8 @@ pub struct SensorManager {
     roaming_owners: HashMap<String, String>,
     /// Broadcasts `OWS_SUB_SENSOR_CMD_RSP` (`0x29`) replies to subscribers (e.g. `Firmware` config shadow).
     cmd_rsp_tx: tokio::sync::broadcast::Sender<crate::protocol::ows::SensorCmdRsp>,
+    /// Known gateways persisted in `state.yaml` so disconnected/updating gateways stay visible.
+    gateways: std::collections::BTreeMap<String, PersistedGatewayState>,
 }
 
 /// Whether `mac` can name a sensor: 8 printable ASCII characters, as Wyze
@@ -871,6 +873,7 @@ impl SensorManager {
             warned_macs: Default::default(),
             roaming_owners: Default::default(),
             cmd_rsp_tx,
+            gateways: Default::default(),
         }
     }
 
@@ -905,10 +908,59 @@ impl SensorManager {
         &mut self.sensors
     }
 
+    pub fn get_gateways(&self) -> &std::collections::BTreeMap<String, PersistedGatewayState> {
+        &self.gateways
+    }
+
+    /// Records or refreshes a known gateway in memory, persisting to `state.yaml`
+    /// whenever the gateway is newly discovered or its metadata changes (or >5 min elapsed).
+    pub fn upsert_gateway(&mut self, gw: PersistedGatewayState) {
+        let mac = gw.mac.to_ascii_uppercase();
+        let gw = PersistedGatewayState { mac: mac.clone(), ..gw };
+        let should_save = match self.gateways.get(&mac) {
+            None => true,
+            Some(prev) => {
+                prev.transport != gw.transport
+                    || prev.version != gw.version
+                    || prev.device_path != gw.device_path
+                    || prev.remote_addr != gw.remote_addr
+                    || prev.ows_version != gw.ows_version
+                    || prev.roaming != gw.roaming
+                    || gw.last_seen.saturating_sub(prev.last_seen) >= 300
+            }
+        };
+        self.gateways.insert(mac, gw);
+        if should_save {
+            let _ = self.save_state_to_disk();
+        }
+    }
+
+    /// Removes an offline gateway from `state.yaml` and prunes its `heard` / ownership entries.
+    pub fn forget_gateway(&mut self, mac: &str) -> Result<bool, String> {
+        let mac_up = mac.trim().to_ascii_uppercase();
+        let removed = self.gateways.remove(&mac_up).is_some();
+        let mut touched_sensors = false;
+        for sensor in self.sensors.values_mut() {
+            if sensor.heard.remove(&mac_up).is_some() {
+                touched_sensors = true;
+            }
+            if sensor.dongle_mac.as_deref() == Some(mac_up.as_str()) {
+                sensor.dongle_mac = None;
+                touched_sensors = true;
+            }
+        }
+        self.roaming_owners.retain(|_, owner| owner != &mac_up);
+        if removed || touched_sensors {
+            self.save_state_to_disk().map_err(|e| e.to_string())?;
+        }
+        Ok(removed || touched_sensors)
+    }
+
     /// Load ALL sensors from state.yaml at startup. This is the single source of truth.
     /// Sensors are loaded with their persisted dongle_mac (if any).
     pub fn load_all_from_state(&mut self) -> Result<usize, Box<dyn std::error::Error>> {
         let system_state = SystemState::load_from_yaml(&self.state_path).unwrap_or_default();
+        self.gateways = system_state.gateways.clone();
         let sensors_config = SensorsConfig::load_from_yaml(&self.config_path).unwrap_or_else(|_| SensorsConfig {
             sensors: HashMap::new(),
         });
@@ -1160,6 +1212,7 @@ impl SensorManager {
                 ows_info: sensor.ows_info.clone(),
             });
         }
+        system_state.gateways = self.gateways.clone();
         system_state.save_to_yaml_atomic(&self.state_path)?;
         Ok(())
     }

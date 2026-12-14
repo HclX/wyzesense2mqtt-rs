@@ -42,9 +42,28 @@ fn default_battery() -> Option<u8> {
     Some(100)
 }
 
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
+pub struct PersistedGatewayState {
+    pub mac: String,
+    pub transport: String, // "local" | "bridge"
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_addr: Option<String>,
+    pub last_seen: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ows_version: Option<String>,
+    #[serde(default)]
+    pub roaming: bool,
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone, Default, PartialEq)]
 pub struct SystemState {
     pub sensors: BTreeMap<String, PersistedSensorState>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub gateways: BTreeMap<String, PersistedGatewayState>,
 }
 
 impl SystemState {
