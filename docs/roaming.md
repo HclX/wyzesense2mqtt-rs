@@ -12,21 +12,31 @@ The code is in `src/roaming/mod.rs`, and the wire formats are in
 |---|---|---|
 | Flags | `0x53F0 [0x01]` reads, `[0x01, flags_be32]` sets | `0x53F1 [0x01, enabled_be32, supported_be32]` |
 | Build info | `0x53F0 [0x02, page]`, pages 0..2 | 53 / 55 / 27 B pages (version, board, product) |
-| Network identity | `0x53F0 [0x04]` | `[0x04, status, pan_le16, short_le16, ext_le64]` |
-| Sensor table | `0x53F0 [0x06, 0x04, index]` | `[0x06, 0x04, status, count, index, sub_le16, mac8, short_le16, type]` |
+| Network identity | `0x53F0 [0x04]` reads, `[0x04, pan_le16, short_le16, ext_le64]` sets | `[0x04, status, pan_le16, short_le16, ext_le64]` |
+| Sensor table | `0x53F0 [0x06, 0x04, index]` (`[0x06, 0x01]` clears) | `[0x06, 0x04, status, count, index, sub_le16, mac8, short_le16, type]` |
 | Add a sensor | `0x53F0 [0x06, 0x03, mac8, short_le16, type]` | `[0x06, 0x03, status, count]` |
 | Drop a sensor | stock `0x5325` (MAC) | stock `0x5326` |
 | Network key | `0x53F0 [0x07]` reads, `[0x07, key16]` sets RAM `K_net` | `0x53F1 [0x07, has_key]` |
+| OTA offer | `0x53F0 [0x10, mac8, board_be32, ver_be32, szA_be32, crcA_be32, szB_be32, crcB_be32[, caps]]` (`33`/`34 B`; `caps = 0x01 \| 0x02`, falls back to 33 B on `0xE0`) | `0x53F1 [0x10, status]` (`0x00` ok, `0xE0` refused) |
+| OTA need / data | `0x53F0 [0x12, off_be32, data<=32]` | `0x53F1 [0x11, mac8, slot, off_be32, len]` (`0x8000_0000` reloc, `0xC000_0000` delta) |
+| OTA done | none | `0x53F1 [0x13, mac8, status, ver_be32[, detail_be16]]` (`13`/`15 B`; status `5` = battery defer mV) |
 | Address range | `0x53F0 [0x23, first_le16, last_le16]` | `[0x23, status, first_le16, last_le16]` |
-| Overheard report | none | `0x53F1 [0x20, short_le16, <0x5319>]` / `[0x21, short_le16, -rssi, SL_FRAME]` |
+| Overheard report | none | `0x53F1 [0x20, short_le16, <0x5319>]` / `[0x21, short_le16, -rssi, SL_FRAME \| SL_HELLO]` |
+| Sensor info / req | `0x53F0 [0x25, mac8]` | `0x53F1 [0x24, time8, pt22, rssi]` / `[0x25, status]` |
+| Sensor debug | none | `0x53F1 [0x26, time8, mac8, len, data, rssi]` (incl. `bat_debug` `0x01`) |
 | Gateway boot | none | `0x53F1 [0x27, reset_src, radio_ok]` (triggers immediate `K_net` re-push) |
-| Sensor cmd / rsp | `0x53F0 [0x28, mac8, seq, op, flags, len, data]` (incl. `0x08` `CMD_SET_NETWORK`) | `0x53F1 [0x29, time8, mac8, seq, op, status, len, data, rssi]` |
+| Sensor cmd / rsp | `0x53F0 [0x28, mac8, seq, op, flags, len, data]` (incl. `0x08` `CMD_SET_NETWORK`) | `[0x28, status]` / `0x53F1 [0x29, time8, mac8, seq, op, status, len, data, rssi]` |
 | Provision key | `0x53F0 [0x2A, mac8]` (zero-touch remote Secured Link enrollment) | `0x53F1 [0x2A, status]` |
 
 Every `0x53F1` reply goes to the host's engine as one async packet, and the
 engine ACKs it. Replies are matched to their requests by sub-ID: the engine
-keys pending requests on `0xF100 | sub`. An overheard report completes no
-request. The engine turns it into a `DongleEvent` with `overheard_short` set.
+keys pending requests on `0xF100 | sub`. Unsolicited sub-IDs (`0x20`, `0x21`,
+`0x24`, `0x26`, `0x27`, `0x29`) complete no request; OTA replies (`0x10`,
+`0x11`, `0x13`) are excluded from resend deduplication (`#90`) and fanned out
+to the OTA wave listener. The engine turns `0x20`/`0x21` into a `DongleEvent`
+with `overheard_short` set (`SL_HELLO` carries the real MAC and `snonce`;
+`SL_FRAME` carries `"00000000"` and `ctr`), and roaming resolves `short → MAC`
+without forwarding `OverheardSealed` downstream.
 
 A stock dongle ignores `0x53F0` (OpenWyzeSense `docs/stock-unknowns.md`, row D6). Its
 only answer is the low-level ACK. The host probes once per connection with a
@@ -76,8 +86,22 @@ pass through unchanged.
   true` forces it), and stays on. Without it, every gateway of the network
   ACKs every sensor and reports every join. A group needs two members before
   it does anything.
-- **Disconnect:** the gateway is marked offline and its sensors stay with it
-  (see the policy below). Its table stays cached.
+- **Disconnect:** the gateway is marked offline and persisted in `state.yaml`
+  (`gateways:`); its sensors stay with it and its table stays cached until it
+  reconnects, is removed via `DELETE /api/dongles/:mac`, or exceeds
+  `offline_gateway_forget_days` (default `7`, `0` disables).
+- **Orphan auto-adoption (`#119`):** when a known sensor in `state.yaml` is
+  held by no gateway table and its short address is free on a hearing gateway,
+  the coordinator adds it back to that gateway via `ows_add_sensor` (skipping
+  zero-MAC and `OverheardSealed` frames) and delivers the report once.
+- **OTA handover pinning & `CAP_DELTA` (`#134`):** `ota_pinned` is a
+  reference-counted lock (`OtaPinGuard`) acquired on the first `Progress` and
+  held continuously across transfer and post-reboot `Verifying` confirmation.
+  While pinned, `OverheardSealed` copies are ignored, and `note_ota_activity`
+  refreshes the owner's link timestamp and clears pending missed-report debt on
+  `OWS_SUB_OTA_NEED` / `OWS_SUB_OTA_DONE` so overheard `OTA_POLL` frames cannot
+  trigger a bogus `OwnerMissing` handover. Non-alarm owner frames (`OwsInfo`,
+  `OwsDebug`, `OwsCmdRsp`) also count as delivery in `report_rssi` (`#124`).
 - **Every 45 s:** re-read the flags (see above). A watchdog or brown-out
   reset, or a relay resetting its contact board, clears the flags without
   telling the host. A roaming gateway's table is also reloaded.
@@ -141,9 +165,10 @@ gateway with `roam` never gets `DEDUP`, and the host drops the copies itself.
 The host also drops a **stale replay**: an alarm or climate report whose
 counter is not newer than the last one delivered for that sensor and event
 type (the host remembers that counter for 24 h, and forgets it when the sensor
-is paired again). This covers a returning relay sending on its buffer.
-Heartbeats repeat the last event's counter, so they are dropped only as copies
-within 30 s.
+is paired again; counters `<= 2` arriving outside the 30 s dedup window are
+accepted as a sensor reboot or brownout restart, `#114`). This covers a
+returning relay sending on its buffer. Heartbeats repeat the last event's
+counter, so they are dropped only as copies within 30 s.
 
 A **handover** first deletes the sensor at the old owner. This is skipped while
 the old owner is disconnected, or when it's unreachable and the evidence is
@@ -163,9 +188,12 @@ add fails, the sensor is added back at the old owner. The new owner is saved in
   per-gateway flags, re-applying flags after an unannounced restart, leaving a
   stock dongle alone, merging copies, naming zero-MAC reports, a
   stronger-signal handover, hysteresis, a connected owner missing reports, an
-  owner cut off from the host keeping its sensor until five retried reports in
-  a row show its radio is gone, the old owner coming
-  back with stale replays, and the pairing range.
+  owner cut off from the host keeping its sensor until burst retries (3 of 5,
+  4 copies) show its radio is gone, the old owner coming back with stale
+  replays, the pairing range, `OWS_SUB_OVERHEARD_SEALED` (`0x21`) handover on
+  `SL_FRAME` and `SL_HELLO` (`#117`), `GW_BOOT` `K_net` re-push, orphan
+  auto-adoption (`#119`), and ref-counted OTA pin protection against spurious
+  post-OTA `OwnerMissing` handovers.
 - End to end (run by hand): two OpenWyzeSense `ows-host-gateway` processes
   sharing one identity and an `ows-host-sensor` on one simulated air, each
   gateway connected to this daemon through `tools/ws_bridge.py`. The sensor
@@ -173,6 +201,6 @@ add fails, the sensor is added back at the old owner. The new owner is saved in
   gateways hear them. When B's bridge stops (B's radio still running), the
   sensor stays on B and its events arrive through A. When B's gateway process
   dies, A hears every report retried, and the sensor moves to A after the
-  fifth one.
+  burst threshold (3 of 5 reports with 4 copies) is met.
   When B restarts from its flash file, it forgets the sensor. No counter is
   delivered twice, and the sensor never re-pairs.

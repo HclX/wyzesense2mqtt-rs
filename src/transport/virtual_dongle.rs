@@ -289,9 +289,9 @@ impl VirtualDongle {
                 r.extend_from_slice(&sim.range.1.to_le_bytes());
                 r
             }
-            (ows::SUB_OTA_OFFER, 33) => {
+            (ows::SUB_OTA_OFFER, 33 | 34) => {
                 let mac = String::from_utf8_lossy(&p[1..9]).to_string();
-                if mac == "********" && p[9..].iter().all(|&b| b == 0) {
+                if mac == "********" && p[9..33].iter().all(|&b| b == 0) {
                     sim.ota_offers.clear();
                     sim.ota_cancels += 1;
                     vec![ows::SUB_OTA_OFFER, ows::STATUS_OK]
@@ -302,6 +302,7 @@ impl VirtualDongle {
                     vec![ows::SUB_OTA_OFFER, ows::STATUS_OK]
                 }
             }
+            (ows::SUB_OTA_OFFER, _) => vec![ows::SUB_OTA_OFFER, 0xE0],
             (ows::SUB_OTA_DATA, n) if n > 5 => {
                 sim.ota_data.push((u32::from_be_bytes([p[1], p[2], p[3], p[4]]), p[5..].to_vec()));
                 return Some(Vec::new());

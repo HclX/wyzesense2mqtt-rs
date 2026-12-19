@@ -262,7 +262,7 @@ The event data following the 18-byte header is **8 bytes**, unpacked as format `
 | Offset | Size | Field | Description |
 | :--- | :--- | :--- | :--- |
 | **0** | 1 | **Die Temperature** | On-chip die temperature in °C, sourced from `AON_BATMON:TEMP` register. Signed value. Replaces previously-labeled "Data Type" field. |
-| **1** | 1 | **Battery** | Raw voltage-proportional byte from `AON_BATMON:BAT >> 3`. **NOT a percentage.** Convert to voltage: `V = raw / 32.0` (0.03125V per unit). For Contact V2 (`0x0E`): value is **doubled** (`min(100, raw * 2)`) because it uses a single 1.5V AAA battery at half-scale. See the battery module for per-chemistry discharge curve lookup. |
+| **1** | 1 | **Battery** | Raw voltage-proportional byte from `AON_BATMON:BAT >> 3`. **NOT a percentage.** Convert to voltage: `V = raw / 32.0` (0.03125V per unit). Mapped to percentage via chemistry-aware discharge curves in `src/protocol/battery.rs` (`Lithium3VCoinCell`, `OWS_LITHIUM_3V_LOADED` for OWS sensors using `tx_min_mv`, `Alkaline1V5SingleAAA` for Contact V2, `Alkaline3VDualAAA`, `KeypadPack`), with optional per-sensor override (`battery_chemistry` in `sensors.yaml` / `POST /api/sensors/:mac/battery-chemistry`). OWS `bat_debug` snapshots (`0x53F1 0x26`, type `0x01`) are appended to `state/bat-debug.csv`. |
 | **2** | 1 | **Unknown** | Reserved/unknown byte. |
 | **3** | 1 | **Unknown** | Reserved/unknown byte. |
 | **4** | 1 | **State** | Binary sensor state. See Sensor Type Table for state mapping. Only meaningful for Alarm events (`0xA2`). |

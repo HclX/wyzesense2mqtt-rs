@@ -14,14 +14,14 @@ A high-performance, lightweight, asynchronous USB-to-MQTT gateway for **Wyze Sen
 *   **🚀 Unified Daemon Architecture**: Runs a background MQTT bridge event loop, an Axum-powered REST web server, and an availability monitor concurrently in a single process with a negligible RAM footprint.
 *   **🔌 Multi-Dongle Support**: Connect multiple USB dongles — locally or via remote WebSocket bridges — for whole-home RF coverage from a single gateway process.
 *   **📡 Remote Dongle Bridges**: Deploy lightweight `dongle_bridge` binaries on remote machines to relay USB traffic over WebSocket back to the central gateway.
-*   **🔄 Auto-Pairing & Disconnect Detection**: Sensors are automatically associated with their dongle, and re-pairing a sensor onto another dongle removes its stale entry from the old one (immediately if online, or when it next reconnects). Disconnected dongles are detected instantly and sensors become unassociated until the dongle reconnects.
+*   **🔄 Auto-Pairing, Persistent Offline Gateways & Disconnect Detection**: Sensors are automatically associated with their dongle, and re-pairing a sensor onto another dongle removes its stale entry from the old one (immediately if online, or when it next reconnects). Disconnected gateways stay visible as **Offline** in `state.yaml` until they reconnect, are manually removed via `DELETE /api/dongles/:mac`, or pass `offline_gateway_forget_days` (default `7`, `0` disables).
 *   **🏠 Home Assistant Auto-Discovery**: Automatically registers sensors with Home Assistant showing battery states, signal strength (RSSI), and active/inactive telemetry states.
-*   **🎨 Premium Embedded Web UI Dashboard**: An elegant, dark-mode control panel with per-dongle sensor cards, per-dongle scan/pair actions, and real-time disconnect indicators.
+*   **🎨 Premium Embedded Web UI Dashboard**: An elegant, dark-mode control panel with per-dongle sensor cards, per-dongle scan/pair actions, real-time offline/updating indicators, OTA Manager (with rolling gateway/relay batch updates), Pending Downlink Queue, Secured Link setup modal, and per-sensor battery chemistry selector.
 *   **🤝 Type-Safe Sensor Modeling**: Unified `WyzeSensor` / `SensorState` state machine for Contact (V1/V2), Motion (V1/V2), Leak (V2), Climate (V2), and Keypad sensors.
 *   **⌨️ Keypad Support**: The Wyze Sense keypad works without the Wyze Hub. The gateway answers the keypad the way the Hub does, with Home Assistant (e.g. Alarmo) holding the alarm state and checking PINs. See the Keypad section below and the Alarmo section for setup.
 *   **💻 Lock-Free CLI Subcommands**: Control pairing, trigger chimes, list sensors, or inject raw packets directly from your terminal *without stopping the background daemon* using automatic REST fallback routing.
 *   **🔒 Safe Persistence & Secured Link**: Atomic state persistence, plus AES-CCM link-layer security (`openwyzesense.network_key` / passphrase PBKDF2 setup modal / zero-touch `0x2A` remote enrollment).
-*   **🧪 Comprehensive Test Suite**: 268+ unit, integration, and full-stack E2E tests (including 16 HTTP+SSE E2E tests in `full_e2e_test.rs`) using in-process `VirtualDongle` / `SimDongle` simulators — no hardware required.
+*   **🧪 Comprehensive Test Suite**: 292 unit, integration, and full-stack E2E tests (including `full_e2e_test`, `sensor_ota_test`, `ows_api_e2e_test`, and `roaming_test`) using in-process `VirtualDongle` / `SimDongle` simulators, plus a 10-scenario headless Chromium Playwright Web UI E2E suite — no hardware required.
 
 ---
 
@@ -166,6 +166,7 @@ openwyzesense:
   # roam: true                          # Roaming between gateways sharing one network identity:
                                         # automatic when unset; false keeps a gateway out
   roam_hysteresis_db: 10                # How much stronger another gateway must hear a sensor to take it
+  offline_gateway_forget_days: 7        # Auto-forget stale offline gateways from state.yaml (0 disables)
   ota:
     enabled: true                       # Background catalog sync (never auto-flashes)
     channel: "stable"                   # "stable" or "prerelease"
@@ -203,7 +204,8 @@ Access the web panel by opening your browser to `http://localhost:8080` (or the 
     * **📡 Pairing Center** — Start/stop sensor scan (60s auto-timeout)
     * **🧹 Maintenance** — Purge ghost sensors from dongle NVRAM
     * **💻 Hex Console** — Send/receive raw HID packets for debugging
-*   **🔄 Real-Time Disconnect Detection**: When a dongle disconnects, its card is instantly removed and sensors become unassociated.
+*   **🔄 Persistent Offline Gateways**: Disconnected gateways stay listed as **Offline** (preserving sensor associations) until they reconnect, you click **Forget** (`DELETE /api/dongles/:mac`), or `offline_gateway_forget_days` expires.
+*   **🛠️ OTA Manager & Pending Downlinks**: Multi-tab OTA modal with rolling sequential **Update all** for gateways/relays, `OTA_CAP_DELTA` sensor waves, local artifact upload, and a unified **Pending Downlink Queue** card with per-item cancel (`POST /api/downlinks/cancel`).
 
 ---
 
@@ -371,7 +373,7 @@ On every connect the daemon checks whether a gateway runs [OpenWyzeSense](https:
 
 *   **Guided Roaming Onboarding & Cross-PAN Migration.** The first OWS gateway establishes the primary Roaming network (`state/roaming.yaml`). Additional OWS gateways on different PANs show a **Join Roaming Network…** banner (`POST /api/roaming/join` / `POST /api/roaming/set-primary`). Before wiping a non-primary gateway, click **Migrate OWS Sensors** (`POST /api/roaming/migrate-sensors`) to move existing OWS sensors remotely to the primary Roaming PAN via `OWS_CMD_SET_NETWORK (0x08)` with automatic rollback if the target PAN is unreachable.
 *   **Secured Link (AES-CCM) & Zero-Touch Enrollment.** Configure a 128-bit network key via `OWS_NETWORK_KEY`, `openwyzesense.network_key`, or the first-run Web UI Passphrase modal (PBKDF2-HMAC-SHA256 → `state/network_key` `0600` + `state/network_key.fp` mismatch guard). The daemon pushes the key to every OWS gateway on connect and `GW_BOOT (0x27)`. Existing unsecured OWS sensors can be enrolled remotely without pressing any button via **Enroll** / **Enroll All Unsecured** (`POST /api/roaming/enroll-secured`, `0x2A`).
-*   **Sensor OTA, Remote Config & MQTT Downlink Commands.** Dual-slot sensor OTA supports multi-sensor waves, battery-defer cooldowns, stale-version pre-checks, idle-wave rotation, local artifact uploads, and per-MAC overrides. OWS sensors also support over-the-air TLV configuration (`GET/POST /api/firmware/sensors/:mac/config`), live `sensor_type` updates on `0xC4`, Home Assistant **Identify** buttons, and MQTT commands on `<root>/<MAC>/cmd/<ping|identify|reboot|req_info>` (with `REBOOT` safety guards during active OTA or unconfirmed probation).
+*   **Sensor OTA, Remote Config & MQTT Downlink Commands.** Dual-slot sensor OTA supports **`OTA_CAP_DELTA` (`0x02`)** sparse relocation + intra-page bindiff patching (feeding local artifacts + cached releases and prefetching active `from_version` catalog builds into `ows-host`, snapping progress to 100% on `OTA_DONE_OK`), multi-sensor waves, battery-defer cooldowns (1800 mV policy floor), stale-version pre-checks, idle-wave rotation, post-OTA reboot confirmation (`Verifying` → `Verified` / `RolledBack`), reference-counted roaming OTA pins, local artifact uploads, and per-MAC overrides. Gateways and relays support sequential rolling batch updates (`POST /api/firmware/gateways/batch`). OWS sensors also support chemistry-aware battery curves (`POST /api/sensors/:mac/battery-chemistry`, `state/bat-debug.csv`), over-the-air TLV configuration (`GET/POST /api/firmware/sensors/:mac/config`), live `sensor_type` updates on `0xC4`, Home Assistant **Identify** buttons, and MQTT commands on `<root>/<MAC>/cmd/<ping|identify|reboot|req_info>` (with `REBOOT` safety guards during active OTA or unconfirmed probation).
 
 Gateways can share one network identity (for example, several migrated from the same stock dongle, or a relay set up with the dongle's identity). A sensor is then heard by every gateway in range without re-pairing. Roaming turns on by itself once two of our gateways carry the same identity: without it, every one of them would answer every sensor of the network and report every join. `roam: true` turns it on for a gateway regardless; `roam: false` (for all gateways or one) keeps a gateway out. With roaming on:
 
@@ -405,11 +407,18 @@ The project includes a comprehensive E2E test suite using in-process `VirtualDon
 # Run all tests (unit + integration + E2E)
 cargo test
 
-# Run only the 16 full-stack E2E tests
+# Run key E2E & OTA suites
 cargo test --test full_e2e_test
+cargo test --test sensor_ota_test
+cargo test --test ows_api_e2e_test
+cargo test --test roaming_test
+
+# Run Playwright Web UI E2E (10 scenarios + 8b against examples/ui_e2e_server.rs)
+cargo build --example ui_e2e_server
+node tests/web_ui_e2e/run.mjs
 ```
 
-The E2E suite covers multi-dongle lifecycle, disconnect detection, sensor re-pairing across dongles, leak/climate events, and battery level propagation.
+The suites cover multi-dongle lifecycle, persistent offline gateways, sensor re-pairing across dongles, leak/climate events, battery chemistry curves, roaming handover (`SL_FRAME`/`SL_HELLO`, orphan auto-adopt, ref-counted OTA pins), `OTA_CAP_DELTA` patching, cooldown/stall recovery, rolling gateway batches, downlink queue cancellation, and full browser UI interactions.
 
 For development/manual testing, the `virtual_dongle` binary simulates dongles with YAML-configured pre-paired sensors:
 
