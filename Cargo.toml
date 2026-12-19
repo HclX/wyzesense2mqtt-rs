@@ -1,6 +1,6 @@
 [package]
 name = "wyzesense2mqtt-rs"
-version = "1.1.0"
+version = "1.2.0"
 edition = "2024"
 default-run = "wyzesense2mqtt-rs"
 
@@ -23,8 +23,8 @@ futures-util = "0.3"
 tokio-tungstenite = { version = "0.24", features = ["connect"] }
 # OpenWyzeSense host tools: dongle backup, flash and restore. Keep the tag in
 # step with firmware::RELEASE_VERSION.
-ows-host = { git = "https://github.com/HclX/openwyzesense", rev = "2ecbb49da9dd101d3a3f0d5b06e5109ec7d5daed" }
+ows-host = { git = "https://github.com/HclX/openwyzesense", tag = "v0.2.24" }
 
 [dev-dependencies]
 crc32fast = "1"
-ows-host = { git = "https://github.com/HclX/openwyzesense", rev = "2ecbb49da9dd101d3a3f0d5b06e5109ec7d5daed", features = ["sim"] }
+ows-host = { git = "https://github.com/HclX/openwyzesense", tag = "v0.2.24", features = ["sim"] }

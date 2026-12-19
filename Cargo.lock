@@ -781,8 +781,8 @@ checksum = "c1b04fb49957986fdce4d6ee7a65027d55d4b6d2265e5848bbb507b58ccfdb6f"
 
 [[package]]
 name = "ows-host"
-version = "0.2.23"
-source = "git+https://github.com/HclX/openwyzesense?rev=2ecbb49da9dd101d3a3f0d5b06e5109ec7d5daed#2ecbb49da9dd101d3a3f0d5b06e5109ec7d5daed"
+version = "0.2.24"
+source = "git+https://github.com/HclX/openwyzesense?tag=v0.2.24#90b1fbbfd9946cea865ed1ed0ac166cbc3c438c9"
 dependencies = [
  "crc32fast",
  "hex",
@@ -2065,7 +2065,7 @@ checksum = "1ffae5123b2d3fc086436f8834ae3ab053a283cfac8fe0a0b8eaae044768a4c4"
 
 [[package]]
 name = "wyzesense2mqtt-rs"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "async-trait",
  "axum",
