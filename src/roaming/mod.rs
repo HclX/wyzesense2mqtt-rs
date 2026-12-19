@@ -368,12 +368,26 @@ impl Tracker {
                 l.samples = 0;
             }
         }
+        self.clear_pending_evidence(sensor);
+    }
+
+    /// Clears pending report copies and accumulated missed/burst evidence for `sensor`
+    /// without discarding smoothed RSSI link quality.
+    pub fn clear_pending_evidence(&mut self, sensor: &str) {
         if let Some(ev) = self.evidence.get_mut(sensor) {
             ev.missed = 0;
             ev.bursts = 0;
             ev.recent.clear();
         }
         self.pending.retain(|k, _| k.0 != sensor);
+    }
+
+    /// Refreshes `last` on `gateway`'s link entry for `sensor` when non-telemetry traffic
+    /// (such as `OWS_SUB_OTA_NEED` / `OWS_SUB_OTA_DONE`) proves the link is live.
+    pub fn touch_link(&mut self, sensor: &str, gateway: &str, now: Instant) {
+        if let Some(link) = self.links.get_mut(sensor).and_then(|m| m.get_mut(gateway)) {
+            link.last = now;
+        }
     }
 
     pub fn links(&self, sensor: &str) -> Option<&HashMap<String, Link>> {
@@ -558,8 +572,9 @@ struct State {
     last_handover: HashMap<String, Instant>,
     /// Sensors being handed over right now.
     busy: HashSet<String>,
-    /// Sensors currently transferring OTA blocks: roaming handovers are paused for them.
-    ota_pinned: HashSet<String>,
+    /// Reference-counted OTA lock per sensor: while pinned (block transfer + post-reboot
+    /// confirmation), roaming handovers and overheard missed-report counting are paused.
+    ota_pinned: HashMap<String, usize>,
     /// The owner each sensor was last given (see `RoamingConfig::owners_path`).
     owners: HashMap<String, String>,
     /// Sensors a gateway answers without holding them in its table: on a
@@ -643,7 +658,7 @@ impl State {
 
     /// Checks whether `sensor` should move; if so marks it busy and says where.
     fn consider(&mut self, sensor: &str, identity: NetworkIdentity, now: Instant, cfg: &RoamingConfig) -> Option<Handover> {
-        if self.busy.contains(sensor) || self.ota_pinned.contains(sensor) {
+        if self.busy.contains(sensor) || self.ota_pinned.contains_key(sensor) {
             return None;
         }
         let owner = self.owner_of(sensor, identity)?;
@@ -1473,14 +1488,38 @@ impl Roaming {
         self.sensors.lock().unwrap().clear_roaming_owner(sensor);
     }
 
-    /// Pauses roaming handovers for `sensor` while an OTA block transfer is active.
+    /// Pauses roaming handovers for `sensor` while an OTA transfer or post-reboot
+    /// confirmation is active (reference-counted), clearing any stale missed-report debt.
     pub fn pin_for_ota(&self, sensor: &str) {
-        self.state.lock().unwrap().ota_pinned.insert(sensor.to_ascii_uppercase());
+        let mac = sensor.to_ascii_uppercase();
+        let mut st = self.state.lock().unwrap();
+        *st.ota_pinned.entry(mac.clone()).or_insert(0) += 1;
+        st.tracker.clear_pending_evidence(&mac);
     }
 
-    /// Releases the OTA handover lock for `sensor`.
+    /// Releases one OTA handover lock for `sensor` and clears any overheard frames
+    /// accumulated during the OTA exchange so they never trigger a bogus OwnerMissing handover.
     pub fn unpin_for_ota(&self, sensor: &str) {
-        self.state.lock().unwrap().ota_pinned.remove(&sensor.to_ascii_uppercase());
+        let mac = sensor.to_ascii_uppercase();
+        let mut st = self.state.lock().unwrap();
+        if let Some(cnt) = st.ota_pinned.get_mut(&mac) {
+            if *cnt > 1 {
+                *cnt -= 1;
+            } else {
+                st.ota_pinned.remove(&mac);
+            }
+        }
+        st.tracker.clear_pending_evidence(&mac);
+    }
+
+    /// Records live non-telemetry OTA traffic (`OWS_SUB_OTA_NEED` / `OWS_SUB_OTA_DONE`) on `gateway`
+    /// so the owner's link timestamp stays fresh and overheard `OTA_POLL` frames are cleared.
+    pub fn note_ota_activity(&self, sensor: &str, gateway: &str) {
+        let mac = sensor.to_ascii_uppercase();
+        let gw = gateway.to_ascii_uppercase();
+        let mut st = self.state.lock().unwrap();
+        st.tracker.touch_link(&mac, &gw, Instant::now());
+        st.tracker.clear_pending_evidence(&mac);
     }
 
     /// Updates the cached enabled-flags bitmask for `gateway` after an external caller
@@ -1704,9 +1743,13 @@ impl Roaming {
                 st.tracker.mark_sealed_delivered(&evt.mac, &owner);
             }
             if let Some((key, counter)) = report_key(&evt) {
-                let owner_online = st.gateways.get(&owner).is_some_and(|g| g.online);
-                st.tracker.note_copy(&key, &gateway, &owner, owner_online, own, now);
-                if matches!(evt.data, TelemetryData::OverheardSealed { .. }) {
+                let is_overheard_sealed = matches!(evt.data, TelemetryData::OverheardSealed { .. });
+                let pinned = st.ota_pinned.contains_key(&evt.mac);
+                if !(pinned && is_overheard_sealed) {
+                    let owner_online = st.gateways.get(&owner).is_some_and(|g| g.online);
+                    st.tracker.note_copy(&key, &gateway, &owner, owner_online, own, now);
+                }
+                if is_overheard_sealed {
                     let owner_recent = st
                         .tracker
                         .links(&evt.mac)
@@ -2579,6 +2622,106 @@ mod tests {
             let settled = roaming.state.lock().unwrap().settle(now + Duration::from_secs(6), &roaming.cfg);
             assert!(settled.is_empty(), "round {}: false OwnerMissing handover triggered: {:?}", round, settled);
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ota_pinned_overheard_polls_do_not_trigger_post_ota_handover() {
+        use crate::protocol::telemetry::SensorType;
+        let dir = std::env::temp_dir().join(format!("w2m-roam-ota-pin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mgr = Arc::new(Mutex::new(SensorManager::new(
+            dir.join("sensors.yaml").to_string_lossy().into_owned(),
+            dir.join("state.yaml").to_string_lossy().into_owned(),
+        )));
+        mgr.lock()
+            .unwrap()
+            .register_and_persist_sensor("778B8C64".into(), SensorType::LeakV2, None)
+            .unwrap();
+
+        let (btx, _) = tokio::sync::broadcast::channel(8);
+        let engines: EnginesMap = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+        let roaming = Roaming::new(RoamingConfig::default(), engines, Arc::clone(&mgr), btx);
+        let id = NetworkIdentity { pan: 0x65FE, short: 0xD425, ext: 0x00124B001E9FF933 };
+        let t0 = Instant::now();
+        {
+            let mut st = roaming.state.lock().unwrap();
+            for (mac, table) in [
+                ("77A855AB", vec![NvSensor { mac: "778B8C64".into(), short: 0x000C, sensor_type: 0x03 }]),
+                ("77A85A36", vec![]),
+            ] {
+                st.gateways.insert(
+                    mac.into(),
+                    Gateway {
+                        identity: id,
+                        build: None,
+                        supported: ows::FLAG_ROAM,
+                        enabled: ows::FLAG_ROAM,
+                        wanted: ows::FLAG_ROAM,
+                        table,
+                        net_key_loaded: true,
+                        is_local: true,
+                        online: true,
+                        offline_since: None,
+                        last_flag_check: t0,
+                    },
+                );
+            }
+        }
+
+        // Initial pre-OTA check-in on owner at -48 dBm.
+        let owner_dbg = DongleEvent {
+            mac: "778B8C64".into(),
+            timestamp: std::time::SystemTime::now(),
+            sensor_type: SensorType::LeakV2,
+            event_type: ows::SUB_SENSOR_DEBUG,
+            data: TelemetryData::OwsDebug(ows::SensorDebug {
+                timestamp_ms: 0,
+                mac: "778B8C64".into(),
+                data: vec![1, 2, 3],
+                rssi: -48,
+            }),
+            dongle_mac: Some("77A855AB".into()),
+            overheard_short: None,
+        };
+        let (_, a0) = roaming.process(owner_dbg, t0);
+        assert!(a0.is_empty());
+
+        // First OTA_POLL may even arrive as OverheardSealed right before Event::Progress pins it:
+        let mk_overheard = |ctr: u64| DongleEvent {
+            mac: "00000000".into(),
+            timestamp: std::time::SystemTime::now(),
+            sensor_type: SensorType::Unknown(0),
+            event_type: ows::SUB_OVERHEARD_SEALED,
+            data: TelemetryData::OverheardSealed { rssi: -76, report_id: Some(ctr) },
+            dongle_mac: Some("77A85A36".into()),
+            overheard_short: Some(0x000C),
+        };
+        let (_, _) = roaming.process(mk_overheard(1), t0 + Duration::from_secs(30));
+
+        // Pin for OTA transfer + nested pin for post-OTA verification, then simulate 20 overheard OTA polls
+        // over 6 minutes while owner only handles OWS_SUB_OTA_NEED (non-telemetry).
+        roaming.pin_for_ota("778B8C64");
+        let mut now = t0 + Duration::from_secs(30);
+        for seq in 2..22u64 {
+            now += Duration::from_secs(18);
+            roaming.note_ota_activity("778B8C64", "77A855AB");
+            let (_, acts) = roaming.process(mk_overheard(seq), now);
+            assert!(acts.is_empty(), "must not roam during OTA at seq {seq}");
+        }
+
+        // Acquire post-OTA verification pin before transfer pin releases, then release both.
+        roaming.pin_for_ota("778B8C64");
+        roaming.unpin_for_ota("778B8C64");
+        let (_, acts_verifying) = roaming.process(mk_overheard(99), now + Duration::from_secs(10));
+        assert!(acts_verifying.is_empty(), "must stay pinned during post-OTA confirmation");
+
+        roaming.unpin_for_ota("778B8C64");
+        let settled = roaming.state.lock().unwrap().settle(now + Duration::from_secs(30), &roaming.cfg);
+        assert!(settled.is_empty(), "must not trigger bogus OwnerMissing handover after OTA unpin: {:?}", settled);
+        assert_eq!(roaming.state.lock().unwrap().tracker.evidence("778B8C64").missed, 0);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

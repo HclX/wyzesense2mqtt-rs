@@ -100,6 +100,31 @@ impl SensorState {
     }
 }
 
+struct OtaPinGuard {
+    roaming: Option<Arc<crate::roaming::Roaming>>,
+    mac: String,
+}
+
+impl OtaPinGuard {
+    fn new(roaming: &Option<Arc<crate::roaming::Roaming>>, mac: &str) -> Self {
+        if let Some(r) = roaming {
+            r.pin_for_ota(mac);
+        }
+        Self {
+            roaming: roaming.clone(),
+            mac: mac.to_string(),
+        }
+    }
+}
+
+impl Drop for OtaPinGuard {
+    fn drop(&mut self) {
+        if let Some(r) = &self.roaming {
+            r.unpin_for_ota(&self.mac);
+        }
+    }
+}
+
 /// One persisted sensor OTA entry in `state/ota_queue.yaml`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PendingSensorOta {
@@ -743,9 +768,10 @@ impl Firmware {
             .cloned()
             .collect();
         for item in items {
+            let pin = OtaPinGuard::new(&self.roaming, &item.mac);
             let me = Arc::clone(self);
             tokio::spawn(async move {
-                me.verify_sensor_after_ota(item).await;
+                me.verify_sensor_after_ota(item, pin).await;
             });
         }
     }
@@ -1005,22 +1031,53 @@ impl Firmware {
         let product = &wave[0].product;
         let source = &wave[0].artifact_source;
         let (version, builds) = self.fetch_sensor_slots_for_source(source, product).await?;
+        let image_total = builds[0].len();
         let targets: Vec<[u8; 8]> = wave
             .iter()
             .map(|w| mac_bytes(&w.mac))
             .collect::<Result<_, _>>()?;
         let wave_macs: HashSet<String> = wave.iter().map(|w| w.mac.clone()).collect();
 
+        // Best-effort prefetch any wave sensor's active catalog release if not yet cached locally,
+        // so fresh installs can synthesize intra-page CAP_DELTA patches immediately.
+        let mut to_prefetch: Vec<String> = Vec::new();
+        {
+            let cat = self.catalog.lock().await;
+            for w in wave {
+                for ver in cat.uncached_matching_release_versions(
+                    product,
+                    w.from_version.as_deref(),
+                    w.from_version_u32,
+                ) {
+                    if !to_prefetch.contains(&ver) {
+                        to_prefetch.push(ver);
+                    }
+                }
+            }
+        }
+        let repo = super::catalog::repo_for_product(product).to_string();
+        for ver in to_prefetch {
+            let src = ArtifactSource::CatalogRelease { repo: repo.clone(), version: ver };
+            let _ = self.fetch_sensor_slots_for_source(&src, product).await;
+        }
+
         let mut ota = Ota::new(builds, Targets::Macs(targets), self.pending_timeout, Instant::now())
             .map_err(|e| e.to_string())?;
+        let mut base_builds = 0usize;
+        for pair in self.cached_sensor_slot_pairs(product).await {
+            if ota.add_base_build(pair).is_ok() {
+                base_builds += 1;
+            }
+        }
         let (board_id, build) = ota.build();
         info!(
-            "Sensor OTA wave on {}: {} ({:08X}) build {} for {} sensor(s)",
+            "Sensor OTA wave on {}: {} ({:08X}) build {} for {} sensor(s) (base_builds={})",
             gateway,
             version,
             board_id,
             build,
-            wave.len()
+            wave.len(),
+            base_builds
         );
 
         let before = engine
@@ -1236,7 +1293,7 @@ impl Firmware {
                 }
                 if !step.events.is_empty() {
                     let now = unix_now();
-                    let mut newly_verifying: Vec<PendingSensorOta> = Vec::new();
+                    let mut newly_verifying: Vec<(PendingSensorOta, OtaPinGuard)> = Vec::new();
                     let mut done_history: Vec<(&'static str, PendingSensorOta)> = Vec::new();
                     self.mutate_queue(|q| {
                         for ev in &step.events {
@@ -1261,21 +1318,24 @@ impl Firmware {
                                     last_wave_activity = Instant::now();
                                     let mac_s = String::from_utf8_lossy(mac).to_string();
                                     last_progress.insert(mac_s.clone(), Instant::now());
-                                    if pinned_macs.insert(mac_s.clone()) {
-                                        if let Some(r) = &self.roaming {
+                                    if let Some(r) = &self.roaming {
+                                        if pinned_macs.insert(mac_s.clone()) {
                                             r.pin_for_ota(&mac_s);
                                         }
+                                        r.note_ota_activity(&mac_s, gateway);
                                     }
                                     if let Some(item) = q.iter_mut().find(|i| i.mac == mac_s && i.active()) {
                                         if item.state != SensorState::Updating {
                                             if let Some((_, off)) = need_offset.filter(|(m, _)| m == mac) {
-                                                if off > 0 {
+                                                if off > 0 && off < 0x8000_0000 {
                                                     item.resumed_offset = Some(off);
+                                                } else if off >= 0x8000_0000 && *done > 0 {
+                                                    item.resumed_offset = Some(*done);
                                                 }
                                             }
                                         }
                                         item.state = SensorState::Updating;
-                                        item.done = *done;
+                                        item.done = item.done.max(*done);
                                         item.total = *total;
                                         item.message = None;
                                         item.updated_at = now;
@@ -1285,22 +1345,27 @@ impl Firmware {
                                     last_wave_activity = Instant::now();
                                     let mac_s = String::from_utf8_lossy(mac).to_string();
                                     last_progress.remove(&mac_s);
-                                    if pinned_macs.remove(&mac_s) {
-                                        if let Some(r) = &self.roaming {
-                                            r.unpin_for_ota(&mac_s);
-                                        }
+                                    if let Some(r) = &self.roaming {
+                                        r.note_ota_activity(&mac_s, gateway);
                                     }
                                     let detail_mv = done_detail.filter(|(m, _)| m == mac).map(|(_, d)| d);
                                     if let Some(item) = q.iter_mut().find(|i| i.mac == mac_s) {
                                         item.updated_at = now;
                                         if *status == 0 {
+                                            if item.total == 0 {
+                                                item.total = image_total;
+                                            }
+                                            item.done = item.total;
                                             item.retry_after = None;
                                             item.last_outcome = Some("ok".into());
                                             item.last_detail_mv = None;
                                             if self.verify_after_ota {
+                                                // Acquire post-OTA confirmation pin BEFORE releasing the transfer pin
+                                                // so roaming cannot hand over the sensor while it reboots into the new slot.
+                                                let verify_pin = OtaPinGuard::new(&self.roaming, &mac_s);
                                                 item.state = SensorState::Verifying;
                                                 item.message = Some("Rebooting into new firmware; waiting for confirmation…".into());
-                                                newly_verifying.push(item.clone());
+                                                newly_verifying.push((item.clone(), verify_pin));
                                             } else {
                                                 item.state = SensorState::Done;
                                                 item.message = None;
@@ -1353,6 +1418,11 @@ impl Firmware {
                                             }
                                         }
                                     }
+                                    if pinned_macs.remove(&mac_s) {
+                                        if let Some(r) = &self.roaming {
+                                            r.unpin_for_ota(&mac_s);
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1371,10 +1441,10 @@ impl Firmware {
                         });
                     }
                     // Spawn post-OTA verification immediately so other sensors in the wave don't delay it.
-                    for item in newly_verifying {
+                    for (item, pin) in newly_verifying {
                         let me = Arc::clone(self);
                         tokio::spawn(async move {
-                            me.verify_sensor_after_ota(item).await;
+                            me.verify_sensor_after_ota(item, pin).await;
                         });
                     }
                 }
@@ -1524,9 +1594,10 @@ impl Firmware {
                 let _ = self.request_sensor_info(&item.mac).await;
             }
             for item in to_reverify {
+                let pin = OtaPinGuard::new(&self.roaming, &item.mac);
                 let this = Arc::clone(self);
                 tokio::spawn(async move {
-                    this.verify_sensor_after_ota(item).await;
+                    this.verify_sensor_after_ota(item, pin).await;
                 });
             }
         }
@@ -1534,7 +1605,7 @@ impl Firmware {
         res
     }
 
-    async fn verify_sensor_after_ota(self: &Arc<Self>, item: PendingSensorOta) {
+    async fn verify_sensor_after_ota(self: &Arc<Self>, item: PendingSensorOta, _ota_pin: OtaPinGuard) {
         let started = Instant::now();
         let done_unix = if item.updated_at > 0 { item.updated_at } else { unix_now() };
         let mut requested_info = false;
