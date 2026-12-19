@@ -507,6 +507,83 @@ impl CatalogStore {
         self.catalog.releases.get(repo)?.iter().find(|r| r.version == version)
     }
 
+    /// Returns all verified `[slot_a, slot_b]` image pairs for `product` already present on local disk
+    /// (both uploaded local artifacts and already-cached catalog releases, without network I/O).
+    pub fn cached_sensor_slot_pairs(&self, product: &str) -> Vec<[Vec<u8>; 2]> {
+        let mut out = Vec::new();
+        let mut local_ids: Vec<&String> = self.local_artifacts.keys().collect();
+        local_ids.sort();
+        for id in local_ids {
+            let art = &self.local_artifacts[id];
+            if art.product != product {
+                continue;
+            }
+            let Some((mf_a, mf_b)) = art.sensor_slot_files() else { continue };
+            let dir = self.local_dir.join(&art.id);
+            let (Ok(a), Ok(b)) = (std::fs::read(dir.join(&mf_a.file)), std::fs::read(dir.join(&mf_b.file))) else {
+                continue;
+            };
+            if mf_a.verify(&a).is_ok() && mf_b.verify(&b).is_ok() {
+                out.push([a, b]);
+            }
+        }
+        let repo = repo_for_product(product);
+        if let Some(rels) = self.catalog.releases.get(repo) {
+            for rel in rels {
+                let Some((mf_a, mf_b)) = rel.sensor_slot_files(product) else { continue };
+                let remote = rel.base_url.starts_with("http://") || rel.base_url.starts_with("https://");
+                let dir = if remote {
+                    self.cache_dir.join("assets").join(repo).join(&rel.version)
+                } else {
+                    PathBuf::from(&rel.base_url)
+                };
+                let (Ok(a), Ok(b)) = (std::fs::read(dir.join(&mf_a.file)), std::fs::read(dir.join(&mf_b.file))) else {
+                    continue;
+                };
+                if mf_a.verify(&a).is_ok() && mf_b.verify(&b).is_ok() {
+                    out.push([a, b]);
+                }
+            }
+        }
+        out
+    }
+
+    /// Finds remote catalog release versions for `product` matching `(from_version, from_version_u32)`
+    /// whose slot A/B assets are not yet cached on local disk, so `run_wave` can best-effort prefetch
+    /// a sensor's active base build for `OTA_CAP_DELTA` intra-page patching.
+    pub fn uncached_matching_release_versions(
+        &self,
+        product: &str,
+        from_version: Option<&str>,
+        from_version_u32: Option<u32>,
+    ) -> Vec<String> {
+        let mut out = Vec::new();
+        if !self.config.auto_download || (from_version.is_none() && from_version_u32.is_none()) {
+            return out;
+        }
+        let repo = repo_for_product(product);
+        let Some(rels) = self.catalog.releases.get(repo) else { return out };
+        for rel in rels {
+            let ver_matches = from_version.is_some_and(|v| rel.version == v)
+                || (from_version_u32.is_some() && rel.effective_version_u32() == from_version_u32);
+            if !ver_matches {
+                continue;
+            }
+            let Some((mf_a, mf_b)) = rel.sensor_slot_files(product) else { continue };
+            let remote = rel.base_url.starts_with("http://") || rel.base_url.starts_with("https://");
+            if !remote {
+                continue;
+            }
+            let dir = self.cache_dir.join("assets").join(repo).join(&rel.version);
+            let a_ok = std::fs::read(dir.join(&mf_a.file)).is_ok_and(|a| mf_a.verify(&a).is_ok());
+            let b_ok = std::fs::read(dir.join(&mf_b.file)).is_ok_and(|b| mf_b.verify(&b).is_ok());
+            if !(a_ok && b_ok) {
+                out.push(rel.version.clone());
+            }
+        }
+        out
+    }
+
     /// Reads a cached/local file or downloads & verifies it against `mf`.
     pub async fn fetch_asset(
         &self,
@@ -996,6 +1073,87 @@ mod tests {
         let st2 = store.sync().await.unwrap();
         assert_eq!(st2.ows_latest.as_deref(), Some("v0.2.8"));
         assert_eq!(*hits.lock().unwrap(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cached_sensor_slot_pairs_collects_local_artifacts_and_cached_releases() {
+        let mk_slot = |slot: u32, brd: u32, ver: u32| -> Vec<u8> {
+            let base = [0x01000u32, 0x0F000][slot as usize];
+            let mut code: Vec<u8> = (0..512u32).map(|i| (i * 17 + ver) as u8).collect();
+            code[0..4].copy_from_slice(&0x2000_5000u32.to_le_bytes());
+            code[4..8].copy_from_slice(&((base + 0x100 + 0x41) | 1).to_le_bytes());
+            let mut img = vec![0xFFu8; 0x100];
+            img[0..4].copy_from_slice(b"OWSI");
+            img[4..8].copy_from_slice(&brd.to_le_bytes());
+            img[8..12].copy_from_slice(&ver.to_le_bytes());
+            img[12..16].copy_from_slice(&(code.len() as u32).to_le_bytes());
+            img[16..20].copy_from_slice(&crc32fast::hash(&code).to_le_bytes());
+            img[20..24].copy_from_slice(&slot.to_le_bytes());
+            img.extend_from_slice(&code);
+            img
+        };
+        let id = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("w2m_cat_pairs_{}", id));
+        let rel_dir = dir.join("rel");
+        std::fs::create_dir_all(&rel_dir).unwrap();
+        let brd = crate::protocol::ows::board_id_of(
+            crate::protocol::ows::board_spec_by_name("sensor-contact-v1").unwrap().firmware_name,
+        );
+        let (rel_a, rel_b) = (mk_slot(0, brd, 10), mk_slot(1, brd, 10));
+        std::fs::write(rel_dir.join("ows-sensor-contact-v1-slot-a-v0.2.10.img"), &rel_a).unwrap();
+        std::fs::write(rel_dir.join("ows-sensor-contact-v1-slot-b-v0.2.10.img"), &rel_b).unwrap();
+        let manifest = serde_json::json!({
+            "format": "openwyzesense-release",
+            "version": "v0.2.10",
+            "files": [
+                {
+                    "file": "ows-sensor-contact-v1-slot-a-v0.2.10.img",
+                    "device": "Wyze v1 contact",
+                    "what": "sensor",
+                    "product": "sensor-contact-v1",
+                    "size": rel_a.len(),
+                    "sha256": sha256_hex(&rel_a),
+                },
+                {
+                    "file": "ows-sensor-contact-v1-slot-b-v0.2.10.img",
+                    "device": "Wyze v1 contact",
+                    "what": "sensor",
+                    "product": "sensor-contact-v1",
+                    "size": rel_b.len(),
+                    "sha256": sha256_hex(&rel_b),
+                }
+            ]
+        });
+        std::fs::write(rel_dir.join("manifest.json"), manifest.to_string()).unwrap();
+
+        let mut store = CatalogStore::new(
+            dir.join("cache"),
+            dir.join("local"),
+            CatalogConfig {
+                legacy_source: Some(rel_dir.to_string_lossy().into_owned()),
+                ..Default::default()
+            },
+        );
+        let (loc_a, loc_b) = (mk_slot(0, brd, 11), mk_slot(1, brd, 11));
+        store
+            .register_local_artifact(
+                "local-v11",
+                "sensor-contact-v1",
+                Some("v0.2.11"),
+                None,
+                vec![
+                    ("slot-a.img".into(), loc_a.clone()),
+                    ("slot-b.img".into(), loc_b.clone()),
+                ],
+            )
+            .unwrap();
+
+        let pairs = store.cached_sensor_slot_pairs("sensor-contact-v1");
+        assert_eq!(pairs.len(), 2);
+        assert_eq!(pairs[0], [loc_a, loc_b]);
+        assert_eq!(pairs[1], [rel_a, rel_b]);
+        assert!(store.cached_sensor_slot_pairs("sensor-motion-v1").is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

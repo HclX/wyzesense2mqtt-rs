@@ -939,3 +939,157 @@ async fn remote_roaming_migration_preregisters_stages_cmd_and_cleans_source() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn ota_cap_delta_serves_local_base_patch_and_snaps_progress_to_100_on_done() {
+    let id = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let dir = std::env::temp_dir().join(format!("w2m_sota_cap_delta_{}", id));
+    std::fs::create_dir_all(&dir).unwrap();
+    let brd = ows::board_id_of(ows::board_spec_by_name("sensor-contact-v1").unwrap().firmware_name);
+
+    // Build a 2-page (0x2000 code bytes + 0x100 header = 8,448 B) base v5 and edited target v6 pair.
+    let mk_pair = |version: u32, patch_p1: Option<&[u8]>| -> [Vec<u8>; 2] {
+        [0u32, 1u32].map(|slot| {
+            let mut img = slot_image(slot, brd, version, 0x2000);
+            // Plant two cross-slot relocated pointer words in Page 1 (image offset >= 0x1000).
+            let slot_base = [0x01000u32, 0x0F000][slot as usize];
+            img[0x1020..0x1024].copy_from_slice(&(slot_base + 0x455).to_le_bytes());
+            img[0x1080..0x1084].copy_from_slice(&(slot_base + 0x9AD).to_le_bytes());
+            if let Some(edit) = patch_p1 {
+                img[0x1200..0x1200 + edit.len()].copy_from_slice(edit);
+            }
+            let crc = crc32fast::hash(&img[0x100..]);
+            img[16..20].copy_from_slice(&crc.to_le_bytes());
+            img
+        })
+    };
+    let [base_a, base_b] = mk_pair(5, None);
+    let [retag_a, retag_b] = mk_pair(55, None); // identical [0x100..] payload, different header version
+    let [target_a, target_b] = mk_pair(6, Some(b"W2M-CAP-DELTA-PATCH-V6"));
+    let total_len = target_a.len();
+    let source = release_dir(&dir, &target_a, &target_b);
+
+    let (event_tx, event_rx) = mpsc::channel(256);
+    std::mem::forget(event_rx);
+    let (status_tx, status_rx) = mpsc::channel(64);
+    std::mem::forget(status_rx);
+    let (broadcast_tx, _) = tokio::sync::broadcast::channel(1024);
+    let engines: EnginesMap = Arc::new(tokio::sync::Mutex::new(Default::default()));
+    let sm = Arc::new(Mutex::new(SensorManager::new(
+        dir.join("sensors.yaml").to_string_lossy().to_string(),
+        dir.join("state.yaml").to_string_lossy().to_string(),
+    )));
+    let roaming = Roaming::new(
+        RoamingConfig { probe_timeout: Duration::from_millis(300), ..Default::default() },
+        Arc::clone(&engines),
+        Arc::clone(&sm),
+        broadcast_tx.clone(),
+    );
+
+    let gw = VirtualDongle::new(GW, "OWS").with_ows(
+        NET,
+        vec![
+            NvSensor { mac: S.into(), short: 0x0003, sensor_type: 0x01 },
+            NvSensor { mac: "778B8C64".into(), short: 0x0004, sensor_type: 0x01 },
+        ],
+    );
+    let mut engine = Engine::new(gw.transport(), event_tx.clone());
+    let _exit = engine.start();
+    engine.initialize_handshake().await.unwrap();
+    let list = engine.get_sensor_list().await.unwrap();
+    sm.lock().unwrap().assign_dongle(GW, &list);
+    engines.lock().await.insert(GW.into(), engine);
+    roaming.gateway_connected(GW).await;
+
+    let local = LocalDongles::new(Arc::clone(&engines), Arc::clone(&sm), event_tx, status_tx, broadcast_tx.clone());
+    let firmware = Firmware::new(
+        local,
+        engines,
+        Some(Arc::clone(&roaming)),
+        broadcast_tx,
+        &dir.join("state"),
+        Some(source.to_string_lossy().to_string()),
+    )
+    .with_verify_after_ota(false);
+
+    // Register both base v5 and retagged v55 (same [0x100..] payload) as local artifacts.
+    firmware
+        .register_local_artifact(
+            "base-v5",
+            "sensor-contact-v1",
+            Some("v0.2.3+5"),
+            None,
+            vec![("slot-a.img".into(), base_a.clone()), ("slot-b.img".into(), base_b.clone())],
+        )
+        .await
+        .unwrap();
+    firmware
+        .register_local_artifact(
+            "base-v5-retag",
+            "sensor-contact-v1",
+            Some("v0.2.3+55"),
+            None,
+            vec![("slot-a.img".into(), retag_a), ("slot-b.img".into(), retag_b)],
+        )
+        .await
+        .unwrap();
+
+    firmware
+        .start_sensor_update(GW, vec![S.into(), "778B8C64".into()], "contact-v1")
+        .await
+        .unwrap();
+    wait(&firmware, "both staged", |j| {
+        j.sensors.iter().all(|r| r.state == SensorState::PendingCheckIn)
+    })
+    .await;
+
+    // 1. Sensor S runs an unknown base (crc14 = 0x3ABC): pure sparse stream caps intermediate progress at 4096 B,
+    //    and `OTA_DONE_OK` snaps `done` cleanly to `total_len` (100%).
+    let unknown_off = ows_host::ota::DELTA_BASE | (0x3ABCu32 << 16);
+    let before = gw.ows().ota_data.len();
+    gw.inject_ota_need(S, 1, unknown_off, 80);
+    for _ in 0..100 {
+        if gw.ows().ota_data.len() > before {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let mid = wait(&firmware, "unknown-base progress", |j| j.sensors[0].state == SensorState::Updating).await;
+    assert_eq!(mid.sensors[0].done, 4096);
+    assert_eq!(mid.sensors[0].total, total_len);
+    assert_eq!(gw.ows().ota_data[before].1[0], ows_host::ota::DELTA_MODE_RELOC_SPARSE);
+
+    gw.inject_ota_done(S, 0);
+    let after_s = wait(&firmware, "S done at 100%", |j| j.sensors[0].state == SensorState::Done).await;
+    assert_eq!(after_s.sensors[0].done, total_len, "OTA_DONE_OK must snap done to 100%");
+    let q_s = firmware.pending_sensor_queue().into_iter().find(|q| q.mac == S).unwrap();
+    assert_eq!(q_s.done, total_len);
+
+    // 2. Sensor 778B8C64 runs base_a (Slot A active -> updating Slot B = 1): `cached_sensor_slot_pairs` supplies
+    //    `base-v5` (without false ambiguity from `base-v5-retag`) and serves `DELTA_MODE_PATCH` (0x02)!
+    let crc14_a = ows_host::ota::header(&base_a).3 & ows_host::ota::DELTA_CRC_MASK;
+    let patch_off = ows_host::ota::DELTA_BASE | (crc14_a << 16);
+    let before2 = gw.ows().ota_data.len();
+    for step_off in [0u32, 80, 160] {
+        let prev_len = gw.ows().ota_data.len();
+        gw.inject_ota_need("778B8C64", 1, patch_off + step_off, 80);
+        for _ in 0..100 {
+            if gw.ows().ota_data.len() > prev_len {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+    assert_eq!(
+        gw.ows().ota_data[before2].1[0],
+        ows_host::ota::DELTA_MODE_PATCH,
+        "registered local artifact must enable intra-page DELTA_MODE_PATCH"
+    );
+    let mid2 = wait(&firmware, "known-base patch progress", |j| j.sensors[1].done == total_len).await;
+    assert_eq!(mid2.sensors[1].done, total_len);
+    gw.inject_ota_done("778B8C64", 0);
+    let done = wait(&firmware, "wave finished", |j| !j.active()).await;
+    assert!(done.sensors.iter().all(|r| r.state == SensorState::Done && r.done == total_len));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

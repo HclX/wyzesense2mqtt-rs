@@ -1859,6 +1859,12 @@ impl Firmware {
         }
     }
 
+    /// Collects all verified `[slot_a, slot_b]` pairs for `product` already cached on local disk
+    /// so `ows_host::ota::Ota` can synthesize intra-page bindiff patches (`CAP_DELTA`).
+    pub(super) async fn cached_sensor_slot_pairs(&self, product: &str) -> Vec<[Vec<u8>; 2]> {
+        self.catalog.lock().await.cached_sensor_slot_pairs(product)
+    }
+
     /// Downloads & verifies Slot A + Slot B sensor images for `source` and `product`.
     pub(super) async fn fetch_sensor_slots_for_source(
         &self,
