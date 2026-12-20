@@ -83,6 +83,24 @@ pub struct Engine {
     /// Optional weak handles to peer engines + SensorManager so auto-verify
     /// can remove a newly paired sensor from any previous dongle once.
     peer_context: Arc<Mutex<Option<PeerContext>>>,
+    /// Outcome of the most recent auto-pairing attempt on this gateway.
+    last_pair_event: Arc<Mutex<Option<PairEvent>>>,
+}
+
+/// Result of the most recent auto-pairing attempt on a gateway.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct PairEvent {
+    /// Monotonic per-engine sequence number so clients can detect new events.
+    pub seq: u64,
+    /// Sensor MAC address.
+    pub mac: String,
+    /// True when verification committed to NVRAM; false on R1/verify error.
+    pub ok: bool,
+    /// Unix epoch seconds when the attempt finished.
+    pub at: u64,
+    /// Optional failure reason when `ok` is false.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 type OtaListener = Arc<Mutex<Option<mpsc::UnboundedSender<Packet>>>>;
@@ -101,6 +119,7 @@ impl Engine {
         let paired_sensors = Arc::new(Mutex::new(HashSet::new()));
         let sensor_list_loaded = Arc::new(AtomicBool::new(false));
         let peer_context = Arc::new(Mutex::new(None));
+        let last_pair_event = Arc::new(Mutex::new(None));
 
         Self {
             transport,
@@ -124,6 +143,7 @@ impl Engine {
             paired_sensors,
             sensor_list_loaded,
             peer_context,
+            last_pair_event,
         }
     }
 
@@ -216,6 +236,7 @@ impl Engine {
                     }
                     Err(e) => {
                         error!("Auto-Pairing: Failed R1 exchange for sensor {}: {}", mac, e);
+                        engine_clone.record_pair_event(&mac, false, Some(format!("R1 exchange failed: {}", e)));
                         continue;
                     }
                 }
@@ -229,8 +250,10 @@ impl Engine {
                 info!("Auto-Pairing: Committing verification for sensor {} to NVRAM...", mac);
                 if let Err(e) = engine_clone.verify_sensor(&mac, s_type).await {
                     error!("Auto-Pairing: Failed to verify sensor {}: {}", mac, e);
+                    engine_clone.record_pair_event(&mac, false, Some(format!("Verification failed: {}", e)));
                 } else {
                     info!("Auto-Pairing: Sensor {} successfully paired & committed to NVRAM!", mac);
+                    engine_clone.record_pair_event(&mac, true, None);
                     let dongle_mac = engine_clone.shared_dongle_mac.lock().unwrap().clone();
                     if let (Some(new_dongle), Some((engines, sensor_manager))) =
                         (dongle_mac.as_deref(), engine_clone.upgrade_peer_context())
@@ -829,6 +852,27 @@ impl Engine {
         self.is_scanning.load(Ordering::SeqCst)
     }
 
+    /// Returns the most recent auto-pairing attempt outcome on this gateway.
+    pub fn last_pair_event(&self) -> Option<PairEvent> {
+        self.last_pair_event.lock().unwrap().clone()
+    }
+
+    fn record_pair_event(&self, mac: &str, ok: bool, error: Option<String>) {
+        let at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let mut slot = self.last_pair_event.lock().unwrap();
+        let seq = slot.as_ref().map(|e| e.seq + 1).unwrap_or(1);
+        *slot = Some(PairEvent {
+            seq,
+            mac: mac.to_string(),
+            ok,
+            at,
+            error,
+        });
+    }
+
     /// Exchanges a crypto token (R1) with a sensor during the pairing handshake.
     /// This must be called after scan detection and before verify_sensor.
     pub async fn get_sensor_r1(&mut self, mac: &str) -> Result<Vec<u8>> {
@@ -1235,6 +1279,7 @@ impl Clone for Engine {
             paired_sensors: Arc::clone(&self.paired_sensors),
             sensor_list_loaded: Arc::clone(&self.sensor_list_loaded),
             peer_context: Arc::clone(&self.peer_context),
+            last_pair_event: Arc::clone(&self.last_pair_event),
         }
     }
 }
