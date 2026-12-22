@@ -1675,12 +1675,14 @@ impl Roaming {
                                 st.conflicts.insert(evt.mac.clone(), ((Some(short), Some(other), at), now));
                             }
                             None if known.contains(&evt.mac)
-                                && !ows::is_zero_mac(&evt.mac)
-                                && !matches!(evt.data, TelemetryData::OverheardSealed { .. }) =>
+                                && !ows::is_zero_mac(&evt.mac) =>
                             {
                                 // Known sensor in state.yaml whose previous gateway was retired
                                 // across a restart: adopt it onto this online roaming gateway
                                 // (#119) and deliver the report once (deduped across gateways).
+                                // Also handles overheard SL_HELLO (0x21) from orphaned OWS sensors
+                                // (#138), which carry a plaintext 8-byte MAC; SL_FRAME carries a
+                                // zero MAC so it is still excluded above.
                                 let raw_rssi = report_rssi(&evt);
                                 let at = evt
                                     .timestamp
@@ -1718,7 +1720,7 @@ impl Roaming {
                                     at,
                                     &gateway,
                                 );
-                                if duplicate {
+                                if duplicate || matches!(evt.data, TelemetryData::OverheardSealed { .. }) {
                                     return (None, actions);
                                 }
                                 evt.dongle_mac = Some(gateway);
@@ -2477,6 +2479,97 @@ mod tests {
         let (out4, act4) = roaming.process(mk_evt("77C681FF", "7779749A", 0x0002), now);
         assert!(out4.is_none());
         assert!(act4.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn orphaned_known_ows_sensor_is_adopted_from_overheard_sl_hello() {
+        use crate::protocol::telemetry::SensorType;
+        let dir = std::env::temp_dir().join(format!("w2m-roam-adopt-hello-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mgr = Arc::new(Mutex::new(SensorManager::new(
+            dir.join("sensors.yaml").to_string_lossy().into_owned(),
+            dir.join("state.yaml").to_string_lossy().into_owned(),
+        )));
+        mgr.lock()
+            .unwrap()
+            .register_and_persist_sensor("77C681B2".into(), SensorType::ClimateV2, None)
+            .unwrap();
+
+        let (btx, _) = tokio::sync::broadcast::channel(8);
+        let engines: EnginesMap = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+        let roaming = Roaming::new(RoamingConfig::default(), engines, Arc::clone(&mgr), btx);
+        let id = NetworkIdentity { pan: 0x845B, short: 0x3366, ext: 0x00124B001E9FF933 };
+        let now = Instant::now();
+        {
+            let mut st = roaming.state.lock().unwrap();
+            for (mac, table) in [
+                ("778B5F7E", vec![NvSensor { mac: "77C685AE".into(), short: 0x000A, sensor_type: 0x03 }]),
+                ("7779749A", vec![]),
+            ] {
+                st.gateways.insert(
+                    mac.into(),
+                    Gateway {
+                        identity: id,
+                        build: None,
+                        supported: ows::FLAG_ROAM,
+                        enabled: ows::FLAG_ROAM,
+                        wanted: ows::FLAG_ROAM,
+                        table,
+                        net_key_loaded: true,
+                        is_local: mac == "778B5F7E",
+                        online: true,
+                        offline_since: None,
+                        last_flag_check: now,
+                    },
+                );
+            }
+        }
+
+        let mk_sealed = |mac: &str, gw: &str, short: u16, report_id: Option<u64>| DongleEvent {
+            mac: mac.into(),
+            timestamp: std::time::SystemTime::now(),
+            sensor_type: SensorType::Unknown(0),
+            event_type: ows::SUB_OVERHEARD_SEALED,
+            data: TelemetryData::OverheardSealed { rssi: -74, report_id },
+            dongle_mac: Some(gw.into()),
+            overheard_short: Some(short),
+        };
+
+        // 1. Overheard SL_HELLO for a known orphaned sensor -> NOT emitted downstream, Action::Adopt queued.
+        let (out1, act1) = roaming.process(mk_sealed("77C681B2", "778B5F7E", 0x0002, Some(0x1122334455667788)), now);
+        assert!(out1.is_none(), "OverheardSealed SL_HELLO must never be emitted downstream");
+        assert_eq!(act1.len(), 1, "expected Action::Adopt for orphaned known OWS sensor SL_HELLO");
+        assert!(matches!(&act1[0], Action::Adopt(a) if a.sensor == "77C681B2" && a.short == 0x0002 && a.to == "778B5F7E" && a.sensor_type == 0));
+
+        // 2. Same SL_HELLO overheard by a second gateway -> no duplicate Adopt.
+        let (out2, act2) = roaming.process(
+            mk_sealed("77C681B2", "7779749A", 0x0002, Some(0x1122334455667788)),
+            now + Duration::from_millis(10),
+        );
+        assert!(out2.is_none());
+        assert!(act2.is_empty());
+
+        // 3. Overheard SL_FRAME (zero MAC) -> still ignored.
+        let (out3, act3) = roaming.process(mk_sealed("00000000", "778B5F7E", 0x0009, Some(42)), now);
+        assert!(out3.is_none());
+        assert!(act3.is_empty());
+
+        // 4. Unknown sensor SL_HELLO -> still ignored.
+        let (out4, act4) = roaming.process(mk_sealed("77FFFFFF", "778B5F7E", 0x000B, Some(0xAABB)), now);
+        assert!(out4.is_none());
+        assert!(act4.is_empty());
+
+        // 5. Known orphaned sensor SL_HELLO on a conflicting short address (0x000A held by 77C685AE) -> NOT adopted.
+        mgr.lock()
+            .unwrap()
+            .register_and_persist_sensor("77C681FF".into(), SensorType::ClimateV2, None)
+            .unwrap();
+        let (out5, act5) = roaming.process(mk_sealed("77C681FF", "778B5F7E", 0x000A, Some(0xCCDD)), now);
+        assert!(out5.is_none());
+        assert!(act5.is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
