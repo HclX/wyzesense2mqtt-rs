@@ -22,6 +22,24 @@ pub const WARN_BATTERY_MV: u32 = 2300;
 /// RSSI threshold below which we warn about weak signal during OTA.
 pub const WARN_RSSI_DBM: i8 = -85;
 
+/// Per-product minimum raw battery voltage (mV) matching firmware `BOARD_OTA_MIN_MV`.
+pub fn default_min_battery_mv(product: &str) -> u32 {
+    match product {
+        "sensor-contact-v2" => 900,  // single 1.5 V AAA (boosted)
+        "sensor-motion-v2" => 1800,  // 2xAAA (boosted)
+        _ => DEFAULT_MIN_BATTERY_MV,
+    }
+}
+
+/// Per-product low-battery warning voltage (mV) matching firmware `BOARD_LOW_BAT_WARN_MV`.
+pub fn default_warn_battery_mv(product: &str) -> u32 {
+    match product {
+        "sensor-contact-v2" => 1150, // single 1.5 V AAA (boosted)
+        "sensor-motion-v2" => 2063,  // 2xAAA (boosted)
+        _ => WARN_BATTERY_MV,
+    }
+}
+
 /// Operator-editable overrides file (`config/ota_overrides.yaml`).
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct OtaOverrides {
@@ -304,7 +322,8 @@ pub fn resolve_plan(
     let mut warnings = Vec::new();
     let mut legacy_button_hint = false;
     let mut min_gateway_version: Option<String> = None;
-    let mut min_battery_mv = DEFAULT_MIN_BATTERY_MV;
+    let mut min_battery_mv = default_min_battery_mv(&dev.product);
+    let warn_battery_mv = default_warn_battery_mv(&dev.product);
     let mut rule_reason: Option<String> = None;
 
     // Step 1: Collect matching annotations from upstream catalog rules & local rules
@@ -670,7 +689,7 @@ pub fn resolve_plan(
                     mv as f32 / 1000.0,
                     min_battery_mv as f32 / 1000.0
                 ));
-            } else if mv < WARN_BATTERY_MV {
+            } else if mv < warn_battery_mv {
                 warnings.push(format!(
                     "Battery voltage is low ({:.2} V); OTA may abort if voltage sags under RF load",
                     mv as f32 / 1000.0
@@ -1015,5 +1034,117 @@ mod tests {
         };
         let p_dongle = resolve_plan(&dongle, &dongle_cat, &HashMap::new(), &OtaOverrides::default(), "stable");
         assert_eq!(p_dongle.status, PlanStatus::UpToDate);
+    }
+
+    #[test]
+    fn per_board_battery_thresholds_for_boosted_v2_sensors() {
+        let mut cat = Catalog::default();
+        cat.releases.insert(
+            REPO_OWS.into(),
+            vec![ReleaseEntry {
+                version: "v0.2.24".into(),
+                version_u32: OwsVersion::parse("v0.2.24").map(|v| v.0),
+                channel: "stable".into(),
+                published_at: String::new(),
+                release_url: String::new(),
+                summary: String::new(),
+                base_url: "https://example.invalid/v0.2.24".into(),
+                manifest_url: String::new(),
+                files: vec![
+                    ManifestFile {
+                        file: "ows-sensor-contact-v2-slot-a.img".into(),
+                        device: "Wyze v2 contact".into(),
+                        what: "sensor: slot A".into(),
+                        board: Some("wyze_contact_v2".into()),
+                        product: Some("sensor-contact-v2".into()),
+                        size: 53000,
+                        sha256: "0".repeat(64),
+                    },
+                    ManifestFile {
+                        file: "ows-sensor-contact-v2-slot-b.img".into(),
+                        device: "Wyze v2 contact".into(),
+                        what: "sensor: slot B".into(),
+                        board: Some("wyze_contact_v2".into()),
+                        product: Some("sensor-contact-v2".into()),
+                        size: 53000,
+                        sha256: "0".repeat(64),
+                    },
+                    ManifestFile {
+                        file: "ows-sensor-motion-v2-slot-a.img".into(),
+                        device: "Wyze v2 motion".into(),
+                        what: "sensor: slot A".into(),
+                        board: Some("wyze_motion_v2".into()),
+                        product: Some("sensor-motion-v2".into()),
+                        size: 53000,
+                        sha256: "1".repeat(64),
+                    },
+                    ManifestFile {
+                        file: "ows-sensor-motion-v2-slot-b.img".into(),
+                        device: "Wyze v2 motion".into(),
+                        what: "sensor: slot B".into(),
+                        board: Some("wyze_motion_v2".into()),
+                        product: Some("sensor-motion-v2".into()),
+                        size: 53000,
+                        sha256: "1".repeat(64),
+                    },
+                    ManifestFile {
+                        file: "ows-sensor-contact-v1-slot-a.img".into(),
+                        device: "Wyze v1 contact".into(),
+                        what: "sensor: slot A".into(),
+                        board: Some("wyze_contact_v1".into()),
+                        product: Some("sensor-contact-v1".into()),
+                        size: 53000,
+                        sha256: "2".repeat(64),
+                    },
+                    ManifestFile {
+                        file: "ows-sensor-contact-v1-slot-b.img".into(),
+                        device: "Wyze v1 contact".into(),
+                        what: "sensor: slot B".into(),
+                        board: Some("wyze_contact_v1".into()),
+                        product: Some("sensor-contact-v1".into()),
+                        size: 53000,
+                        sha256: "2".repeat(64),
+                    },
+                ],
+            }],
+        );
+        let mk = |product: &str, mv: u32| DeviceSnapshot {
+            mac: "77BD514D".into(),
+            kind: DeviceKind::Sensor,
+            product: product.into(),
+            board_id: None,
+            current_version: Some("v0.2.23".into()),
+            current_version_u32: OwsVersion::parse("v0.2.23").map(|v| v.0),
+            confirmed_ows: true,
+            slot: Some(0),
+            probation: false,
+            battery_mv: Some(mv),
+            rssi: Some(-62),
+            gateway_mac: Some("77A85A36".into()),
+            gateway_version: Some("v0.2.24".into()),
+            gateway_ota_supported: true,
+            link_authenticated: true,
+            gateway_has_key: true,
+        };
+        // Fresh 1xAAA contact-v2 (1.53 V): zero battery warnings!
+        let c_ok = resolve_plan(&mk("sensor-contact-v2", 1531), &cat, &HashMap::new(), &OtaOverrides::default(), "stable");
+        assert_eq!(c_ok.status, PlanStatus::UpdateAvailable);
+        assert!(c_ok.warnings.iter().all(|w| !w.contains("Battery")), "unexpected warning: {:?}", c_ok.warnings);
+        // Low 1xAAA contact-v2 (1.05 V): low warning, not below 0.90 V minimum.
+        let c_low = resolve_plan(&mk("sensor-contact-v2", 1050), &cat, &HashMap::new(), &OtaOverrides::default(), "stable");
+        assert!(c_low.warnings.iter().any(|w| w.contains("low")));
+        // Critical 1xAAA contact-v2 (0.85 V): minimum 0.90 V warning.
+        let c_crit = resolve_plan(&mk("sensor-contact-v2", 850), &cat, &HashMap::new(), &OtaOverrides::default(), "stable");
+        assert!(c_crit.warnings.iter().any(|w| w.contains("minimum 0.90 V")));
+        // 2xAAA motion-v2 (2.20 V): no warning (above 2.063 V warn); 1.95 V warns low; 1.75 V warns minimum 1.80 V.
+        assert!(resolve_plan(&mk("sensor-motion-v2", 2200), &cat, &HashMap::new(), &OtaOverrides::default(), "stable")
+            .warnings.iter().all(|w| !w.contains("Battery")));
+        assert!(resolve_plan(&mk("sensor-motion-v2", 1950), &cat, &HashMap::new(), &OtaOverrides::default(), "stable")
+            .warnings.iter().any(|w| w.contains("low")));
+        assert!(resolve_plan(&mk("sensor-motion-v2", 1750), &cat, &HashMap::new(), &OtaOverrides::default(), "stable")
+            .warnings.iter().any(|w| w.contains("minimum 1.80 V")));
+        // Standard 3 V contact-v1 (1.53 V) still warns minimum 1.80 V.
+        assert!(resolve_plan(&mk("sensor-contact-v1", 1531), &cat, &HashMap::new(), &OtaOverrides::default(), "stable")
+            .warnings.iter().any(|w| w.contains("minimum 1.80 V")));
     }
 }
