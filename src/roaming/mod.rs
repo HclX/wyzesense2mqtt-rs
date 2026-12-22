@@ -627,14 +627,11 @@ impl State {
         self.gateways.iter().filter(move |(_, g)| g.identity == identity && g.can_roam())
     }
 
-    /// Roaming is on for a network once two of our gateways carry it.
-    fn is_roaming(&self, identity: NetworkIdentity) -> bool {
-        self.members(identity).count() >= 2
-    }
-
+    /// Roaming is active for any gateway whose `FLAG_ROAM` is enabled, even if
+    /// it is the only gateway currently online after a restart (#140).
     fn roaming_identity(&self, gateway: &str) -> Option<NetworkIdentity> {
         let g = self.gateways.get(gateway)?;
-        (g.can_roam() && self.is_roaming(g.identity)).then_some(g.identity)
+        g.can_roam().then_some(g.identity)
     }
 
     /// The gateway whose table holds `mac`, preferring an online one.
@@ -2064,7 +2061,7 @@ impl Roaming {
             "flags_enabled": format!("{:08X}", g.enabled),
             "flags_configured": format!("{:08X}", g.wanted),
             "net_key_loaded": g.net_key_loaded,
-            "roaming": g.can_roam() && st.is_roaming(g.identity),
+            "roaming": g.can_roam(),
             "roaming_status": roaming_status,
             "is_primary": st.primary_network.as_ref().is_some_and(|p| p.origin_gateway == gateway),
             "primary_network": st.primary_network.as_ref().map(|p| p.identity.to_string()),
@@ -2098,7 +2095,7 @@ impl Roaming {
                     "online": g.online,
                     "is_local": g.is_local,
                     "network": g.identity.to_string(),
-                    "roaming": g.can_roam() && st.is_roaming(g.identity),
+                    "roaming": g.can_roam(),
                     "roaming_status": roaming_status,
                     "is_primary": st.primary_network.as_ref().is_some_and(|p| p.origin_gateway == *mac),
                     "build": g.build,
@@ -2724,5 +2721,122 @@ mod tests {
         assert_eq!(roaming.state.lock().unwrap().tracker.evidence("778B8C64").missed, 0);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn single_roaming_gateway_dedups_adopts_and_reports_roaming_true() {
+        use crate::protocol::telemetry::SensorType;
+        let dir = std::env::temp_dir().join(format!("w2m-roam-single-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mgr = Arc::new(Mutex::new(SensorManager::new(
+            dir.join("sensors.yaml").to_string_lossy().into_owned(),
+            dir.join("state.yaml").to_string_lossy().into_owned(),
+        )));
+        mgr.lock()
+            .unwrap()
+            .register_and_persist_sensor("77C681D0".into(), SensorType::ClimateV2, None)
+            .unwrap();
+
+        let (btx, _) = tokio::sync::broadcast::channel(8);
+        let engines: EnginesMap = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+        let roaming = Roaming::new(RoamingConfig::default(), engines, Arc::clone(&mgr), btx);
+        let id = NetworkIdentity { pan: 0x65FE, short: 0xD425, ext: 0x00124B00204F48FD };
+        let now = Instant::now();
+        roaming.state.lock().unwrap().gateways.insert(
+            "77A85A36".into(),
+            Gateway {
+                identity: id,
+                build: None,
+                supported: ows::FLAG_ROAM | ows::FLAG_DEDUP,
+                enabled: ows::FLAG_ROAM,
+                wanted: ows::FLAG_ROAM,
+                table: vec![],
+                net_key_loaded: true,
+                is_local: true,
+                online: true,
+                offline_since: None,
+                last_flag_check: now,
+            },
+        );
+
+        assert_eq!(roaming.gateway_json("77A85A36").unwrap()["roaming"], true);
+
+        let mk = |seq: u16| DongleEvent {
+            mac: "77C681D0".into(),
+            timestamp: std::time::SystemTime::now(),
+            sensor_type: SensorType::ClimateV2,
+            event_type: DongleEvent::EVENT_TYPE_CLIMATE,
+            data: TelemetryData::Climate {
+                temperature: 21.0,
+                humidity: 45,
+                battery: 80,
+                rssi: -65,
+                die_temperature_c: 20,
+                event_sequence: seq,
+            },
+            dongle_mac: Some("77A85A36".into()),
+            overheard_short: Some(0x0007),
+        };
+
+        // First overheard packet from orphaned known sensor adopts it and delivers once.
+        let (out1, act1) = roaming.process(mk(10), now);
+        assert!(out1.is_some());
+        assert_eq!(act1.len(), 1);
+        assert!(matches!(&act1[0], Action::Adopt(a) if a.sensor == "77C681D0" && a.to == "77A85A36"));
+
+        // Duplicate retry inside window is dropped by host dedup (firmware FLAG_DEDUP is off).
+        let (out2, act2) = roaming.process(mk(10), now + Duration::from_millis(50));
+        assert!(out2.is_none());
+        assert!(act2.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn primary_network_and_owners_use_separate_files() {
+        let dir = std::env::temp_dir().join(format!("w2m-roam-files-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let owners_path = dir.join("roaming_owners.yaml");
+        let mgr = Arc::new(Mutex::new(SensorManager::new(
+            dir.join("sensors.yaml").to_string_lossy().into_owned(),
+            dir.join("state.yaml").to_string_lossy().into_owned(),
+        )));
+        let (btx, _) = tokio::sync::broadcast::channel(8);
+        let engines: EnginesMap = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+        let cfg = RoamingConfig { owners_path: Some(owners_path.clone()), ..Default::default() };
+        let roaming = Roaming::new(cfg.clone(), engines.clone(), Arc::clone(&mgr), btx.clone());
+
+        let primary = PrimaryNetwork {
+            identity: NetworkIdentity { pan: 0x65FE, short: 0xD425, ext: 0x00124B00204F48FD },
+            origin_gateway: "77A85A36".into(),
+        };
+        roaming.save_primary_network(&primary);
+        roaming.set_owner("77C681D0", "77A85A36");
+
+        // Reload both files from disk and confirm neither overwrote the other.
+        let reloaded = Roaming::new(cfg, engines, mgr, btx);
+        let st = reloaded.state.lock().unwrap();
+        assert_eq!(st.primary_network.as_ref(), Some(&primary));
+        assert_eq!(st.owners.get("77C681D0").map(String::as_str), Some("77A85A36"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ows_features_defaults_roam_on_and_respects_opt_out() {
+        use crate::config::app_config::OwsFeatures;
+        let default_on = OwsFeatures::default();
+        assert_eq!(default_on.flags() & ows::FLAG_ROAM, ows::FLAG_ROAM);
+        assert_eq!(default_on.flags() & ows::FLAG_ANNOUNCE, ows::FLAG_ANNOUNCE);
+
+        let opt_out = OwsFeatures { roam: Some(false), ..Default::default() };
+        assert_eq!(opt_out.flags() & ows::FLAG_ROAM, 0);
+
+        let with_dedup = OwsFeatures { dedup: Some(true), ..Default::default() };
+        let cfg = RoamingConfig { default_flags: with_dedup.flags(), ..Default::default() };
+        let wanted = cfg.wanted_flags("77A85A36", ows::FLAG_ROAM | ows::FLAG_DEDUP | ows::FLAG_ANNOUNCE);
+        assert_eq!(wanted, ows::FLAG_ROAM | ows::FLAG_ANNOUNCE, "FLAG_ROAM must clear FLAG_DEDUP");
     }
 }
