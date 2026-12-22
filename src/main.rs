@@ -278,7 +278,7 @@ async fn run_daemon(
             hysteresis_db: ows.roam_hysteresis_db,
             default_flags: ows.defaults.flags(),
             gateway_flags: ows.gateways.keys().map(|mac| (mac.to_ascii_uppercase(), ows.flags_for(mac))).collect(),
-            owners_path: Some(std::path::PathBuf::from("state/roaming.yaml")),
+            owners_path: Some(std::path::PathBuf::from("state/roaming_owners.yaml")),
             roam_default: ows.defaults.roam,
             roam_gateways: ows
                 .gateways

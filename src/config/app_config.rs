@@ -192,17 +192,19 @@ impl OwsFeatures {
         }
     }
 
-    /// As `0x53F0` flag bits. `announce` defaults to `true` on the `ows` branch
-    /// so gateways advertise OpenWyzeSense capabilities (such as sensor version
-    /// info `0xC4`) unless explicitly disabled.
+    /// As `0x53F0` flag bits. Both `announce` and `roam` default to `true` on
+    /// the `ows` branch so gateways advertise OpenWyzeSense capabilities (such
+    /// as sensor version info `0xC4`) and stay in roaming mode even when only a
+    /// single gateway is online after a restart (#140), unless explicitly disabled.
     pub fn flags(&self) -> u32 {
         use crate::protocol::ows;
         let announce = self.announce.or(Some(true));
+        let roam = self.roam.or(Some(true));
         [
             (self.dedup, ows::FLAG_DEDUP),
             (self.fix_zero_mac, ows::FLAG_FIX_ZERO_MAC),
             (announce, ows::FLAG_ANNOUNCE),
-            (self.roam, ows::FLAG_ROAM),
+            (roam, ows::FLAG_ROAM),
         ]
         .iter()
         .filter(|(on, _)| *on == Some(true))
@@ -450,7 +452,7 @@ openwyzesense:
   dedup: false            # forward each sensor resend once
   fix_zero_mac: false     # name v1 contacts' zero-MAC reports
   announce: true          # advertise OpenWyzeSense capabilities (enables sensor version reporting)
-  # roam: true            # roaming between gateways sharing one network identity: automatic when unset
+  # roam: true            # enabled by default on OpenWyzeSense gateways (set false to disable)
   roam_hysteresis_db: 10  # how much stronger another gateway must hear a sensor to take it
   # firmware_source: "/path/to/release"  # optional local release directory or URL template
   ota:
