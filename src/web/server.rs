@@ -2002,7 +2002,7 @@ const HTML_CONTENT: &str = concat!(r##"
             <div class="flex items-center space-x-2 sm:space-x-3 min-w-0">
                 <span class="text-xl sm:text-2xl">📡</span>
                 <h1 class="text-base sm:text-xl font-bold tracking-tight text-teal-400 truncate"><span class="sm:hidden">WyzeSense</span><span class="hidden sm:inline">Wyze Sense Bridge</span></h1>
-                <span class="hidden sm:inline text-xs text-slate-600 font-mono">v"##, env!("CARGO_PKG_VERSION"), r##"</span>
+                <span class="hidden sm:inline text-xs text-slate-400 font-mono">v"##, env!("CARGO_PKG_VERSION"), r##"</span>
             </div>
             <div class="flex items-center gap-1.5 sm:gap-2.5 shrink-0">
                 <button onclick="loadDongles()" title="Refresh" aria-label="Refresh" class="inline-flex items-center justify-center gap-1 h-8 bg-slate-800 hover:bg-slate-700 border border-slate-700 px-2.5 sm:px-3 rounded-full text-xs font-semibold leading-none text-slate-300 transition">
@@ -2027,7 +2027,7 @@ const HTML_CONTENT: &str = concat!(r##"
 
     <footer class="border-t border-slate-800 bg-slate-900/20 py-3">
         <div class="max-w-5xl w-full mx-auto px-4 sm:px-6 text-center text-xs text-slate-500">
-            Wyze Sense to MQTT Bridge (Rust) — Multi-Dongle WebSocket Architecture
+            Wyze Sense to MQTT Bridge (Rust) <span class="font-mono text-slate-400">v"##, env!("CARGO_PKG_VERSION"), env!("W2M_GIT_SUFFIX"), r##"</span> — Multi-Dongle WebSocket Architecture
         </div>
     </footer>
 
