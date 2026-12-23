@@ -253,6 +253,8 @@ Keypad motion: the built-in PIR is what wakes the display when someone approache
 
 Availability self-healing: only `online` statuses are retained. A sleeping sensor's `offline` is not kept by the broker, so entities don't stay stuck "unavailable" for hours after the sensor wakes and reports again — the next report (or a gateway/HA restart, or HA's MQTT birth `homeassistant/status` → re-announce) restores the correct state. The same applies to the gateway's own LWT: an unclean shutdown marks entities unavailable without persisting that across broker restarts.
 
+While the broker is unreachable, sensors keep updating in the dashboard. Only the latest state of each sensor waits for the broker, so a reconnect brings Home Assistant up to date without playing back everything that happened in between.
+
 ---
 
 ## 🚨 Alarmo (Alarm Panel)
