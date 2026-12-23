@@ -1958,6 +1958,42 @@ mod batch_tests {
     }
 
     #[tokio::test]
+    async fn a_flashed_gateway_that_never_reports_is_not_done() {
+        let dir = std::env::temp_dir().join(format!("w2m_unverified_{}_{}", std::process::id(), unix_now()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fw = test_firmware(&dir);
+        let job = Job {
+            id: 1,
+            kind: JobKind::Install,
+            dongle: "9A78CCF6".into(),
+            device_path: String::new(),
+            step: Step::Restart,
+            phase: None,
+            done: 0,
+            total: 0,
+            message: None,
+            current: None,
+            target: None,
+            rule_source: None,
+            backup: None,
+            carried: None,
+            dropped: Vec::new(),
+        };
+        *fw.job.lock().unwrap() = Some(job.clone());
+        let plan = fw.plan_for_dongle("9A78CCF6").await.unwrap();
+
+        fw.finish_bridged_contact_update(&job, &plan, "v0.2.24", "written", Duration::from_millis(20)).await;
+
+        // "Update all" goes on only after Step::Done.
+        let end = fw.job().unwrap();
+        assert_eq!(end.step, Step::Failed);
+        assert!(end.message.unwrap().contains("did not confirm"));
+        let last = fw.history.lock().unwrap().first().cloned().unwrap();
+        assert_eq!((last.outcome.as_str(), last.target_version.as_deref()), ("unverified", Some("v0.2.24")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
     async fn gateway_batch_cancel_and_dismiss_lifecycle() {
         let dir = std::env::temp_dir().join(format!(
             "w2m_gw_batch_{}_{}",

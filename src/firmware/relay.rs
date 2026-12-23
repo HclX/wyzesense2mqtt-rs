@@ -15,6 +15,8 @@ use tracing::{info, warn};
 const STATUS_TTL: Duration = Duration::from_secs(10);
 /// How long a restarting relay is waited for.
 const RESTART_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+/// How long a flashed contact board has to come back and report its version.
+const CONTACT_VERIFY_TIMEOUT: Duration = Duration::from_secs(45);
 
 /// What a relay says about itself.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -376,46 +378,82 @@ impl Firmware {
             j.phase = None;
             j.message = Some("CC1310 flashed (keep=1); waiting for relay to reconnect…".into());
         });
-        let deadline = Instant::now() + Duration::from_secs(45);
-        let mut verified_ver = None;
-        while Instant::now() < deadline {
-            tokio::time::sleep(Duration::from_secs(2)).await;
+        self.finish_bridged_contact_update(job, plan, &version, body.trim(), CONTACT_VERIFY_TIMEOUT).await;
+        Ok(())
+    }
+
+    /// Waits for the flashed gateway to report the new version, and records how the update ended.
+    pub(super) async fn finish_bridged_contact_update(
+        &self,
+        job: &Job,
+        plan: &super::UpgradePlan,
+        version: &str,
+        relay_said: &str,
+        timeout: Duration,
+    ) {
+        let deadline = Instant::now() + timeout;
+        let mut reported = None;
+        let mut verified = false;
+        while !verified && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_secs(2).min(timeout)).await;
             if let Some(gw) = self.roaming.as_ref().and_then(|r| r.gateway_json(&job.dongle)) {
-                if let Some(v) = gw["version"].as_str() {
-                    if v == version || v.starts_with(&version) {
-                        verified_ver = Some(v.to_string());
-                        break;
-                    }
-                }
+                reported = gw["version"].as_str().map(str::to_string);
+                verified = reported.as_deref().is_some_and(|v| is_version(v, version));
             }
         }
-        let msg = match &verified_ver {
-            Some(v) => format!("Updated bridged CC1310 to {} (startup auto-sync paused).", v),
-            None => format!("Flashed bridged CC1310 to {} ({}).", version, body.trim()),
+        let target = reported.clone().filter(|_| verified).unwrap_or_else(|| version.to_string());
+        let msg = if verified {
+            format!("Updated bridged CC1310 to {} (startup auto-sync paused).", target)
+        } else {
+            let seen = reported.map_or("it has not reported a version".to_string(), |v| format!("it reports {}", v));
+            warn!("Relay {} was flashed with {}, but {}", job.dongle, version, seen);
+            format!(
+                "The relay wrote {} ({}), but the gateway did not confirm it within {} s: {}. \
+                 Check that it is online before updating others; if it stays offline, update it again.",
+                version,
+                relay_said,
+                timeout.as_secs(),
+                seen
+            )
         };
         self.update(|j| {
-            j.step = Step::Done;
+            j.step = if verified { Step::Done } else { Step::Failed };
             j.phase = None;
             j.message = Some(msg.clone());
         });
-        self.record_history(super::OtaHistoryEntry {
-            time: super::unix_now(),
-            kind: super::DeviceKind::Dongle,
+        self.record_history(OtaHistoryEntry {
+            time: unix_now(),
+            kind: DeviceKind::Dongle,
             mac: job.dongle.clone(),
             product: plan.product.clone(),
             from_version: plan.current_version.clone(),
-            target_version: Some(verified_ver.unwrap_or(version)),
+            target_version: Some(target),
             rule_source: plan.rule_source.clone(),
-            outcome: "done".into(),
+            outcome: if verified { "verified" } else { "unverified" }.into(),
             message: Some(msg),
         });
-        Ok(())
     }
+}
+
+/// Whether a gateway that reports `reported` runs `wanted` ("v0.2.2" is not "v0.2.24").
+fn is_version(reported: &str, wanted: &str) -> bool {
+    reported
+        .strip_prefix(wanted)
+        .is_some_and(|rest| !wanted.is_empty() && !rest.starts_with(|c: char| c.is_ascii_digit() || c == '.'))
 }
 
 #[cfg(test)]
 mod slot_tests {
     use super::*;
+
+    #[test]
+    fn a_version_is_not_its_prefix() {
+        assert!(is_version("v0.2.24", "v0.2.24"));
+        assert!(is_version("v0.2.24-3-gabc", "v0.2.24"));
+        assert!(!is_version("v0.2.24", "v0.2.2"));
+        assert!(!is_version("v0.2.24", "v0.2"));
+        assert!(!is_version("v0.2.24", ""));
+    }
 
     fn info(build: &str) -> RelayInfo {
         RelayInfo {

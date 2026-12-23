@@ -521,8 +521,13 @@ async fn mid_transfer_stall_triggers_cooldown_and_clears_flag_ota() {
     let cd = wait_queue(&c.firmware, "stalled -> cooling down", |q| q.state == SensorState::CoolingDown).await;
     assert_eq!(cd.retry_count, 1);
     assert_eq!(cd.last_outcome.as_deref(), Some("stalled"));
-    tokio::time::sleep(Duration::from_millis(150)).await;
-    assert_eq!(c.gw.ows().flags & ows::FLAG_OTA, 0);
+    for _ in 0..200 {
+        if c.gw.ows().flags & ows::FLAG_OTA == 0 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("the gateway's OTA flag was not cleared after the stall");
 }
 
 #[tokio::test]
