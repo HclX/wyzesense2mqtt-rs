@@ -70,6 +70,8 @@ The gateway requires physical connection to the Wyze Sense USB receiver (Bridge)
     docker compose up -d
     ```
 
+`docker stop` (SIGTERM or SIGINT) ends the daemon at once, with its state saved. If a gateway is being flashed, it finishes that first; give it time with `docker stop -t 180`. Home Assistant keeps showing the last states for 10 minutes, so that a restart doesn't make every sensor unavailable for a moment; only then does the broker mark them offline.
+
 #### Replugging a dongle under Docker
 
 A `devices:` entry gives the container the one device file that existed when it started. When a dongle is unplugged and plugged back in, it can come back as a different `/dev/hidrawN`, and the container then can't open it until you recreate it. To let the daemon follow dongles as they come and go (see [Multiple `/dev/hidraw` devices](#2-multiple-devhidraw-devices)), give the container the host's `/dev` and allow hidraw devices only:

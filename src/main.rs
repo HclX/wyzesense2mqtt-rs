@@ -228,7 +228,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     }
     info!("  Web Console: http://localhost:{}", config.web.port);
 
-    run_daemon(dongle_source, config).await
+    run_daemon(dongle_source, config).await?;
+    drop(_log_guard); // writes out the log file
+    // Not by returning: that waits for reads from a USB dongle, which may never end.
+    std::process::exit(0)
 }
 
 async fn run_daemon(
@@ -549,18 +552,55 @@ async fn run_daemon(
     }
 
     // Route B: Web REST Control Server (if enabled)
-    if config.web.enabled {
-        start_web_server(Arc::clone(&engines), Arc::clone(&sensor_manager), broadcast_tx.clone(), engine_tx.clone(), config.web.port, config.bridge.auth_token.clone(), dongle_status_tx.clone(), roaming.clone(), firmware.clone(), "config/dongles.yaml".to_string()).await?;
-    } else {
-        info!("Web Panel is disabled. Running in headless daemon mode.");
-        if let Some(handle) = mqtt_gateway_handle {
-            let _ = handle.await;
+    let serve = async {
+        if config.web.enabled {
+            start_web_server(Arc::clone(&engines), Arc::clone(&sensor_manager), broadcast_tx.clone(), engine_tx.clone(), config.web.port, config.bridge.auth_token.clone(), dongle_status_tx.clone(), roaming.clone(), firmware.clone(), "config/dongles.yaml".to_string()).await?;
         } else {
-            warn!("Both Web Panel and MQTT are disabled! Nothing to run. Stopping.");
+            info!("Web Panel is disabled. Running in headless daemon mode.");
+            if let Some(handle) = mqtt_gateway_handle {
+                let _ = handle.await;
+            } else {
+                warn!("Both Web Panel and MQTT are disabled! Nothing to run. Stopping.");
+            }
         }
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+    };
+    tokio::select! {
+        ended = serve => return ended,
+        signal = stop_signal() => info!("Received {}. Stopping.", signal),
     }
 
+    // Stopping while a gateway's flash is being written would leave it without firmware.
+    if let Some(fw) = firmware.as_ref().filter(|fw| fw.is_writing()) {
+        warn!("A gateway is being flashed. Waiting for it to finish; a second signal stops at once.");
+        tokio::select! {
+            _ = async { while fw.is_writing() { tokio::time::sleep(Duration::from_millis(200)).await; } } => {}
+            signal = stop_signal() => warn!("Received {} again. Stopping during the flash.", signal),
+        }
+    }
+    if let Err(e) = sensor_manager.lock().unwrap().save_state_to_disk() {
+        error!("Could not save the sensor states: {}", e);
+    }
+    // The broker publishes our last will ("offline") only if we are not back within
+    // 10 minutes, so that a restart does not make every sensor unavailable.
+    info!("Stopped.");
     Ok(())
+}
+
+/// Waits for SIGTERM or SIGINT (`docker stop`, systemd, Ctrl-C). Without a handler
+/// a process that is PID 1 in its container ignores both, and is killed after 10 s.
+async fn stop_signal() -> &'static str {
+    use tokio::signal::unix::{signal, SignalKind};
+    match (signal(SignalKind::terminate()), signal(SignalKind::interrupt())) {
+        (Ok(mut term), Ok(mut int)) => tokio::select! {
+            _ = term.recv() => "SIGTERM",
+            _ = int.recv() => "SIGINT",
+        },
+        (Err(e), _) | (_, Err(e)) => {
+            error!("Cannot listen for stop signals: {}", e);
+            std::future::pending().await
+        }
+    }
 }
 
 /// Strips a specific flag-key and its trailing string value from the args list if present.

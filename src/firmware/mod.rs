@@ -965,6 +965,11 @@ impl Firmware {
         cleared
     }
 
+    /// Whether a job is writing a gateway's flash.
+    pub fn is_writing(&self) -> bool {
+        self.job().is_some_and(|j| j.step == Step::Flash)
+    }
+
     fn update(&self, f: impl FnOnce(&mut Job)) {
         if let Some(job) = self.job.lock().unwrap().as_mut() {
             f(job);
