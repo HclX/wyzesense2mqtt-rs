@@ -17,11 +17,7 @@ impl AvailabilityMonitor {
         check_interval: Duration,
         offline_tx: Sender<String>,
     ) -> Self {
-        Self {
-            sensor_manager,
-            check_interval,
-            offline_tx,
-        }
+        Self { sensor_manager, check_interval, offline_tx }
     }
 
     pub async fn start(self, mut shutdown_rx: tokio::sync::oneshot::Receiver<()>) {

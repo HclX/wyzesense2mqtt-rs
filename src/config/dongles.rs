@@ -39,7 +39,9 @@ impl DonglesConfig {
 
         // Never replace a file that cannot be read: it holds what the user wrote.
         if let Err(e) = Self::load_from_yaml(path) {
-            return Err(format!("{} cannot be read, so it was not changed. Correct it first: {}", path.display(), e).into());
+            return Err(
+                format!("{} cannot be read, so it was not changed. Correct it first: {}", path.display(), e).into()
+            );
         }
 
         let tmp_path = path.with_extension("tmp");
@@ -58,16 +60,11 @@ impl DonglesConfig {
 
     /// The display name for a dongle MAC, if one has been set.
     pub fn name_of(&self, mac: &str) -> Option<&str> {
-        self.dongles
-            .get(&mac.to_ascii_uppercase())
-            .map(|m| m.name.as_str())
+        self.dongles.get(&mac.to_ascii_uppercase()).map(|m| m.name.as_str())
     }
 
     pub fn set_name(&mut self, mac: &str, name: &str) {
-        self.dongles.insert(
-            mac.to_ascii_uppercase(),
-            DongleMetadata { name: name.to_string() },
-        );
+        self.dongles.insert(mac.to_ascii_uppercase(), DongleMetadata { name: name.to_string() });
     }
 }
 

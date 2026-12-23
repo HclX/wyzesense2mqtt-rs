@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use tokio::sync::mpsc;
 use wyzesense2mqtt_rs::engine::Engine;
-use wyzesense2mqtt_rs::protocol::packet::{commands, Packet};
+use wyzesense2mqtt_rs::protocol::packet::{Packet, commands};
 use wyzesense2mqtt_rs::protocol::telemetry::{DongleEvent, SensorType, TelemetryData};
 use wyzesense2mqtt_rs::transport::virtual_dongle::VirtualDongle;
 

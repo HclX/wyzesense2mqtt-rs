@@ -15,10 +15,10 @@
 //! // ... plug into Engine
 //! ```
 
-use super::replay::ReplayTransport;
 use super::GatewayTransport;
-use crate::protocol::packet::{commands, Packet};
+use super::replay::ReplayTransport;
 use crate::protocol::ows::{self, NetworkIdentity, NvSensor};
+use crate::protocol::packet::{Packet, commands};
 use crate::protocol::telemetry::{DongleEvent, SensorType};
 use std::sync::{Arc, Mutex};
 
@@ -128,13 +128,7 @@ impl VirtualDongle {
         let chime_resp = Packet::new_async(0x71, vec![0x01]);
         transport.register_response(commands::CMD_PLAY_CHIME, chime_resp.to_bytes());
 
-        Self {
-            transport,
-            mac: mac.to_string(),
-            version: version.to_string(),
-            nvram_sensors: Vec::new(),
-            ows: None,
-        }
+        Self { transport, mac: mac.to_string(), version: version.to_string(), nvram_sensors: Vec::new(), ows: None }
     }
 
     /// Makes this dongle answer like an OpenWyzeSense gateway with roaming
@@ -350,8 +344,7 @@ impl VirtualDongle {
             sim.net_key = None;
         }
         let p = vec![ows::SUB_GW_BOOT, reset_source, u8::from(radio_ok)];
-        self.transport
-            .enqueue_read(&Packet::new_async((ows::CMD_OWS_RESPONSE & 0xFF) as u8, p).to_bytes());
+        self.transport.enqueue_read(&Packet::new_async((ows::CMD_OWS_RESPONSE & 0xFF) as u8, p).to_bytes());
     }
 
     /// A sensor (that took an update offer) asks for a block (`0x53F1` sub `0x11`).
@@ -520,7 +513,8 @@ impl VirtualDongle {
 
         let mac_bytes = mac.as_bytes();
         payload.extend_from_slice(&mac_bytes[..std::cmp::min(mac_bytes.len(), 8)]);
-        while payload.len() < 9 { // 1 byte event_type + 8 bytes MAC
+        while payload.len() < 9 {
+            // 1 byte event_type + 8 bytes MAC
             payload.push(b'0');
         }
         payload.push(sensor_type.to_u8());
@@ -536,13 +530,11 @@ impl VirtualDongle {
     /// * `state` — 0 = inactive/closed, 1 = active/open
     /// * `battery` — raw battery byte (voltage = battery/32.0)
     /// * `rssi` — positive value, will be negated by parser to dBm
-    pub fn inject_alarm_event(
-        &self, mac: &str, sensor_type: SensorType,
-        state: u8, battery: u8, rssi: u8,
-    ) {
+    pub fn inject_alarm_event(&self, mac: &str, sensor_type: SensorType, state: u8, battery: u8, rssi: u8) {
         let payload = self.build_alarm1_payload(
             DongleEvent::EVENT_TYPE_ALARM,
-            mac, sensor_type,
+            mac,
+            sensor_type,
             &[0x01, battery, 0x00, 0x00, state, 0x00, 0x0A, rssi],
         );
         let pkt = Packet::new_async(0x19, payload);
@@ -550,13 +542,11 @@ impl VirtualDongle {
     }
 
     /// Inject a heartbeat event, repeating `state`.
-    pub fn inject_heartbeat_event(
-        &self, mac: &str, sensor_type: SensorType,
-        state: u8, battery: u8, rssi: u8,
-    ) {
+    pub fn inject_heartbeat_event(&self, mac: &str, sensor_type: SensorType, state: u8, battery: u8, rssi: u8) {
         let payload = self.build_alarm1_payload(
             DongleEvent::EVENT_TYPE_HEARTBEAT,
-            mac, sensor_type,
+            mac,
+            sensor_type,
             &[0x02, battery, 0x00, 0x00, state, 0x00, 0x0B, rssi],
         );
         let pkt = Packet::new_async(0x19, payload);
@@ -564,31 +554,26 @@ impl VirtualDongle {
     }
 
     /// Inject a climate event (temperature + humidity).
-    pub fn inject_climate_event(
-        &self, mac: &str, temperature: f32, humidity: u8,
-        battery: u8, rssi: u8,
-    ) {
+    pub fn inject_climate_event(&self, mac: &str, temperature: f32, humidity: u8, battery: u8, rssi: u8) {
         let centi = (temperature * 100.0).round() as i16;
         let temp_hi = (centi / 100) as i8;
         let temp_lo = (centi % 100) as i8;
 
         let remaining = vec![
-            0x01,       // die temperature
+            0x01, // die temperature
             battery,
-            0x00,       // marker
-            0x03,       // marker for climate
+            0x00, // marker
+            0x03, // marker for climate
             temp_hi as u8,
             temp_lo as u8,
             humidity,
-            0x00, 0x0C, // event sequence
+            0x00,
+            0x0C, // event sequence
             rssi,
         ];
 
-        let payload = self.build_alarm1_payload(
-            DongleEvent::EVENT_TYPE_CLIMATE,
-            mac, SensorType::ClimateV2,
-            &remaining,
-        );
+        let payload =
+            self.build_alarm1_payload(DongleEvent::EVENT_TYPE_CLIMATE, mac, SensorType::ClimateV2, &remaining);
         let pkt = Packet::new_async(0x19, payload);
         self.transport.enqueue_read(&pkt.to_bytes());
     }
@@ -600,15 +585,21 @@ impl VirtualDongle {
     /// * `probe_available` — whether the external probe is connected
     /// * `probe_state` — 0 = dry, 1 = wet (only meaningful if probe_available)
     pub fn inject_leak_event(
-        &self, mac: &str, state: u8, probe_available: bool,
-        probe_state: u8, battery: u8, rssi: u8,
+        &self,
+        mac: &str,
+        state: u8,
+        probe_available: bool,
+        probe_state: u8,
+        battery: u8,
+        rssi: u8,
     ) {
         let mut payload = Vec::new();
         payload.push(DongleEvent::EVENT_TYPE_LEAK);
 
         let mac_bytes = mac.as_bytes();
         payload.extend_from_slice(&mac_bytes[..std::cmp::min(mac_bytes.len(), 8)]);
-        while payload.len() < 9 { // 1 byte event_type + 8 bytes MAC
+        while payload.len() < 9 {
+            // 1 byte event_type + 8 bytes MAC
             payload.push(b'0');
         }
         payload.push(SensorType::LeakV2.to_u8());
@@ -643,10 +634,7 @@ impl VirtualDongle {
 
     /// Build the alarm1 (0x5319) payload format:
     /// [timestamp_8B][event_type][mac_8B][sensor_type][remaining...]
-    fn build_alarm1_payload(
-        &self, event_type: u8, mac: &str, sensor_type: SensorType,
-        remaining: &[u8],
-    ) -> Vec<u8> {
+    fn build_alarm1_payload(&self, event_type: u8, mac: &str, sensor_type: SensorType, remaining: &[u8]) -> Vec<u8> {
         let mut payload = Vec::new();
 
         // Timestamp: 8 bytes BE (use a fixed fake timestamp for determinism)
@@ -659,7 +647,8 @@ impl VirtualDongle {
         // MAC as 8 ASCII bytes
         let mac_bytes = mac.as_bytes();
         payload.extend_from_slice(&mac_bytes[..std::cmp::min(mac_bytes.len(), 8)]);
-        while payload.len() < 17 { // 8 bytes ts + 1 event_type + 8 MAC
+        while payload.len() < 17 {
+            // 8 bytes ts + 1 event_type + 8 MAC
             payload.push(b'0');
         }
 
@@ -704,10 +693,7 @@ mod tests {
 
         dongle.inject_scan_event("SENSOR01", SensorType::ContactV2, 25);
 
-        let event = tokio::time::timeout(
-            std::time::Duration::from_secs(2),
-            event_rx.recv(),
-        ).await.unwrap().unwrap();
+        let event = tokio::time::timeout(std::time::Duration::from_secs(2), event_rx.recv()).await.unwrap().unwrap();
 
         assert_eq!(event.mac, "SENSOR01");
         assert_eq!(event.sensor_type, SensorType::ContactV2);
@@ -726,10 +712,7 @@ mod tests {
         // Inject alarm: door open, battery=0x5A, rssi=60
         dongle.inject_alarm_event("SENSOR01", SensorType::ContactV2, 1, 0x5A, 60);
 
-        let event = tokio::time::timeout(
-            std::time::Duration::from_secs(2),
-            event_rx.recv(),
-        ).await.unwrap().unwrap();
+        let event = tokio::time::timeout(std::time::Duration::from_secs(2), event_rx.recv()).await.unwrap().unwrap();
 
         assert_eq!(event.mac, "SENSOR01");
         match &event.data {

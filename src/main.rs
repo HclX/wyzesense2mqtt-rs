@@ -1,23 +1,23 @@
-use wyzesense2mqtt_rs::engine::Engine;
-use wyzesense2mqtt_rs::transport::hidraw::HidrawTransport;
-use wyzesense2mqtt_rs::local_dongle::{self, DongleSource, LocalDongles};
-use wyzesense2mqtt_rs::firmware::Firmware;
-use wyzesense2mqtt_rs::transport::{AsyncTransport, GatewayTransport};
-use wyzesense2mqtt_rs::protocol::telemetry::{TelemetryData, DongleEvent, SensorType};
-use wyzesense2mqtt_rs::web::start_web_server;
-use wyzesense2mqtt_rs::config::app_config::AppConfig;
-use wyzesense2mqtt_rs::gateway::mqtt::{MqttGateway, GatewayCommand, DongleStatus};
-use wyzesense2mqtt_rs::protocol::sensor::SensorManager;
-use wyzesense2mqtt_rs::config::monitor::AvailabilityMonitor;
-use wyzesense2mqtt_rs::roaming::{Roaming, RoamingConfig};
 use std::sync::Mutex;
+use wyzesense2mqtt_rs::config::app_config::AppConfig;
+use wyzesense2mqtt_rs::config::monitor::AvailabilityMonitor;
+use wyzesense2mqtt_rs::engine::Engine;
+use wyzesense2mqtt_rs::firmware::Firmware;
+use wyzesense2mqtt_rs::gateway::mqtt::{DongleStatus, GatewayCommand, MqttGateway};
+use wyzesense2mqtt_rs::local_dongle::{self, DongleSource, LocalDongles};
+use wyzesense2mqtt_rs::protocol::sensor::SensorManager;
+use wyzesense2mqtt_rs::protocol::telemetry::{DongleEvent, SensorType, TelemetryData};
+use wyzesense2mqtt_rs::roaming::{Roaming, RoamingConfig};
+use wyzesense2mqtt_rs::transport::hidraw::HidrawTransport;
+use wyzesense2mqtt_rs::transport::{AsyncTransport, GatewayTransport};
+use wyzesense2mqtt_rs::web::start_web_server;
 
-use std::time::Duration;
-use std::sync::Arc;
-use tokio::sync::mpsc;
-use tracing::{error, info, warn, Level};
-use tracing_subscriber::fmt;
 use serde_json::json;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::mpsc;
+use tracing::{Level, error, info, warn};
+use tracing_subscriber::fmt;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
@@ -40,17 +40,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let usb_dongle = strip_arg_string(&mut args, "--usb-dongle", "-d");
     let log_level = strip_arg_string(&mut args, "--log-level", "-l");
     let no_ansi = strip_arg_bool(&mut args, "--no-ansi");
-    
-    let web_enabled = strip_arg_string(&mut args, "--web-enabled", "--web-enabled")
-        .and_then(|s| s.parse::<bool>().ok());
-    let web_port = strip_arg_string(&mut args, "--web-port", "-p")
-        .and_then(|s| s.parse::<u16>().ok());
 
-    let mqtt_enabled = strip_arg_string(&mut args, "--mqtt-enabled", "--mqtt-enabled")
-        .and_then(|s| s.parse::<bool>().ok());
+    let web_enabled =
+        strip_arg_string(&mut args, "--web-enabled", "--web-enabled").and_then(|s| s.parse::<bool>().ok());
+    let web_port = strip_arg_string(&mut args, "--web-port", "-p").and_then(|s| s.parse::<u16>().ok());
+
+    let mqtt_enabled =
+        strip_arg_string(&mut args, "--mqtt-enabled", "--mqtt-enabled").and_then(|s| s.parse::<bool>().ok());
     let mqtt_host = strip_arg_string(&mut args, "--mqtt-host", "--mqtt-host");
-    let mqtt_port = strip_arg_string(&mut args, "--mqtt-port", "--mqtt-port")
-        .and_then(|s| s.parse::<u16>().ok());
+    let mqtt_port = strip_arg_string(&mut args, "--mqtt-port", "--mqtt-port").and_then(|s| s.parse::<u16>().ok());
     let mqtt_username = strip_arg_string(&mut args, "--mqtt-user", "--mqtt-user");
     let mqtt_password = strip_arg_string(&mut args, "--mqtt-password", "--mqtt-password");
     let mqtt_self_topic = strip_arg_string(&mut args, "--mqtt-self-topic", "--mqtt-self-topic");
@@ -119,7 +117,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         // not CWD, so behavior is predictable regardless of launch method.
         let log_path = std::path::PathBuf::from(log_file);
         let log_path = if log_path.is_relative() {
-            let config_dir = config_path.as_deref()
+            let config_dir = config_path
+                .as_deref()
                 .map(|p| std::path::Path::new(p).parent().unwrap_or(std::path::Path::new(".")))
                 .unwrap_or(std::path::Path::new("."));
             config_dir.join(&log_path)
@@ -128,12 +127,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         };
 
         let log_dir = log_path.parent().unwrap_or(std::path::Path::new("."));
-        let log_prefix = log_path.file_stem()
-            .and_then(|f| f.to_str())
-            .unwrap_or("wyzesense2mqtt-rs");
-        let log_suffix = log_path.extension()
-            .and_then(|f| f.to_str())
-            .unwrap_or("log");
+        let log_prefix = log_path.file_stem().and_then(|f| f.to_str()).unwrap_or("wyzesense2mqtt-rs");
+        let log_suffix = log_path.extension().and_then(|f| f.to_str()).unwrap_or("log");
 
         // Create log directory if needed
         if let Err(e) = std::fs::create_dir_all(log_dir) {
@@ -150,25 +145,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
         let subscriber = fmt::Subscriber::builder()
             .with_max_level(tracing_level)
-            .with_ansi(false)  // No color codes in files
+            .with_ansi(false) // No color codes in files
             .with_writer(non_blocking)
             .finish();
         let _ = tracing::subscriber::set_global_default(subscriber);
 
-        info!("File logging enabled: dir={:?}, prefix={}, suffix={}, rotation=daily, max_files={}",
-            log_dir, log_prefix, log_suffix, config.logging.max_log_files);
+        info!(
+            "File logging enabled: dir={:?}, prefix={}, suffix={}, rotation=daily, max_files={}",
+            log_dir, log_prefix, log_suffix, config.logging.max_log_files
+        );
 
         // Clean up old rotated log files
         cleanup_old_logs(log_dir, log_prefix, log_suffix, config.logging.max_log_files);
 
         Box::new(guard)
     } else {
-        let subscriber = fmt::Subscriber::builder()
-            .with_max_level(tracing_level)
-            .with_ansi(!config.logging.no_ansi)
-            .finish();
+        let subscriber =
+            fmt::Subscriber::builder().with_max_level(tracing_level).with_ansi(!config.logging.no_ansi).finish();
         let _ = tracing::subscriber::set_global_default(subscriber);
-        Box::new(())  // No guard needed for stdout
+        Box::new(()) // No guard needed for stdout
     };
 
     info!("===============================================================");
@@ -191,7 +186,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         // For CLI mode, use the first available dongle path
         let device_paths: Vec<String> = match &dongle_source {
             None => Vec::new(),
-            Some(DongleSource::Auto) => wyzesense2mqtt_rs::transport::hidraw::discover_all_dongle_devices().unwrap_or_default(),
+            Some(DongleSource::Auto) => {
+                wyzesense2mqtt_rs::transport::hidraw::discover_all_dongle_devices().unwrap_or_default()
+            }
             Some(DongleSource::Path(p)) => vec![p.clone()],
         };
         let cli_dongle = device_paths.first().cloned().unwrap_or_else(|| "none".to_string());
@@ -200,11 +197,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         }
         let cmd = args[1].to_lowercase();
         let daemon_url = format!("http://127.0.0.1:{}", config.web.port);
-        
+
         info!("CLI Mode: Checking if local daemon is running on {}...", daemon_url);
         let client = reqwest::Client::new();
-        
-        let is_daemon_active = match tokio::time::timeout(Duration::from_millis(350), client.get(&format!("{}/api/dongle", daemon_url)).send()).await {
+
+        let is_daemon_active = match tokio::time::timeout(
+            Duration::from_millis(350),
+            client.get(&format!("{}/api/dongle", daemon_url)).send(),
+        )
+        .await
+        {
             Ok(Ok(res)) => res.status() == 200,
             _ => false,
         };
@@ -238,7 +240,6 @@ async fn run_daemon(
     dongle_source: Option<DongleSource>,
     config: AppConfig,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-
     // Setup central events channel (shared across all engines)
     let (event_tx, event_rx) = mpsc::channel::<DongleEvent>(128);
 
@@ -258,10 +259,7 @@ async fn run_daemon(
     // Instantiate the SensorManager
     let state_path = "state/state.yaml";
     let config_path = "config/sensors.yaml";
-    let sensor_manager = Arc::new(Mutex::new(SensorManager::new(
-        config_path.to_string(),
-        state_path.to_string(),
-    )));
+    let sensor_manager = Arc::new(Mutex::new(SensorManager::new(config_path.to_string(), state_path.to_string())));
 
     // Pre-load ALL sensors from state.yaml — the single source of truth
     {
@@ -369,9 +367,7 @@ async fn run_daemon(
             warn!("AvailabilityMonitor: Sensor {} timed out! Emitting offline telemetry event.", mac);
             let s_type = {
                 let manager = sensor_manager_timeout.lock().unwrap();
-                manager.get_sensors().get(&mac)
-                    .map(|s| s.sensor_type)
-                    .unwrap_or(SensorType::Unknown(0))
+                manager.get_sensors().get(&mac).map(|s| s.sensor_type).unwrap_or(SensorType::Unknown(0))
             };
             let offline_evt = DongleEvent {
                 mac,
@@ -379,31 +375,28 @@ async fn run_daemon(
                 sensor_type: s_type,
                 event_type: 0x00,
                 data: TelemetryData::Offline,
-                dongle_mac: None, overheard_short: None,
+                dongle_mac: None,
+                overheard_short: None,
             };
             let _ = event_tx_timeout.send(offline_evt).await;
         }
     });
 
     // Setup Output Gateways Concurrently
-    
+
     // Route A: MQTT Broker Gateway (if enabled)
     let mut mqtt_gateway_handle = None;
     if config.mqtt.enabled {
         if let Some(ref host) = config.mqtt.host {
             info!("MQTT Gateway is enabled. Connecting to broker at {}:{}...", host, config.mqtt.port);
-            let mut mqtt_options = rumqttc::v5::MqttOptions::new(
-                "wyzesensers_daemon",
-                host,
-                config.mqtt.port
-            );
+            let mut mqtt_options = rumqttc::v5::MqttOptions::new("wyzesensers_daemon", host, config.mqtt.port);
             if let (Some(user), Some(pass)) = (&config.mqtt.username, &config.mqtt.password) {
                 mqtt_options.set_credentials(user, pass);
             }
 
             // Set Last Will and Testament for bridge status with a 10 minute Will Delay
             let status_topic = format!("{}/status", config.mqtt.self_topic_root);
-            
+
             let last_will_props = rumqttc::v5::mqttbytes::v5::LastWillProperties {
                 delay_interval: Some(600), // 10 minutes delay!
                 payload_format_indicator: None,
@@ -413,15 +406,15 @@ async fn run_daemon(
                 correlation_data: None,
                 user_properties: Vec::new(),
             };
-            
+
             let last_will = rumqttc::v5::mqttbytes::v5::LastWill::new(
                 status_topic,
                 "offline",
                 rumqttc::v5::mqttbytes::QoS::AtLeastOnce,
                 true, // retain
-                Some(last_will_props)
+                Some(last_will_props),
             );
-            
+
             mqtt_options.set_last_will(last_will);
 
             let gateway = MqttGateway::new(
@@ -433,7 +426,8 @@ async fn run_daemon(
                 Arc::clone(&sensor_manager),
                 broadcast_tx.clone(),
                 Arc::clone(&engines),
-            ).with_keypad(&config.keypad);
+            )
+            .with_keypad(&config.keypad);
 
             // Spawn MQTT bridge in background
             let handle = tokio::spawn(async move {
@@ -471,20 +465,22 @@ async fn run_daemon(
     let broadcast_tx_cmd = broadcast_tx.clone();
     tokio::spawn(async move {
         while let Some(cmd) = gateway_cmd_rx.recv().await {
-            if let wyzesense2mqtt_rs::gateway::mqtt::GatewayCommand::SensorCmd {
-                ref sensor_mac,
-                ref op,
-                ref payload,
-            } = cmd
+            if let wyzesense2mqtt_rs::gateway::mqtt::GatewayCommand::SensorCmd { ref sensor_mac, ref op, ref payload } =
+                cmd
             {
                 if let Some(ref fw) = firmware_cmd {
                     let res = match op.as_str() {
-                        "ping" => fw.send_sensor_action(sensor_mac, wyzesense2mqtt_rs::protocol::ows::CMD_PING, &[]).await,
+                        "ping" => {
+                            fw.send_sensor_action(sensor_mac, wyzesense2mqtt_rs::protocol::ows::CMD_PING, &[]).await
+                        }
                         "identify" => {
                             let secs: u8 = payload.trim().parse().unwrap_or(5).clamp(1, 30);
-                            fw.send_sensor_action(sensor_mac, wyzesense2mqtt_rs::protocol::ows::CMD_IDENTIFY, &[secs]).await
+                            fw.send_sensor_action(sensor_mac, wyzesense2mqtt_rs::protocol::ows::CMD_IDENTIFY, &[secs])
+                                .await
                         }
-                        "reboot" => fw.send_sensor_action(sensor_mac, wyzesense2mqtt_rs::protocol::ows::CMD_REBOOT, &[]).await,
+                        "reboot" => {
+                            fw.send_sensor_action(sensor_mac, wyzesense2mqtt_rs::protocol::ows::CMD_REBOOT, &[]).await
+                        }
                         "req_info" => fw.request_sensor_info(sensor_mac).await,
                         _ => Err(format!("unsupported sensor cmd '{}'", op)),
                     };
@@ -522,13 +518,10 @@ async fn run_daemon(
             let mut interval = tokio::time::interval(Duration::from_secs(3600));
             loop {
                 interval.tick().await;
-                let online: std::collections::HashSet<String> = {
-                    engines_prune.lock().await.keys().cloned().collect()
-                };
-                let now = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs();
+                let online: std::collections::HashSet<String> =
+                    { engines_prune.lock().await.keys().cloned().collect() };
+                let now =
+                    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
                 let forgotten = {
                     let mut mgr = sm_prune.lock().unwrap();
                     mgr.prune_stale_offline_gateways(&online, max_age_secs, now)
@@ -554,7 +547,19 @@ async fn run_daemon(
     // Route B: Web REST Control Server (if enabled)
     let serve = async {
         if config.web.enabled {
-            start_web_server(Arc::clone(&engines), Arc::clone(&sensor_manager), broadcast_tx.clone(), engine_tx.clone(), config.web.port, config.bridge.auth_token.clone(), dongle_status_tx.clone(), roaming.clone(), firmware.clone(), "config/dongles.yaml".to_string()).await?;
+            start_web_server(
+                Arc::clone(&engines),
+                Arc::clone(&sensor_manager),
+                broadcast_tx.clone(),
+                engine_tx.clone(),
+                config.web.port,
+                config.bridge.auth_token.clone(),
+                dongle_status_tx.clone(),
+                roaming.clone(),
+                firmware.clone(),
+                "config/dongles.yaml".to_string(),
+            )
+            .await?;
         } else {
             info!("Web Panel is disabled. Running in headless daemon mode.");
             if let Some(handle) = mqtt_gateway_handle {
@@ -590,7 +595,7 @@ async fn run_daemon(
 /// Waits for SIGTERM or SIGINT (`docker stop`, systemd, Ctrl-C). Without a handler
 /// a process that is PID 1 in its container ignores both, and is killed after 10 s.
 async fn stop_signal() -> &'static str {
-    use tokio::signal::unix::{signal, SignalKind};
+    use tokio::signal::unix::{SignalKind, signal};
     match (signal(SignalKind::terminate()), signal(SignalKind::interrupt())) {
         (Ok(mut term), Ok(mut int)) => tokio::select! {
             _ = term.recv() => "SIGTERM",
@@ -630,9 +635,7 @@ fn strip_arg_bool(args: &mut Vec<String>, flag: &str) -> bool {
 }
 
 fn parse_sensor_list_response(body: &serde_json::Value) -> Result<Vec<String>, String> {
-    let arr = body["sensors"]
-        .as_array()
-        .ok_or_else(|| "missing or invalid 'sensors' array in response".to_string())?;
+    let arr = body["sensors"].as_array().ok_or_else(|| "missing or invalid 'sensors' array in response".to_string())?;
     let mut macs = Vec::with_capacity(arr.len());
     for item in arr {
         if let Some(mac) = item.as_str() {
@@ -653,12 +656,8 @@ fn parse_hex_bytes(input: &str) -> Result<Vec<u8>, String> {
         if token.is_empty() {
             continue;
         }
-        let hex = token
-            .strip_prefix("0x")
-            .or_else(|| token.strip_prefix("0X"))
-            .unwrap_or(token);
-        let b = u8::from_str_radix(hex, 16)
-            .map_err(|e| format!("Invalid hex byte {:?}: {}", token, e))?;
+        let hex = token.strip_prefix("0x").or_else(|| token.strip_prefix("0X")).unwrap_or(token);
+        let b = u8::from_str_radix(hex, 16).map_err(|e| format!("Invalid hex byte {:?}: {}", token, e))?;
         bytes.push(b);
     }
     if bytes.is_empty() {
@@ -689,25 +688,31 @@ async fn run_cli_via_rest(
             // Fetch first available dongle MAC from the daemon
             let dongles_res = client.get(&format!("{}/api/dongles", base_url)).send().await?;
             let dongles_body: serde_json::Value = dongles_res.json().await?;
-            let dongle_mac = dongles_body["dongles"].as_array()
+            let dongle_mac = dongles_body["dongles"]
+                .as_array()
                 .and_then(|a| a.first())
                 .and_then(|d| d["mac"].as_str())
                 .ok_or("No dongles connected to daemon")?;
-            client.post(&format!("{}/api/scan", base_url))
+            client
+                .post(&format!("{}/api/scan", base_url))
                 .json(&json!({ "enable": true, "dongle_mac": dongle_mac }))
                 .send()
                 .await?;
             println!("Scan enabled on dongle {}! Pair via the Web Console dashboard.", dongle_mac);
         }
         "unpair" => {
-            if args.is_empty() { return Err("Missing sensor MAC address argument".into()); }
+            if args.is_empty() {
+                return Err("Missing sensor MAC address argument".into());
+            }
             let mac = &args[0];
             let res = client.delete(&format!("{}/api/sensors/{}", base_url, mac)).send().await?;
             let body: serde_json::Value = res.json().await?;
             println!("Result: {}", body["message"]);
         }
         "chime" => {
-            if args.is_empty() { return Err("Missing sensor MAC address argument".into()); }
+            if args.is_empty() {
+                return Err("Missing sensor MAC address argument".into());
+            }
             let mac = &args[0];
             let res = client.post(&format!("{}/api/chime/{}", base_url, mac)).send().await?;
             let body: serde_json::Value = res.json().await?;
@@ -720,16 +725,20 @@ async fn run_cli_via_rest(
             println!("Purged {} ghost sensors: {:?}", body["purged_count"], body["purged_macs"]);
         }
         "raw" => {
-            if args.is_empty() { return Err("Missing comma-separated hex bytes string argument".into()); }
+            if args.is_empty() {
+                return Err("Missing comma-separated hex bytes string argument".into());
+            }
             let bytes = parse_hex_bytes(&args[0])?;
             // Fetch first available dongle MAC from the daemon
             let dongles_res = client.get(&format!("{}/api/dongles", base_url)).send().await?;
             let dongles_body: serde_json::Value = dongles_res.json().await?;
-            let dongle_mac = dongles_body["dongles"].as_array()
+            let dongle_mac = dongles_body["dongles"]
+                .as_array()
                 .and_then(|a| a.first())
                 .and_then(|d| d["mac"].as_str())
                 .ok_or("No dongles connected to daemon")?;
-            let res = client.post(&format!("{}/api/raw", base_url))
+            let res = client
+                .post(&format!("{}/api/raw", base_url))
                 .json(&json!({ "bytes": bytes, "dongle_mac": dongle_mac }))
                 .send()
                 .await?;
@@ -754,7 +763,9 @@ async fn run_cli_via_hid(
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // Special case: RAW command bypasses the Engine loop completely
     if cmd == "raw" {
-        if args.is_empty() { return Err("Missing comma-separated hex bytes argument".into()); }
+        if args.is_empty() {
+            return Err("Missing comma-separated hex bytes argument".into());
+        }
         let raw_bytes = parse_hex_bytes(&args[0])?;
         println!("Opening device {} for raw transmission...", device_path);
         let mut transport = HidrawTransport::open(device_path).await?;
@@ -841,13 +852,17 @@ async fn run_hid_command(
             let _ = engine.set_scan(false).await;
         }
         "unpair" => {
-            if args.is_empty() { return Err("Missing MAC address".into()); }
+            if args.is_empty() {
+                return Err("Missing MAC address".into());
+            }
             let mac = &args[0];
             engine.delete_sensor(mac).await?;
             println!("Successfully deleted sensor {}", mac);
         }
         "chime" => {
-            if args.is_empty() { return Err("Missing MAC address".into()); }
+            if args.is_empty() {
+                return Err("Missing MAC address".into());
+            }
             let mac = &args[0];
             engine.play_chime(mac).await?;
             println!("Chime triggered on {}", mac);
@@ -910,7 +925,8 @@ fn cleanup_old_logs(log_dir: &std::path::Path, prefix: &str, suffix: &str, max_f
 }
 
 fn print_help_manual() {
-    println!(r#"Wyze Sense to MQTT Bridge (Rust): High-Performance Asynchronous USB Gateway Controller
+    println!(
+        r#"Wyze Sense to MQTT Bridge (Rust): High-Performance Asynchronous USB Gateway Controller
 
 USAGE:
     wyzesense2mqtt-rs [SUBCOMMAND] [OPTIONS]
@@ -946,7 +962,8 @@ GLOBAL OPTIONS:
 DEBUGGING:
     Run with --log-level trace to capture raw USB wire data.
     Use tools/extract_packets.py to extract packets from trace logs for test replay.
-"#);
+"#
+    );
 }
 
 #[cfg(test)]
@@ -981,10 +998,7 @@ mod tests {
 
     #[test]
     fn parse_hex_bytes_handles_prefixes_and_rejects_invalid_input() {
-        assert_eq!(
-            parse_hex_bytes("0xAA, 0X55, 43, 04").unwrap(),
-            vec![0xAA, 0x55, 0x43, 0x04]
-        );
+        assert_eq!(parse_hex_bytes("0xAA, 0X55, 43, 04").unwrap(), vec![0xAA, 0x55, 0x43, 0x04]);
         assert!(parse_hex_bytes("AA, ZZ").is_err(), "invalid hex must return Err without panicking");
         assert!(parse_hex_bytes(" , ").is_err(), "empty byte list must return Err");
     }

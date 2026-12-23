@@ -1,8 +1,8 @@
-pub mod sensors;
-pub mod state;
+pub mod app_config;
 pub mod dongles;
 pub mod monitor;
-pub mod app_config;
+pub mod sensors;
+pub mod state;
 
 use std::path::{Path, PathBuf};
 

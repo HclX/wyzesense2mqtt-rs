@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use reqwest::Client;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
 use wyzesense2mqtt_rs::engine::{Engine, EnginesMap};
@@ -24,16 +24,8 @@ const GW_A: &str = "AA110001";
 const GW_B: &str = "BB220002";
 const S_A: &str = "77E2E001";
 const S_B: &str = "77E2E002";
-const NET_A: NetworkIdentity = NetworkIdentity {
-    pan: 0x1111,
-    short: 0x2222,
-    ext: 0x0102030405060708,
-};
-const NET_B: NetworkIdentity = NetworkIdentity {
-    pan: 0x3333,
-    short: 0x4444,
-    ext: 0x1112131415161718,
-};
+const NET_A: NetworkIdentity = NetworkIdentity { pan: 0x1111, short: 0x2222, ext: 0x0102030405060708 };
+const NET_B: NetworkIdentity = NetworkIdentity { pan: 0x3333, short: 0x4444, ext: 0x1112131415161718 };
 
 struct OwsApiHarness {
     client: Client,
@@ -72,10 +64,7 @@ fn make_ows_info(mac: &str, sensor_type: u8, confirmed: bool, secured: bool) -> 
 }
 
 async fn boot_ows_api(tag: &str, confirmed: bool) -> OwsApiHarness {
-    let id = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
+    let id = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
     let dir = std::env::temp_dir().join(format!("w2m_ows_api_{}_{}", tag, id));
     std::fs::create_dir_all(dir.join("state")).unwrap();
 
@@ -102,22 +91,10 @@ async fn boot_ows_api(tag: &str, confirmed: bool) -> OwsApiHarness {
         broadcast_tx.clone(),
     );
 
-    let gw_a = VirtualDongle::new(GW_A, "OWS").with_ows(
-        NET_A,
-        vec![NvSensor {
-            mac: S_A.into(),
-            short: 0x0001,
-            sensor_type: 0x01,
-        }],
-    );
-    let gw_b = VirtualDongle::new(GW_B, "OWS").with_ows(
-        NET_B,
-        vec![NvSensor {
-            mac: S_B.into(),
-            short: 0x0005,
-            sensor_type: 0x0E,
-        }],
-    );
+    let gw_a = VirtualDongle::new(GW_A, "OWS")
+        .with_ows(NET_A, vec![NvSensor { mac: S_A.into(), short: 0x0001, sensor_type: 0x01 }]);
+    let gw_b = VirtualDongle::new(GW_B, "OWS")
+        .with_ows(NET_B, vec![NvSensor { mac: S_B.into(), short: 0x0005, sensor_type: 0x0E }]);
 
     let mut exits = Vec::new();
     for (gw_mac, gw) in [(GW_A, &gw_a), (GW_B, &gw_b)] {
@@ -132,10 +109,8 @@ async fn boot_ows_api(tag: &str, confirmed: bool) -> OwsApiHarness {
 
     {
         let mut mgr = sm.lock().unwrap();
-        mgr.get_sensors_mut().get_mut(S_A).unwrap().ows_info =
-            Some(make_ows_info(S_A, 0x01, confirmed, false));
-        mgr.get_sensors_mut().get_mut(S_B).unwrap().ows_info =
-            Some(make_ows_info(S_B, 0x0E, confirmed, false));
+        mgr.get_sensors_mut().get_mut(S_A).unwrap().ows_info = Some(make_ows_info(S_A, 0x01, confirmed, false));
+        mgr.get_sensors_mut().get_mut(S_B).unwrap().ows_info = Some(make_ows_info(S_B, 0x0E, confirmed, false));
     }
 
     let local = LocalDongles::new(
@@ -199,15 +174,7 @@ async fn ows_roaming_seclink_enroll_and_migrate_http_api_e2e() {
     let h = boot_ows_api("full", true).await;
 
     // 1. GET /api/roaming reports GW_A joined and GW_B needs_join.
-    let roam: Value = h
-        .client
-        .get(format!("{}/api/roaming", h.base_url))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let roam: Value = h.client.get(format!("{}/api/roaming", h.base_url)).send().await.unwrap().json().await.unwrap();
     assert_eq!(roam["enabled"], true);
     let gws = roam["status"]["gateways"].as_array().unwrap();
     let g_a = gws.iter().find(|g| g["mac"] == GW_A).unwrap();
@@ -242,13 +209,7 @@ async fn ows_roaming_seclink_enroll_and_migrate_http_api_e2e() {
 
     {
         let mut mgr = h.sm.lock().unwrap();
-        mgr.get_sensors_mut()
-            .get_mut(S_A)
-            .unwrap()
-            .ows_info
-            .as_mut()
-            .unwrap()
-            .secured = true;
+        mgr.get_sensors_mut().get_mut(S_A).unwrap().ows_info.as_mut().unwrap().secured = true;
     }
     let r_dup = h
         .client
@@ -272,12 +233,7 @@ async fn ows_roaming_seclink_enroll_and_migrate_http_api_e2e() {
     assert_eq!(mig_body["queued"], 1);
     assert_eq!(mig_body["staged"], 1);
     assert!(h.gw_a.ows().table.iter().any(|e| e.mac == S_B));
-    assert!(h
-        .gw_b
-        .ows()
-        .sensor_cmds
-        .iter()
-        .any(|(m, _, op, _)| m == S_B && *op == ows::CMD_SET_NETWORK));
+    assert!(h.gw_b.ows().sensor_cmds.iter().any(|(m, _, op, _)| m == S_B && *op == ows::CMD_SET_NETWORK));
 
     // 5. POST /api/roaming/join with confirm_wipe moves GW_B onto primary PAN live.
     let r_join = h
@@ -309,12 +265,7 @@ async fn ows_sensor_config_shadow_and_actions_http_api_e2e() {
         .await
         .unwrap();
     assert_eq!(r.status(), 200);
-    assert!(h
-        .gw_a
-        .ows()
-        .sensor_cmds
-        .iter()
-        .any(|(m, _, op, _)| m == S_A && *op == ows::CMD_CFG_SET));
+    assert!(h.gw_a.ows().sensor_cmds.iter().any(|(m, _, op, _)| m == S_A && *op == ows::CMD_CFG_SET));
 
     // 2. GET /api/firmware/sensors/:mac/config returns the pending shadow.
     let shadow: Value = h
@@ -345,18 +296,8 @@ async fn ows_sensor_config_shadow_and_actions_http_api_e2e() {
         .await
         .unwrap();
     assert_eq!(r_ping.status(), 200);
-    assert!(h
-        .gw_a
-        .ows()
-        .sensor_cmds
-        .iter()
-        .any(|(m, _, op, _)| m == S_A && *op == ows::CMD_IDENTIFY));
-    assert!(h
-        .gw_a
-        .ows()
-        .sensor_cmds
-        .iter()
-        .any(|(m, _, op, _)| m == S_A && *op == ows::CMD_PING));
+    assert!(h.gw_a.ows().sensor_cmds.iter().any(|(m, _, op, _)| m == S_A && *op == ows::CMD_IDENTIFY));
+    assert!(h.gw_a.ows().sensor_cmds.iter().any(|(m, _, op, _)| m == S_A && *op == ows::CMD_PING));
 }
 
 #[tokio::test]
@@ -397,13 +338,8 @@ async fn ows_enroll_and_migrate_queues_persist_across_restart() {
     let (event_tx, _event_rx) = mpsc::channel(16);
     let (status_tx, _status_rx) = mpsc::channel(16);
     let (broadcast_tx, _) = tokio::sync::broadcast::channel(16);
-    let local2 = LocalDongles::new(
-        Arc::clone(&h.engines),
-        Arc::clone(&h.sm),
-        event_tx,
-        status_tx,
-        broadcast_tx.clone(),
-    );
+    let local2 =
+        LocalDongles::new(Arc::clone(&h.engines), Arc::clone(&h.sm), event_tx, status_tx, broadcast_tx.clone());
     let fw_restarted = Firmware::new(
         local2,
         Arc::clone(&h.engines),
@@ -593,15 +529,7 @@ async fn downlink_queue_aggregates_and_cancels_all_kinds() {
     );
 
     // 3. GET /api/firmware exposes all 4 pending downlink items
-    let fw: Value = h
-        .client
-        .get(format!("{}/api/firmware", h.base_url))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let fw: Value = h.client.get(format!("{}/api/firmware", h.base_url)).send().await.unwrap().json().await.unwrap();
     let dl = fw["downlink_queue"].as_array().expect("downlink_queue array");
     let kinds: Vec<&str> = dl.iter().filter_map(|i| i["kind"].as_str()).collect();
     assert!(kinds.contains(&"config"), "expected config in {:?}", dl);
@@ -611,36 +539,19 @@ async fn downlink_queue_aggregates_and_cancels_all_kinds() {
     assert_eq!(fw["summary"]["pending_downlinks"].as_u64(), Some(4));
 
     // 4. Cancel each kind via POST /api/downlinks/cancel
-    for (kind, mac, op) in [
-        ("config", S_A, None),
-        ("action", S_A, Some(ows::CMD_IDENTIFY)),
-        ("enroll", S_A, None),
-        ("migrate", S_B, None),
-    ] {
+    for (kind, mac, op) in
+        [("config", S_A, None), ("action", S_A, Some(ows::CMD_IDENTIFY)), ("enroll", S_A, None), ("migrate", S_B, None)]
+    {
         let mut body = json!({ "kind": kind, "mac": mac });
         if let Some(code) = op {
             body["op"] = json!(code);
         }
-        let r = h
-            .client
-            .post(format!("{}/api/downlinks/cancel", h.base_url))
-            .json(&body)
-            .send()
-            .await
-            .unwrap();
+        let r = h.client.post(format!("{}/api/downlinks/cancel", h.base_url)).json(&body).send().await.unwrap();
         assert_eq!(r.status(), 200);
         let j: Value = r.json().await.unwrap();
         assert_eq!(j["removed"], true, "expected removed=true for {}", kind);
     }
 
-    let fw2: Value = h
-        .client
-        .get(format!("{}/api/firmware", h.base_url))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let fw2: Value = h.client.get(format!("{}/api/firmware", h.base_url)).send().await.unwrap().json().await.unwrap();
     assert_eq!(fw2["downlink_queue"].as_array().unwrap().len(), 0);
 }

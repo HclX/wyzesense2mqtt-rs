@@ -1,8 +1,8 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::path::Path;
 use std::fs::{self, File};
-use std::io::{Write, Read};
+use std::io::{Read, Write};
+use std::path::Path;
 
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
 pub struct SensorMetadata {
@@ -40,7 +40,7 @@ impl SensorsConfig {
 
     pub fn save_to_yaml_atomic<P: AsRef<Path>>(&self, path: P) -> Result<(), Box<dyn std::error::Error>> {
         let path = path.as_ref();
-        
+
         // Automatically create parent directory if missing
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
@@ -48,7 +48,9 @@ impl SensorsConfig {
 
         // Never replace a file that cannot be read: it holds what the user wrote.
         if let Err(e) = Self::load_from_yaml(path) {
-            return Err(format!("{} cannot be read, so it was not changed. Correct it first: {}", path.display(), e).into());
+            return Err(
+                format!("{} cannot be read, so it was not changed. Correct it first: {}", path.display(), e).into()
+            );
         }
 
         let tmp_path = path.with_extension("tmp");

@@ -5,7 +5,7 @@
 //! operator override / local artifact. The relay's web server is at the
 //! address its WebSocket connects from.
 
-use super::{unix_now, ArtifactSource, DeviceKind, Firmware, Job, JobKind, OtaHistoryEntry, Step};
+use super::{ArtifactSource, DeviceKind, Firmware, Job, JobKind, OtaHistoryEntry, Step, unix_now};
 use serde::Serialize;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -60,10 +60,7 @@ pub fn relay_product(chip: &str) -> Option<&'static str> {
 pub fn relay_image_version(image: &[u8]) -> Option<String> {
     const MARK: &[u8] = b"OWS-RELAY-VERSION:";
     let at = image.windows(MARK.len()).position(|w| w == MARK)? + MARK.len();
-    let end = image[at..]
-        .iter()
-        .position(|&b| b == 0 || b.is_ascii_whitespace())
-        .map_or(image.len(), |n| at + n);
+    let end = image[at..].iter().position(|&b| b == 0 || b.is_ascii_whitespace()).map_or(image.len(), |n| at + n);
     Some(String::from_utf8_lossy(&image[at..end.min(at + 64)]).to_string())
 }
 
@@ -79,11 +76,7 @@ impl Firmware {
     fn relay_url(&self, addr: &str) -> String {
         let host = host_of(addr);
         let host = if host.contains(':') { format!("[{}]", host) } else { host.to_string() };
-        if self.relay_port == 80 {
-            format!("http://{}", host)
-        } else {
-            format!("http://{}:{}", host, self.relay_port)
-        }
+        if self.relay_port == 80 { format!("http://{}", host) } else { format!("http://{}:{}", host, self.relay_port) }
     }
 
     /// The relay behind a bridge connection from `addr`, if it is one of ours.
@@ -95,10 +88,7 @@ impl Firmware {
             }
         }
         let info = self.fetch_relay_info(addr).await;
-        self.relay_cache
-            .lock()
-            .unwrap()
-            .insert(addr.to_string(), (Instant::now(), info.clone()));
+        self.relay_cache.lock().unwrap().insert(addr.to_string(), (Instant::now(), info.clone()));
         info
     }
 
@@ -147,20 +137,14 @@ impl Firmware {
             .fetch_relay_info(&addr)
             .await
             .ok_or("the gateway's address doesn't answer as an OpenWyzeSense relay")?;
-        let product = info
-            .product
-            .clone()
-            .ok_or_else(|| format!("no relay firmware for a {}", info.chip))?;
+        let product = info.product.clone().ok_or_else(|| format!("no relay firmware for a {}", info.chip))?;
         let plan = self.plan_for_relay(&mac).await?;
         if let Some(want) = expected_plan_hash {
             if plan.plan_hash != want {
                 return Err("the relay firmware plan changed since preview; review and confirm again".into());
             }
         }
-        let source = plan
-            .artifact_source
-            .clone()
-            .ok_or_else(|| plan.blockers.join("; "))?;
+        let source = plan.artifact_source.clone().ok_or_else(|| plan.blockers.join("; "))?;
         let secret = password.filter(|p| !p.is_empty()).or_else(|| self.bridge_token.clone());
         if info.auth && secret.is_none() {
             return Err("this relay has a password: enter its admin password".into());
@@ -311,10 +295,8 @@ impl Firmware {
             .fetch_relay_info(&job.device_path)
             .await
             .ok_or("the relay's address doesn't answer as an OpenWyzeSense relay")?;
-        let source = plan
-            .artifact_source
-            .as_ref()
-            .ok_or_else(|| format!("no firmware source resolved for {}", plan.product))?;
+        let source =
+            plan.artifact_source.as_ref().ok_or_else(|| format!("no firmware source resolved for {}", plan.product))?;
         let (version, file, image) = self.fetch_single_for_source(source, &plan.product).await?;
         info!(
             "Updating bridged CC1310 gateway {} via {} ({}) to {}: {}",
@@ -359,10 +341,7 @@ impl Firmware {
         if let Some(s) = &self.bridge_token {
             req = req.bearer_auth(s);
         }
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| format!("uploading CC1310 firmware to relay: {}", e))?;
+        let resp = req.send().await.map_err(|e| format!("uploading CC1310 firmware to relay: {}", e))?;
         let status = resp.status();
         let body = resp.text().await.unwrap_or_default();
         if status == reqwest::StatusCode::UNAUTHORIZED {

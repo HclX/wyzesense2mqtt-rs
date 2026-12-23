@@ -8,8 +8,8 @@
 mod test_harness;
 
 use test_harness::TestHarness;
-use wyzesense2mqtt_rs::protocol::telemetry::{SensorType, TelemetryData};
 use wyzesense2mqtt_rs::protocol::sensor::WyzeSensor;
+use wyzesense2mqtt_rs::protocol::telemetry::{SensorType, TelemetryData};
 use wyzesense2mqtt_rs::transport::virtual_dongle::VirtualDongle;
 
 // ---------------------------------------------------------------------------
@@ -21,10 +21,8 @@ async fn test_single_dongle_sensor_lifecycle() {
     let mut harness = TestHarness::boot(vec![dongle.clone()]).await;
 
     // Verify initial state: 1 dongle, 0 sensors (both /api/dongle healthcheck and /api/dongles)
-    let health: serde_json::Value = harness.client
-        .get(&format!("{}/api/dongle", harness.base_url))
-        .send().await.unwrap()
-        .json().await.unwrap();
+    let health: serde_json::Value =
+        harness.client.get(&format!("{}/api/dongle", harness.base_url)).send().await.unwrap().json().await.unwrap();
     assert_eq!(health["connected"], true);
     assert_eq!(health["mac"], "DONGLE_A");
     assert_eq!(health["version"], "V2.3.9");
@@ -36,10 +34,13 @@ async fn test_single_dongle_sensor_lifecycle() {
     assert_eq!(dongles[0]["sensor_count"], 0);
 
     // Rename dongle via API
-    let resp = harness.client
+    let resp = harness
+        .client
         .post(&format!("{}/api/dongles/DONGLE_A/rename", harness.base_url))
         .json(&serde_json::json!({ "name": "Hallway" }))
-        .send().await.unwrap();
+        .send()
+        .await
+        .unwrap();
     assert_eq!(resp.status(), 200);
     let body = harness.get_dongles().await;
     assert_eq!(body["dongles"][0]["name"], "Hallway");
@@ -52,8 +53,7 @@ async fn test_single_dongle_sensor_lifecycle() {
     dongle.inject_scan_event("SENSOR01", SensorType::ContactV2, 25);
 
     // Wait for the scanned event
-    let event = harness.expect_event(3000).await
-        .expect("Should receive scan event");
+    let event = harness.expect_event(3000).await.expect("Should receive scan event");
     assert_eq!(event.mac, "SENSOR01");
     assert_eq!(event.sensor_type, SensorType::ContactV2);
     assert_eq!(event.data, TelemetryData::Scanned { version: 25 });
@@ -65,8 +65,7 @@ async fn test_single_dongle_sensor_lifecycle() {
     // Inject alarm event — door opens
     dongle.inject_alarm_event("SENSOR01", SensorType::ContactV2, 1, 0x5A, 60);
 
-    let event = harness.expect_event(3000).await
-        .expect("Should receive alarm event");
+    let event = harness.expect_event(3000).await.expect("Should receive alarm event");
     assert_eq!(event.mac, "SENSOR01");
     match &event.data {
         TelemetryData::Alarm { state, rssi, .. } => {
@@ -91,10 +90,8 @@ async fn test_single_dongle_sensor_lifecycle() {
 // ---------------------------------------------------------------------------
 #[tokio::test]
 async fn test_multi_dongle_sensor_isolation() {
-    let dongle_a = VirtualDongle::new("DONGLE_A", "V2.3.9")
-        .with_sensors(vec!["SENSOR_A".to_string()]);
-    let dongle_b = VirtualDongle::new("DONGLE_B", "V1.0.0")
-        .with_sensors(vec!["SENSOR_B".to_string()]);
+    let dongle_a = VirtualDongle::new("DONGLE_A", "V2.3.9").with_sensors(vec!["SENSOR_A".to_string()]);
+    let dongle_b = VirtualDongle::new("DONGLE_B", "V1.0.0").with_sensors(vec!["SENSOR_B".to_string()]);
 
     let mut harness = TestHarness::boot(vec![dongle_a.clone(), dongle_b.clone()]).await;
 
@@ -116,14 +113,12 @@ async fn test_multi_dongle_sensor_isolation() {
 
     // Inject alarm on DONGLE_A's sensor — verify it comes through
     dongle_a.inject_alarm_event("SENSOR_A", SensorType::ContactV2, 1, 0x5A, 50);
-    let event = harness.expect_event(3000).await
-        .expect("Should receive alarm from DONGLE_A");
+    let event = harness.expect_event(3000).await.expect("Should receive alarm from DONGLE_A");
     assert_eq!(event.mac, "SENSOR_A");
 
     // Inject heartbeat on DONGLE_B's sensor — verify isolation
     dongle_b.inject_heartbeat_event("SENSOR_B", SensorType::MotionV2, 0, 0x64, 40);
-    let event = harness.expect_event(3000).await
-        .expect("Should receive heartbeat from DONGLE_B");
+    let event = harness.expect_event(3000).await.expect("Should receive heartbeat from DONGLE_B");
     assert_eq!(event.mac, "SENSOR_B");
 }
 
@@ -168,15 +163,14 @@ async fn test_scan_api_contract() {
     let harness = TestHarness::boot(vec![dongle]).await;
 
     // Missing dongle_mac → 422 Unprocessable Entity (JSON parse failure)
-    let resp = harness.client
+    let resp = harness
+        .client
         .post(&format!("{}/api/scan", harness.base_url))
         .json(&serde_json::json!({ "enable": true }))
-        .send().await.unwrap();
-    assert!(
-        resp.status() == 422 || resp.status() == 400,
-        "Missing dongle_mac should fail: got {}",
-        resp.status()
-    );
+        .send()
+        .await
+        .unwrap();
+    assert!(resp.status() == 422 || resp.status() == 400, "Missing dongle_mac should fail: got {}", resp.status());
 
     // Non-existent dongle_mac → 404
     let resp = harness.set_scan("NONEXISTENT", true).await;
@@ -195,7 +189,7 @@ async fn test_raw_packet_roundtrip() {
     let dongle = VirtualDongle::new("DONGLE_A", "V2.0.0");
 
     // Register an extra GetMAC response for the raw packet test
-    use wyzesense2mqtt_rs::protocol::packet::{commands, Packet};
+    use wyzesense2mqtt_rs::protocol::packet::{Packet, commands};
     let mac_resp = Packet::new_sync(0x05, b"DONGLE_A".to_vec());
     dongle.replay_transport().register_response(commands::CMD_GET_MAC, mac_resp.to_bytes());
 
@@ -223,8 +217,11 @@ async fn test_raw_packet_roundtrip() {
 // ---------------------------------------------------------------------------
 #[tokio::test]
 async fn test_pre_paired_sensor_warmup() {
-    let dongle = VirtualDongle::new("DONGLE_A", "V2.3.9")
-        .with_sensors(vec!["S0000001".to_string(), "S0000002".to_string(), "S0000003".to_string()]);
+    let dongle = VirtualDongle::new("DONGLE_A", "V2.3.9").with_sensors(vec![
+        "S0000001".to_string(),
+        "S0000002".to_string(),
+        "S0000003".to_string(),
+    ]);
 
     let mut harness = TestHarness::boot(vec![dongle]).await;
     harness.drain_events().await;
@@ -240,10 +237,8 @@ async fn test_pre_paired_sensor_warmup() {
     // Verify each sensor is assigned in SensorManager
     let manager = harness.sensor_manager.lock().unwrap();
     for mac in &["S0000001", "S0000002", "S0000003"] {
-        let sensor = manager.get_sensors().get(*mac)
-            .unwrap_or_else(|| panic!("Sensor {} should exist", mac));
-        assert_eq!(sensor.dongle_mac.as_deref(), Some("DONGLE_A"),
-            "Sensor {} should be assigned to DONGLE_A", mac);
+        let sensor = manager.get_sensors().get(*mac).unwrap_or_else(|| panic!("Sensor {} should exist", mac));
+        assert_eq!(sensor.dongle_mac.as_deref(), Some("DONGLE_A"), "Sensor {} should be assigned to DONGLE_A", mac);
     }
 }
 
@@ -298,8 +293,7 @@ async fn test_climate_and_leak_events() {
 
     match &event.data {
         TelemetryData::Climate { temperature, humidity, battery, rssi, .. } => {
-            assert!((*temperature - 23.5).abs() < 0.1,
-                "Temperature should be ~23.5, got {}", temperature);
+            assert!((*temperature - 23.5).abs() < 0.1, "Temperature should be ~23.5, got {}", temperature);
             assert_eq!(*humidity, 55);
             assert_eq!(*battery, 0x64);
             assert_eq!(*rssi, -50);
@@ -364,18 +358,15 @@ async fn test_auto_pairing_dongle_association() {
 
     // Verify sensor is assigned to DONGLE_A in SensorManager
     let manager = harness.sensor_manager.lock().unwrap();
-    let sensor = manager.get_sensors().get("NEWSENS1")
-        .expect("Sensor NEWSENS1 should exist");
-    assert_eq!(sensor.dongle_mac.as_deref(), Some("DONGLE_A"),
-        "NEWSENS1 should be assigned to DONGLE_A");
+    let sensor = manager.get_sensors().get("NEWSENS1").expect("Sensor NEWSENS1 should exist");
+    assert_eq!(sensor.dongle_mac.as_deref(), Some("DONGLE_A"), "NEWSENS1 should be assigned to DONGLE_A");
     drop(manager);
 
     // Verify via API
     let body = harness.get_dongles().await;
     let dongles = body["dongles"].as_array().unwrap();
     let a = dongles.iter().find(|d| d["mac"] == "DONGLE_A").unwrap();
-    assert!(a["sensor_count"].as_u64().unwrap() >= 1,
-        "DONGLE_A should have at least 1 sensor");
+    assert!(a["sensor_count"].as_u64().unwrap() >= 1, "DONGLE_A should have at least 1 sensor");
 }
 
 // ---------------------------------------------------------------------------
@@ -383,10 +374,8 @@ async fn test_auto_pairing_dongle_association() {
 // ---------------------------------------------------------------------------
 #[tokio::test]
 async fn test_dongle_disconnect_cleanup() {
-    let dongle_a = VirtualDongle::new("DONGLE_A", "V2.3.9")
-        .with_sensors(vec!["SENSORA1".to_string()]);
-    let dongle_b = VirtualDongle::new("DONGLE_B", "V2.3.9")
-        .with_sensors(vec!["SENSORB1".to_string()]);
+    let dongle_a = VirtualDongle::new("DONGLE_A", "V2.3.9").with_sensors(vec!["SENSORA1".to_string()]);
+    let dongle_b = VirtualDongle::new("DONGLE_B", "V2.3.9").with_sensors(vec!["SENSORB1".to_string()]);
 
     let mut harness = TestHarness::boot(vec![dongle_a.clone(), dongle_b.clone()]).await;
     harness.drain_events().await;
@@ -406,7 +395,8 @@ async fn test_dongle_disconnect_cleanup() {
     let online: Vec<_> = dongles.iter().filter(|d| d["online"] == true).collect();
     assert_eq!(online.len(), 1, "Only 1 dongle should remain online");
     assert_eq!(online[0]["mac"], "DONGLE_B");
-    let offline_a = dongles.iter().find(|d| d["mac"] == "DONGLE_A").expect("DONGLE_A should remain persisted as offline");
+    let offline_a =
+        dongles.iter().find(|d| d["mac"] == "DONGLE_A").expect("DONGLE_A should remain persisted as offline");
     assert_eq!(offline_a["online"], false);
 
     // Forgetting offline DONGLE_A via DELETE /api/dongles/:mac removes it from the list
@@ -420,8 +410,7 @@ async fn test_dongle_disconnect_cleanup() {
     // Verify SENSORA1 is no longer associated with DONGLE_A
     let manager = harness.sensor_manager.lock().unwrap();
     if let Some(sensor) = manager.get_sensors().get("SENSORA1") {
-        assert_ne!(sensor.dongle_mac.as_deref(), Some("DONGLE_A"),
-            "SENSORA1 should no longer be assigned to DONGLE_A");
+        assert_ne!(sensor.dongle_mac.as_deref(), Some("DONGLE_A"), "SENSORA1 should no longer be assigned to DONGLE_A");
     }
 }
 
@@ -430,8 +419,7 @@ async fn test_dongle_disconnect_cleanup() {
 // ---------------------------------------------------------------------------
 #[tokio::test]
 async fn test_sensor_repairing_after_disconnect() {
-    let dongle_a = VirtualDongle::new("DONGLE_A", "V2.3.9")
-        .with_sensors(vec!["SHARED01".to_string()]);
+    let dongle_a = VirtualDongle::new("DONGLE_A", "V2.3.9").with_sensors(vec!["SHARED01".to_string()]);
     let dongle_b = VirtualDongle::new("DONGLE_B", "V2.3.9");
     dongle_b.register_extra_scan_responses(1, 1);
     dongle_b.register_extra_verify_responses(1);
@@ -455,8 +443,7 @@ async fn test_sensor_repairing_after_disconnect() {
     {
         let manager = harness.sensor_manager.lock().unwrap();
         let sensor = manager.get_sensors().get("SHARED01").expect("SHARED01 should still exist");
-        assert_eq!(sensor.dongle_mac, None,
-            "SHARED01 should be unassigned after dongle disconnect");
+        assert_eq!(sensor.dongle_mac, None, "SHARED01 should be unassigned after dongle disconnect");
     }
 
     // Re-pair SHARED01 onto DONGLE_B via scan + verify + assign
@@ -481,8 +468,7 @@ async fn test_sensor_repairing_after_disconnect() {
     // Verify SHARED01 is now on DONGLE_B
     let manager = harness.sensor_manager.lock().unwrap();
     let sensor = manager.get_sensors().get("SHARED01").expect("SHARED01 should still exist");
-    assert_eq!(sensor.dongle_mac.as_deref(), Some("DONGLE_B"),
-        "SHARED01 should now be assigned to DONGLE_B");
+    assert_eq!(sensor.dongle_mac.as_deref(), Some("DONGLE_B"), "SHARED01 should now be assigned to DONGLE_B");
 }
 
 // ---------------------------------------------------------------------------
@@ -494,12 +480,10 @@ async fn test_sensor_repairing_after_disconnect() {
 // has been dispatched through SensorManager.
 #[tokio::test]
 async fn test_repairing_to_live_dongle_removes_sensor_from_previous_dongle() {
-    use wyzesense2mqtt_rs::protocol::packet::{commands, Packet, PacketPayload};
+    use wyzesense2mqtt_rs::protocol::packet::{Packet, PacketPayload, commands};
 
-    let dongle_a = VirtualDongle::new("DONGLE_A", "V2.3.9")
-        .with_sensors(vec!["SHARED01".to_string()]);
-    let dongle_b = VirtualDongle::new("DONGLE_B", "V2.3.9")
-        .with_sensors(vec![]);
+    let dongle_a = VirtualDongle::new("DONGLE_A", "V2.3.9").with_sensors(vec!["SHARED01".to_string()]);
+    let dongle_b = VirtualDongle::new("DONGLE_B", "V2.3.9").with_sensors(vec![]);
     dongle_b.register_extra_scan_responses(1, 1);
     dongle_b.register_extra_verify_responses(1);
 
@@ -524,9 +508,7 @@ async fn test_repairing_to_live_dongle_removes_sensor_from_previous_dongle() {
     assert!(matches!(scan_evt.data, TelemetryData::Scanned { .. }));
     harness.sensor_manager.lock().unwrap().dispatch_event(&scan_evt);
     assert_eq!(
-        harness.sensor_manager.lock().unwrap().get_sensors()["SHARED01"]
-            .dongle_mac
-            .as_deref(),
+        harness.sensor_manager.lock().unwrap().get_sensors()["SHARED01"].dongle_mac.as_deref(),
         Some("DONGLE_A"),
         "dispatching Scanned must not re-link SHARED01 before verification"
     );
@@ -556,8 +538,11 @@ async fn test_repairing_to_live_dongle_removes_sensor_from_previous_dongle() {
 
     let manager = harness.sensor_manager.lock().unwrap();
     let sensor = manager.get_sensors().get("SHARED01").expect("SHARED01 should still exist");
-    assert_eq!(sensor.dongle_mac.as_deref(), Some("DONGLE_B"),
-        "SHARED01 should now be assigned to DONGLE_B via the Paired event");
+    assert_eq!(
+        sensor.dongle_mac.as_deref(),
+        Some("DONGLE_B"),
+        "SHARED01 should now be assigned to DONGLE_B via the Paired event"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -565,12 +550,10 @@ async fn test_repairing_to_live_dongle_removes_sensor_from_previous_dongle() {
 // ---------------------------------------------------------------------------
 #[tokio::test]
 async fn test_auto_repairing_to_live_dongle_removes_sensor_from_previous_dongle() {
-    use wyzesense2mqtt_rs::protocol::packet::{commands, Packet, PacketPayload};
+    use wyzesense2mqtt_rs::protocol::packet::{Packet, PacketPayload, commands};
 
-    let dongle_a = VirtualDongle::new("DONGLE_A", "V2.3.9")
-        .with_sensors(vec!["SHARED01".to_string()]);
-    let dongle_b = VirtualDongle::new("DONGLE_B", "V2.3.9")
-        .with_sensors(vec![]);
+    let dongle_a = VirtualDongle::new("DONGLE_A", "V2.3.9").with_sensors(vec!["SHARED01".to_string()]);
+    let dongle_b = VirtualDongle::new("DONGLE_B", "V2.3.9").with_sensors(vec![]);
 
     let mut harness = TestHarness::boot(vec![dongle_a.clone(), dongle_b.clone()]).await;
     harness.drain_events().await;
@@ -610,9 +593,7 @@ async fn test_auto_repairing_to_live_dongle_removes_sensor_from_previous_dongle(
     }
     assert_eq!(delete_count, 1, "auto-verify should delete SHARED01 from DONGLE_A once");
     assert_eq!(
-        harness.sensor_manager.lock().unwrap().get_sensors()["SHARED01"]
-            .dongle_mac
-            .as_deref(),
+        harness.sensor_manager.lock().unwrap().get_sensors()["SHARED01"].dongle_mac.as_deref(),
         Some("DONGLE_B")
     );
 }
@@ -687,9 +668,12 @@ async fn test_battery_level_propagation() {
     sensor.update_from_event(&event2).unwrap();
     let battery_low = sensor.battery_pct.expect("Battery should still be computed");
 
-    assert!(battery_low < battery_high,
+    assert!(
+        battery_low < battery_high,
         "Lower raw battery (35) should produce lower pct ({}% vs {}%)",
-        battery_low, battery_high);
+        battery_low,
+        battery_high
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -697,19 +681,23 @@ async fn test_battery_level_propagation() {
 // ---------------------------------------------------------------------------
 #[tokio::test]
 async fn test_three_dongle_lifecycle() {
-    let dongle_a = VirtualDongle::new("DONGLE_A", "V2.3.9")
-        .with_sensors(vec!["SENSORA1".to_string(), "SENSORA2".to_string(), "SENSORA3".to_string()]);
-    let dongle_b = VirtualDongle::new("DONGLE_B", "V2.3.9")
-        .with_sensors(vec!["SENSORB1".to_string(), "SENSORB2".to_string()]);
-    let dongle_c = VirtualDongle::new("DONGLE_C", "V2.3.9")
-        .with_sensors(vec!["SENSORC1".to_string(), "SENSORC2".to_string(), "SENSORC3".to_string()]);
+    let dongle_a = VirtualDongle::new("DONGLE_A", "V2.3.9").with_sensors(vec![
+        "SENSORA1".to_string(),
+        "SENSORA2".to_string(),
+        "SENSORA3".to_string(),
+    ]);
+    let dongle_b =
+        VirtualDongle::new("DONGLE_B", "V2.3.9").with_sensors(vec!["SENSORB1".to_string(), "SENSORB2".to_string()]);
+    let dongle_c = VirtualDongle::new("DONGLE_C", "V2.3.9").with_sensors(vec![
+        "SENSORC1".to_string(),
+        "SENSORC2".to_string(),
+        "SENSORC3".to_string(),
+    ]);
 
     dongle_a.register_extra_scan_responses(1, 1);
     dongle_a.register_extra_verify_responses(1);
 
-    let mut harness = TestHarness::boot(vec![
-        dongle_a.clone(), dongle_b.clone(), dongle_c.clone()
-    ]).await;
+    let mut harness = TestHarness::boot(vec![dongle_a.clone(), dongle_b.clone(), dongle_c.clone()]).await;
     harness.drain_events().await;
 
     // Verify initial state: 3 dongles, 8 sensors total
@@ -729,8 +717,7 @@ async fn test_three_dongle_lifecycle() {
     let dongles = body["dongles"].as_array().unwrap();
     let online: Vec<_> = dongles.iter().filter(|d| d["online"] == true).collect();
     assert_eq!(online.len(), 2, "Should have 2 online dongles after disconnect");
-    assert!(online.iter().all(|d| d["mac"] != "DONGLE_B"),
-        "DONGLE_B should not be online");
+    assert!(online.iter().all(|d| d["mac"] != "DONGLE_B"), "DONGLE_B should not be online");
     let offline_b = dongles.iter().find(|d| d["mac"] == "DONGLE_B").expect("DONGLE_B should stay listed as offline");
     assert_eq!(offline_b["online"], false);
 
@@ -758,15 +745,12 @@ async fn test_three_dongle_lifecycle() {
     // Verify: SENSORB1 now assigned to DONGLE_A
     let manager = harness.sensor_manager.lock().unwrap();
     let sensor = manager.get_sensors().get("SENSORB1").expect("SENSORB1 should exist");
-    assert_eq!(sensor.dongle_mac.as_deref(), Some("DONGLE_A"),
-        "SENSORB1 should now be on DONGLE_A");
+    assert_eq!(sensor.dongle_mac.as_deref(), Some("DONGLE_A"), "SENSORB1 should now be on DONGLE_A");
     drop(manager);
 
     // Verify: DONGLE_A now has 4 sensors (3 original + SENSORB1)
     let body = harness.get_dongles().await;
     let dongles = body["dongles"].as_array().unwrap();
     let a = dongles.iter().find(|d| d["mac"] == "DONGLE_A").unwrap();
-    assert_eq!(a["sensor_count"].as_u64().unwrap(), 4,
-        "DONGLE_A should now have 4 sensors");
+    assert_eq!(a["sensor_count"].as_u64().unwrap(), 4, "DONGLE_A should now have 4 sensors");
 }
-

@@ -120,11 +120,7 @@ impl RoamingConfig {
     /// from a single send (and drops the copies itself).
     pub fn wanted_flags(&self, gateway: &str, supported: u32) -> u32 {
         let wanted = self.configured_flags(gateway) & supported & ows::MANAGED_FLAGS;
-        if wanted & ows::FLAG_ROAM != 0 {
-            wanted & !ows::FLAG_DEDUP
-        } else {
-            wanted
-        }
+        if wanted & ows::FLAG_ROAM != 0 { wanted & !ows::FLAG_DEDUP } else { wanted }
     }
 }
 
@@ -237,12 +233,11 @@ pub struct Tracker {
 impl Tracker {
     /// Records that `gateway` heard `sensor` at `rssi`.
     pub fn record(&mut self, sensor: &str, gateway: &str, rssi: i8, now: Instant) {
-        let link = self
-            .links
-            .entry(sensor.to_string())
-            .or_default()
-            .entry(gateway.to_string())
-            .or_insert(Link { rssi: rssi as f32, samples: 0, last: now });
+        let link = self.links.entry(sensor.to_string()).or_default().entry(gateway.to_string()).or_insert(Link {
+            rssi: rssi as f32,
+            samples: 0,
+            last: now,
+        });
         if link.samples > 0 {
             link.rssi += EWMA_ALPHA * (rssi as f32 - link.rssi);
         } else {
@@ -254,7 +249,15 @@ impl Tracker {
 
     /// Counts one copy of a report: from its owner (`own`, a `0x5319`) or
     /// overheard by another gateway.
-    pub fn note_copy(&mut self, key: &ReportKey, gateway: &str, owner: &str, owner_online: bool, own: bool, now: Instant) {
+    pub fn note_copy(
+        &mut self,
+        key: &ReportKey,
+        gateway: &str,
+        owner: &str,
+        owner_online: bool,
+        own: bool,
+        now: Instant,
+    ) {
         let p = self.pending.entry(key.clone()).or_insert_with(|| Pending {
             first: now,
             owner: owner.to_string(),
@@ -292,8 +295,12 @@ impl Tracker {
     /// Judges the reports whose copies are all in (`settle` after the first);
     /// returns the sensors whose evidence changed.
     pub fn settle(&mut self, now: Instant, settle: Duration, burst_copies: u32, burst_window: u32) -> Vec<String> {
-        let mut due: Vec<(ReportKey, Pending)> =
-            self.pending.iter().filter(|(_, p)| now.duration_since(p.first) >= settle).map(|(k, p)| (k.clone(), p.clone())).collect();
+        let mut due: Vec<(ReportKey, Pending)> = self
+            .pending
+            .iter()
+            .filter(|(_, p)| now.duration_since(p.first) >= settle)
+            .map(|(k, p)| (k.clone(), p.clone()))
+            .collect();
         due.sort_by_key(|(_, p)| p.first);
         let mut changed = Vec::new();
         for (key, p) in due {
@@ -500,7 +507,8 @@ pub fn decide(
         return None;
     }
     let own = links.get(owner).filter(|o| now.duration_since(o.last) <= cfg.stale && o.samples >= cfg.min_samples)?;
-    (link.samples >= cfg.min_samples && link.rssi >= own.rssi + cfg.hysteresis_db).then(|| (best.clone(), Reason::StrongerSignal))
+    (link.samples >= cfg.min_samples && link.rssi >= own.rssi + cfg.hysteresis_db)
+        .then(|| (best.clone(), Reason::StrongerSignal))
 }
 
 /// The signal strength a report carries, if any.
@@ -546,9 +554,10 @@ fn report_key(evt: &DongleEvent) -> Option<(ReportKey, Option<u16>)> {
             (*event_sequence as u64 | (*state as u64) << 16, Some(*event_sequence))
         }
         TelemetryData::Climate { event_sequence, .. } => (*event_sequence as u64, Some(*event_sequence)),
-        TelemetryData::AlarmData { ring_buffer, .. } => {
-            (ring_buffer.iter().fold(0xCBF2_9CE4_8422_2325u64, |h, b| (h ^ *b as u64).wrapping_mul(0x100_0000_01B3)), None)
-        }
+        TelemetryData::AlarmData { ring_buffer, .. } => (
+            ring_buffer.iter().fold(0xCBF2_9CE4_8422_2325u64, |h, b| (h ^ *b as u64).wrapping_mul(0x100_0000_01B3)),
+            None,
+        ),
         TelemetryData::Keypad { sequence, .. } => (*sequence as u64, None),
         TelemetryData::OverheardSealed { report_id: Some(id), .. } => (*id, None),
         _ => return None,
@@ -590,11 +599,7 @@ pub struct AffectedSensor {
 
 #[derive(Debug)]
 pub enum JoinError {
-    NeedsConfirmation {
-        gateway: String,
-        target_network: String,
-        sensors: Vec<AffectedSensor>,
-    },
+    NeedsConfirmation { gateway: String, target_network: String, sensors: Vec<AffectedSensor> },
     Error(String),
 }
 
@@ -637,7 +642,9 @@ impl State {
         let group: Vec<String> = self
             .gateways
             .iter()
-            .filter(|(m, g)| g.identity == identity && g.supported & ows::FLAG_ROAM != 0 && cfg.roam_setting(m) != Some(false))
+            .filter(|(m, g)| {
+                g.identity == identity && g.supported & ows::FLAG_ROAM != 0 && cfg.roam_setting(m) != Some(false)
+            })
             .map(|(m, _)| m.clone())
             .collect();
         if group.len() < 2 {
@@ -694,7 +701,13 @@ impl State {
     }
 
     /// Checks whether `sensor` should move; if so marks it busy and says where.
-    fn consider(&mut self, sensor: &str, identity: NetworkIdentity, now: Instant, cfg: &RoamingConfig) -> Option<Handover> {
+    fn consider(
+        &mut self,
+        sensor: &str,
+        identity: NetworkIdentity,
+        now: Instant,
+        cfg: &RoamingConfig,
+    ) -> Option<Handover> {
         if self.busy.contains(sensor) || self.ota_pinned.contains_key(sensor) {
             return None;
         }
@@ -728,7 +741,8 @@ impl State {
         changed
             .into_iter()
             .filter_map(|sensor| {
-                let identity = self.gateways.values().find(|g| g.can_roam() && g.table.iter().any(|s| s.mac == sensor))?.identity;
+                let identity =
+                    self.gateways.values().find(|g| g.can_roam() && g.table.iter().any(|s| s.mac == sensor))?.identity;
                 self.consider(&sensor, identity, now, cfg)
             })
             .collect()
@@ -807,14 +821,7 @@ impl Roaming {
             cfg.network_key,
         );
         let state = State { owners, primary_network, primary_locked, ..State::default() };
-        Arc::new(Self {
-            cfg,
-            engines,
-            sensors,
-            broadcast_tx,
-            state: Mutex::new(state),
-            security: Mutex::new(security),
-        })
+        Arc::new(Self { cfg, engines, sensors, broadcast_tx, state: Mutex::new(state), security: Mutex::new(security) })
     }
 
     pub fn active_network_key(&self) -> Option<[u8; 16]> {
@@ -825,11 +832,7 @@ impl Roaming {
     async fn push_key_to_all_gateways(&self, key: [u8; 16]) -> usize {
         let gws: Vec<String> = {
             let st = self.state.lock().unwrap();
-            st.gateways
-                .iter()
-                .filter(|(_, g)| g.online)
-                .map(|(m, _)| m.clone())
-                .collect()
+            st.gateways.iter().filter(|(_, g)| g.online).map(|(m, _)| m.clone()).collect()
         };
         let mut pushed = 0usize;
         for gw in gws {
@@ -1050,7 +1053,8 @@ impl Roaming {
             wanted,
             table.len()
         );
-        let configured = self.cfg.gateway_flags.get(&gateway.to_ascii_uppercase()).copied().unwrap_or(self.cfg.default_flags);
+        let configured =
+            self.cfg.gateway_flags.get(&gateway.to_ascii_uppercase()).copied().unwrap_or(self.cfg.default_flags);
         if configured & ows::MANAGED_FLAGS & !flags.supported != 0 {
             warn!(
                 "Gateway {} firmware lacks configured flags {:08X}; update it to use them",
@@ -1094,11 +1098,8 @@ impl Roaming {
                 updated_primary = Some(chosen);
             } else if !st.primary_locked {
                 let current_origin = st.primary_network.as_ref().unwrap().origin_gateway.clone();
-                let current_score = st
-                    .gateways
-                    .get(&current_origin)
-                    .map(|g| (g.table.len(), g.is_local))
-                    .unwrap_or((0, false));
+                let current_score =
+                    st.gateways.get(&current_origin).map(|g| (g.table.len(), g.is_local)).unwrap_or((0, false));
                 let candidate_score = (table.len(), is_local);
                 if candidate_score > current_score {
                     let chosen = PrimaryNetwork { identity, origin_gateway: gateway.to_string() };
@@ -1135,7 +1136,10 @@ impl Roaming {
             dups
         };
         for (mac, keep, drop_at) in duplicates {
-            info!("Roaming: {} is on gateways {} and {}; {} keeps it, removing it from {}", mac, keep, drop_at, keep, drop_at);
+            info!(
+                "Roaming: {} is on gateways {} and {}; {} keeps it, removing it from {}",
+                mac, keep, drop_at, keep, drop_at
+            );
             let Some(mut e) = self.engine(&drop_at).await else { continue };
             match e.delete_sensor(&mac).await {
                 Ok(()) => {
@@ -1149,10 +1153,7 @@ impl Roaming {
         }
 
         if let Some(ref primary) = primary_to_save {
-            info!(
-                "Roaming: primary network set to {} (from gateway {})",
-                primary.identity, primary.origin_gateway
-            );
+            info!("Roaming: primary network set to {} (from gateway {})", primary.identity, primary.origin_gateway);
             self.save_primary_network(primary);
         }
         // Gateways already connected that roaming just turned on for.
@@ -1205,10 +1206,7 @@ impl Roaming {
                     .iter()
                     .map(|s| AffectedSensor {
                         mac: s.mac.clone(),
-                        name: map
-                            .get(&s.mac)
-                            .map(|x| x.friendly_name.clone())
-                            .unwrap_or_else(|| s.mac.clone()),
+                        name: map.get(&s.mac).map(|x| x.friendly_name.clone()).unwrap_or_else(|| s.mac.clone()),
                     })
                     .collect()
             };
@@ -1318,12 +1316,7 @@ impl Roaming {
     /// carried by `gateway`.
     /// Returns the persisted primary Roaming network identity, if established.
     pub fn primary_network_identity(&self) -> Option<ows::NetworkIdentity> {
-        self.state
-            .lock()
-            .unwrap()
-            .primary_network
-            .as_ref()
-            .map(|p| p.identity)
+        self.state.lock().unwrap().primary_network.as_ref().map(|p| p.identity)
     }
 
     /// Returns true if `gateway` is known and currently running on the primary Roaming network.
@@ -1365,7 +1358,9 @@ impl Roaming {
                     None => true,
                     Some((cur_mac, cur_count)) => {
                         count < *cur_count
-                            || (count == *cur_count && *mac == primary.origin_gateway && *cur_mac != primary.origin_gateway)
+                            || (count == *cur_count
+                                && *mac == primary.origin_gateway
+                                && *cur_mac != primary.origin_gateway)
                     }
                 };
                 if replace {
@@ -1389,10 +1384,8 @@ impl Roaming {
     ) -> Result<(), String> {
         let target_gw = target_gw.to_ascii_uppercase();
         let mac = mac.to_ascii_uppercase();
-        let mut engine = self
-            .engine(&target_gw)
-            .await
-            .ok_or_else(|| format!("target gateway {} is not connected", target_gw))?;
+        let mut engine =
+            self.engine(&target_gw).await.ok_or_else(|| format!("target gateway {} is not connected", target_gw))?;
         engine
             .ows_add_sensor(&mac, short, sensor_type)
             .await
@@ -1401,11 +1394,7 @@ impl Roaming {
             let mut st = self.state.lock().unwrap();
             if let Some(g) = st.gateways.get_mut(&target_gw) {
                 g.table.retain(|e| e.mac != mac);
-                g.table.push(ows::NvSensor {
-                    mac: mac.clone(),
-                    short,
-                    sensor_type,
-                });
+                g.table.push(ows::NvSensor { mac: mac.clone(), short, sensor_type });
             }
         }
         let _ = self.broadcast_tx.send(());
@@ -1417,14 +1406,8 @@ impl Roaming {
     pub async fn remove_sensor_from_gateway(&self, gateway: &str, mac: &str) -> Result<(), String> {
         let gateway = gateway.to_ascii_uppercase();
         let mac = mac.to_ascii_uppercase();
-        let mut engine = self
-            .engine(&gateway)
-            .await
-            .ok_or_else(|| format!("gateway {} is not connected", gateway))?;
-        engine
-            .delete_sensor(&mac)
-            .await
-            .map_err(|e| format!("deleting {} from {}: {}", mac, gateway, e))?;
+        let mut engine = self.engine(&gateway).await.ok_or_else(|| format!("gateway {} is not connected", gateway))?;
+        engine.delete_sensor(&mac).await.map_err(|e| format!("deleting {} from {}: {}", mac, gateway, e))?;
         {
             let mut st = self.state.lock().unwrap();
             if let Some(g) = st.gateways.get_mut(&gateway) {
@@ -1443,20 +1426,14 @@ impl Roaming {
                 .gateways
                 .get(&gateway)
                 .ok_or_else(|| format!("gateway {} is not an OpenWyzeSense gateway", gateway))?;
-            let chosen = PrimaryNetwork {
-                identity: gw.identity,
-                origin_gateway: gateway.clone(),
-            };
+            let chosen = PrimaryNetwork { identity: gw.identity, origin_gateway: gateway.clone() };
             st.primary_network = Some(chosen.clone());
             st.primary_locked = true;
             chosen
         };
         self.save_primary_network(&chosen);
         let _ = self.broadcast_tx.send(());
-        info!(
-            "Roaming: primary network switched to {} (origin gateway {})",
-            chosen.identity, chosen.origin_gateway
-        );
+        info!("Roaming: primary network switched to {} (origin gateway {})", chosen.identity, chosen.origin_gateway);
         Ok(serde_json::json!({
             "ok": true,
             "origin_gateway": chosen.origin_gateway,
@@ -1569,12 +1546,7 @@ impl Roaming {
 
     /// Returns the cached enabled-flags bitmask for `gateway`, if known.
     pub fn gateway_flags_enabled(&self, gateway: &str) -> Option<u32> {
-        self.state
-            .lock()
-            .unwrap()
-            .gateways
-            .get(&gateway.to_ascii_uppercase())
-            .map(|g| g.enabled)
+        self.state.lock().unwrap().gateways.get(&gateway.to_ascii_uppercase()).map(|g| g.enabled)
     }
 
     /// Sets the configured flags on a gateway if it does not have them (the
@@ -1608,7 +1580,8 @@ impl Roaming {
         let (others, range) = {
             let st = self.state.lock().unwrap();
             let Some(identity) = st.roaming_identity(gateway) else { return Ok(()) };
-            let others: Vec<String> = st.members(identity).filter(|(m, g)| *m != gateway && g.online).map(|(m, _)| m.clone()).collect();
+            let others: Vec<String> =
+                st.members(identity).filter(|(m, g)| *m != gateway && g.online).map(|(m, _)| m.clone()).collect();
             let shorts: Vec<u16> = st.members(identity).flat_map(|(_, g)| g.table.iter().map(|s| s.short)).collect();
             (others, ows::pairing_range(&shorts).ok_or("no short addresses left on this network")?)
         };
@@ -1662,7 +1635,10 @@ impl Roaming {
                 // sensor shares a short address with one that it does.
                 let unlisted = st.gateways.get(&gateway).is_some_and(|g| !g.table.iter().any(|s| s.mac == evt.mac));
                 if unlisted && !ows::is_zero_mac(&evt.mac) {
-                    let fresh = st.conflicts.get(&evt.mac).is_none_or(|(_, t)| now.duration_since(*t) > Duration::from_secs(3600));
+                    let fresh = st
+                        .conflicts
+                        .get(&evt.mac)
+                        .is_none_or(|(_, t)| now.duration_since(*t) > Duration::from_secs(3600));
                     if fresh {
                         warn!(
                             "Roaming: gateway {} answers {} without holding it in its table: it shares a short address with \
@@ -1670,7 +1646,8 @@ impl Roaming {
                             gateway, evt.mac, evt.mac
                         );
                     }
-                    let known = st.conflicts.get(&evt.mac).map(|((s, o, _), _)| (*s, o.clone())).unwrap_or((None, None));
+                    let known =
+                        st.conflicts.get(&evt.mac).map(|((s, o, _), _)| (*s, o.clone())).unwrap_or((None, None));
                     st.conflicts.insert(evt.mac.clone(), ((known.0, known.1, gateway.clone()), now));
                 } else if !unlisted {
                     // In its table now (paired again): no longer a conflict.
@@ -1701,7 +1678,10 @@ impl Roaming {
                         match holder {
                             Some(other) => {
                                 let at = st.owner_of(&other, identity).unwrap_or_default();
-                                let fresh = st.conflicts.get(&evt.mac).is_none_or(|(_, t)| now.duration_since(*t) > Duration::from_secs(3600));
+                                let fresh = st
+                                    .conflicts
+                                    .get(&evt.mac)
+                                    .is_none_or(|(_, t)| now.duration_since(*t) > Duration::from_secs(3600));
                                 if fresh {
                                     warn!(
                                         "Roaming: {} uses short address {:04X}, which {} holds on gateway {}: they share an address, \
@@ -1711,9 +1691,7 @@ impl Roaming {
                                 }
                                 st.conflicts.insert(evt.mac.clone(), ((Some(short), Some(other), at), now));
                             }
-                            None if known.contains(&evt.mac)
-                                && !ows::is_zero_mac(&evt.mac) =>
-                            {
+                            None if known.contains(&evt.mac) && !ows::is_zero_mac(&evt.mac) => {
                                 // Known sensor in state.yaml whose previous gateway was retired
                                 // across a restart: adopt it onto this online roaming gateway
                                 // (#119) and deliver the report once (deduped across gateways).
@@ -1730,8 +1708,14 @@ impl Roaming {
                                 if let Some(rssi) = raw_rssi {
                                     st.tracker.record(&evt.mac, &gateway, rssi, now);
                                     if let Some((key, counter)) = report_key(&evt) {
-                                        duplicate =
-                                            st.tracker.is_duplicate(key, counter, &gateway, evt.timestamp, now, self.cfg.dedup_window);
+                                        duplicate = st.tracker.is_duplicate(
+                                            key,
+                                            counter,
+                                            &gateway,
+                                            evt.timestamp,
+                                            now,
+                                            self.cfg.dedup_window,
+                                        );
                                     }
                                 }
                                 let cooling = st
@@ -1750,20 +1734,20 @@ impl Roaming {
                                     }));
                                 }
                                 drop(st);
-                                self.sensors.lock().unwrap().record_roaming_heard(
-                                    &evt.mac,
-                                    &gateway,
-                                    raw_rssi,
-                                    at,
-                                    &gateway,
-                                );
+                                self.sensors
+                                    .lock()
+                                    .unwrap()
+                                    .record_roaming_heard(&evt.mac, &gateway, raw_rssi, at, &gateway);
                                 if duplicate || matches!(evt.data, TelemetryData::OverheardSealed { .. }) {
                                     return (None, actions);
                                 }
                                 evt.dongle_mac = Some(gateway);
                                 return (Some(evt), actions);
                             }
-                            None => debug!("Roaming: gateway {} overheard {}, which no gateway of ours owns", gateway, evt.mac),
+                            None => debug!(
+                                "Roaming: gateway {} overheard {}, which no gateway of ours owns",
+                                gateway, evt.mac
+                            ),
                         }
                         return (None, vec![]);
                     }
@@ -1798,7 +1782,8 @@ impl Roaming {
                         st.tracker.mark_sealed_delivered(&evt.mac, &owner);
                     }
                 } else {
-                    duplicate = st.tracker.is_duplicate(key, counter, &gateway, evt.timestamp, now, self.cfg.dedup_window);
+                    duplicate =
+                        st.tracker.is_duplicate(key, counter, &gateway, evt.timestamp, now, self.cfg.dedup_window);
                 }
             }
             // Signal strength can be judged at once.
@@ -1848,20 +1833,11 @@ impl Roaming {
             return;
         }
         let sensor_type = match a.sensor_type {
-            0 => self
-                .sensors
-                .lock()
-                .unwrap()
-                .get_sensors()
-                .get(&a.sensor)
-                .map_or(0, |s| s.sensor_type.to_u8()),
+            0 => self.sensors.lock().unwrap().get_sensors().get(&a.sensor).map_or(0, |s| s.sensor_type.to_u8()),
             t => t,
         };
         let result = match self.engine(&a.to).await {
-            Some(mut to) => to
-                .ows_add_sensor(&a.sensor, a.short, sensor_type)
-                .await
-                .map_err(|e| e.to_string()),
+            Some(mut to) => to.ows_add_sensor(&a.sensor, a.short, sensor_type).await.map_err(|e| e.to_string()),
             None => Err("target gateway not connected".into()),
         };
         let mut st = self.state.lock().unwrap();
@@ -1870,27 +1846,17 @@ impl Roaming {
             Ok(()) => {
                 if let Some(g) = st.gateways.get_mut(&a.to) {
                     g.table.retain(|s| s.mac != a.sensor);
-                    g.table.push(NvSensor {
-                        mac: a.sensor.clone(),
-                        short: a.short,
-                        sensor_type,
-                    });
+                    g.table.push(NvSensor { mac: a.sensor.clone(), short: a.short, sensor_type });
                 }
                 st.last_handover.insert(a.sensor.clone(), Instant::now());
                 st.tracker.reset(&a.sensor);
                 drop(st);
-                info!(
-                    "Roaming: adopted orphaned sensor {} (short {:04X}) onto gateway {}",
-                    a.sensor, a.short, a.to
-                );
+                info!("Roaming: adopted orphaned sensor {} (short {:04X}) onto gateway {}", a.sensor, a.short, a.to);
                 self.set_owner(&a.sensor, &a.to);
             }
             Err(e) => {
                 st.last_handover.insert(a.sensor.clone(), Instant::now());
-                warn!(
-                    "Roaming: adopting orphaned sensor {} onto gateway {} failed: {}",
-                    a.sensor, a.to, e
-                );
+                warn!("Roaming: adopting orphaned sensor {} onto gateway {} failed: {}", a.sensor, a.to, e);
             }
         }
     }
@@ -2159,11 +2125,14 @@ impl Roaming {
                 let heard: serde_json::Map<String, serde_json::Value> = links
                     .iter()
                     .map(|(gw, l)| {
-                        (gw.clone(), serde_json::json!({
-                            "rssi": (l.rssi * 10.0).round() / 10.0,
-                            "samples": l.samples,
-                            "age_s": now.duration_since(l.last).as_secs(),
-                        }))
+                        (
+                            gw.clone(),
+                            serde_json::json!({
+                                "rssi": (l.rssi * 10.0).round() / 10.0,
+                                "samples": l.samples,
+                                "age_s": now.duration_since(l.last).as_secs(),
+                            }),
+                        )
                     })
                     .collect();
                 (sensor.clone(), serde_json::Value::Object(heard))
@@ -2174,11 +2143,14 @@ impl Roaming {
             .evidence
             .iter()
             .map(|(sensor, e)| {
-                (sensor.clone(), serde_json::json!({
-                    "missed_in_a_row": e.missed,
-                    "bursts_recently": format!("{} of last {}", e.bursts, e.recent.len()),
-                    "most_copies_when_answered": e.learned_copies,
-                }))
+                (
+                    sensor.clone(),
+                    serde_json::json!({
+                        "missed_in_a_row": e.missed,
+                        "bursts_recently": format!("{} of last {}", e.bursts, e.recent.len()),
+                        "most_copies_when_answered": e.learned_copies,
+                    }),
+                )
             })
             .collect();
         let conflicts: serde_json::Map<String, serde_json::Value> = st
@@ -2272,7 +2244,14 @@ mod tests {
     }
 
     /// One report: `owner_copies` from the owner, `other_copies` overheard by B.
-    fn report(t: &mut Tracker, seq: u64, owner_online: bool, owner_copies: u32, other_copies: u32, now: Instant) -> Evidence {
+    fn report(
+        t: &mut Tracker,
+        seq: u64,
+        owner_online: bool,
+        owner_copies: u32,
+        other_copies: u32,
+        now: Instant,
+    ) -> Evidence {
         for _ in 0..owner_copies {
             t.note_copy(&key(seq), "A", "A", owner_online, true, now);
         }
@@ -2324,7 +2303,8 @@ mod tests {
         // Nobody answers: what B heard of a stock v2 contact's bursts on
         // hardware, B far away and missing some copies (6, 6, 4, 3, 2, 5)
         let heard = [6, 6, 4, 3, 2, 5];
-        let bursts: Vec<u32> = heard.iter().enumerate().map(|(i, n)| report(&mut t, 11 + i as u64, false, 0, *n, now).bursts).collect();
+        let bursts: Vec<u32> =
+            heard.iter().enumerate().map(|(i, n)| report(&mut t, 11 + i as u64, false, 0, *n, now).bursts).collect();
         assert_eq!(bursts, vec![1, 2, 3, 3, 3, 3]);
         assert_eq!(t.evidence("S").recent.len(), 5, "a window of the last 5");
     }
@@ -2519,10 +2499,7 @@ mod tests {
             dir.join("state.yaml").to_string_lossy().into_owned(),
         )));
         // Register a known climate sensor whose old gateway was retired across a restart.
-        mgr.lock()
-            .unwrap()
-            .register_and_persist_sensor("77C681D0".into(), SensorType::ClimateV2, None)
-            .unwrap();
+        mgr.lock().unwrap().register_and_persist_sensor("77C681D0".into(), SensorType::ClimateV2, None).unwrap();
 
         let (btx, _) = tokio::sync::broadcast::channel(8);
         let engines: EnginesMap = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
@@ -2576,13 +2553,12 @@ mod tests {
         assert!(out1.is_some());
         assert_eq!(out1.unwrap().dongle_mac.as_deref(), Some("7779749A"));
         assert_eq!(act1.len(), 1);
-        assert!(matches!(&act1[0], Action::Adopt(a) if a.sensor == "77C681D0" && a.short == 0x0009 && a.to == "7779749A"));
+        assert!(
+            matches!(&act1[0], Action::Adopt(a) if a.sensor == "77C681D0" && a.short == 0x0009 && a.to == "7779749A")
+        );
 
         // 2. Second gateway overhears the same packet 10 ms later -> deduped and no second Adopt.
-        let (out2, act2) = roaming.process(
-            mk_evt("77C681D0", "778B5F63", 0x0009),
-            now + Duration::from_millis(10),
-        );
+        let (out2, act2) = roaming.process(mk_evt("77C681D0", "778B5F63", 0x0009), now + Duration::from_millis(10));
         assert!(out2.is_none());
         assert!(act2.is_empty());
 
@@ -2592,10 +2568,7 @@ mod tests {
         assert!(act3.is_empty());
 
         // 4. Known sensor on a conflicting short address (0x0002 held by 77C681B2) is NOT adopted.
-        mgr.lock()
-            .unwrap()
-            .register_and_persist_sensor("77C681FF".into(), SensorType::ClimateV2, None)
-            .unwrap();
+        mgr.lock().unwrap().register_and_persist_sensor("77C681FF".into(), SensorType::ClimateV2, None).unwrap();
         let (out4, act4) = roaming.process(mk_evt("77C681FF", "7779749A", 0x0002), now);
         assert!(out4.is_none());
         assert!(act4.is_empty());
@@ -2613,10 +2586,7 @@ mod tests {
             dir.join("sensors.yaml").to_string_lossy().into_owned(),
             dir.join("state.yaml").to_string_lossy().into_owned(),
         )));
-        mgr.lock()
-            .unwrap()
-            .register_and_persist_sensor("77C681B2".into(), SensorType::ClimateV2, None)
-            .unwrap();
+        mgr.lock().unwrap().register_and_persist_sensor("77C681B2".into(), SensorType::ClimateV2, None).unwrap();
 
         let (btx, _) = tokio::sync::broadcast::channel(8);
         let engines: EnginesMap = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
@@ -2662,7 +2632,9 @@ mod tests {
         let (out1, act1) = roaming.process(mk_sealed("77C681B2", "778B5F7E", 0x0002, Some(0x1122334455667788)), now);
         assert!(out1.is_none(), "OverheardSealed SL_HELLO must never be emitted downstream");
         assert_eq!(act1.len(), 1, "expected Action::Adopt for orphaned known OWS sensor SL_HELLO");
-        assert!(matches!(&act1[0], Action::Adopt(a) if a.sensor == "77C681B2" && a.short == 0x0002 && a.to == "778B5F7E" && a.sensor_type == 0));
+        assert!(
+            matches!(&act1[0], Action::Adopt(a) if a.sensor == "77C681B2" && a.short == 0x0002 && a.to == "778B5F7E" && a.sensor_type == 0)
+        );
 
         // 2. Same SL_HELLO overheard by a second gateway -> no duplicate Adopt.
         let (out2, act2) = roaming.process(
@@ -2683,10 +2655,7 @@ mod tests {
         assert!(act4.is_empty());
 
         // 5. Known orphaned sensor SL_HELLO on a conflicting short address (0x000A held by 77C685AE) -> NOT adopted.
-        mgr.lock()
-            .unwrap()
-            .register_and_persist_sensor("77C681FF".into(), SensorType::ClimateV2, None)
-            .unwrap();
+        mgr.lock().unwrap().register_and_persist_sensor("77C681FF".into(), SensorType::ClimateV2, None).unwrap();
         let (out5, act5) = roaming.process(mk_sealed("77C681FF", "778B5F7E", 0x000A, Some(0xCCDD)), now);
         assert!(out5.is_none());
         assert!(act5.is_empty());
@@ -2704,10 +2673,7 @@ mod tests {
             dir.join("sensors.yaml").to_string_lossy().into_owned(),
             dir.join("state.yaml").to_string_lossy().into_owned(),
         )));
-        mgr.lock()
-            .unwrap()
-            .register_and_persist_sensor("77C685E4".into(), SensorType::LeakV2, None)
-            .unwrap();
+        mgr.lock().unwrap().register_and_persist_sensor("77C685E4".into(), SensorType::LeakV2, None).unwrap();
 
         let (btx, _) = tokio::sync::broadcast::channel(8);
         let engines: EnginesMap = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
@@ -2849,10 +2815,7 @@ mod tests {
             dir.join("sensors.yaml").to_string_lossy().into_owned(),
             dir.join("state.yaml").to_string_lossy().into_owned(),
         )));
-        mgr.lock()
-            .unwrap()
-            .register_and_persist_sensor("778B8C64".into(), SensorType::LeakV2, None)
-            .unwrap();
+        mgr.lock().unwrap().register_and_persist_sensor("778B8C64".into(), SensorType::LeakV2, None).unwrap();
 
         let (btx, _) = tokio::sync::broadcast::channel(8);
         let engines: EnginesMap = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
@@ -2949,10 +2912,7 @@ mod tests {
             dir.join("sensors.yaml").to_string_lossy().into_owned(),
             dir.join("state.yaml").to_string_lossy().into_owned(),
         )));
-        mgr.lock()
-            .unwrap()
-            .register_and_persist_sensor("77C681D0".into(), SensorType::ClimateV2, None)
-            .unwrap();
+        mgr.lock().unwrap().register_and_persist_sensor("77C681D0".into(), SensorType::ClimateV2, None).unwrap();
 
         let (btx, _) = tokio::sync::broadcast::channel(8);
         let engines: EnginesMap = Arc::new(tokio::sync::Mutex::new(HashMap::new()));

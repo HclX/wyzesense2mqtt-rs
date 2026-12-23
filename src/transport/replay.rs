@@ -1,9 +1,9 @@
 use super::AsyncTransport;
-use async_trait::async_trait;
-use std::io::Result;
-use std::collections::{VecDeque, HashMap};
-use std::sync::{Arc, Mutex};
 use crate::protocol::packet::Packet;
+use async_trait::async_trait;
+use std::collections::{HashMap, VecDeque};
+use std::io::Result;
+use std::sync::{Arc, Mutex};
 use tokio::sync::Notify;
 
 #[derive(Clone)]
@@ -124,7 +124,8 @@ impl AsyncTransport for ReplayTransport {
                         buf[i] = queue.pop_front().unwrap();
                     }
                     if to_read > 0 && tracing::enabled!(tracing::Level::TRACE) {
-                        let hex_str = buf[..to_read].iter().map(|b| format!("{:02X}", b)).collect::<Vec<String>>().join(",");
+                        let hex_str =
+                            buf[..to_read].iter().map(|b| format!("{:02X}", b)).collect::<Vec<String>>().join(",");
                         tracing::trace!("WIRE READ (MOCK) ({} bytes): [{}]", to_read, hex_str);
                     }
                     return Ok(to_read);

@@ -1,13 +1,13 @@
-use crate::protocol::packet::{Packet, CommandType, PacketPayload, commands};
-use crate::protocol::ows;
 use crate::protocol::keypad::KeypadReply;
+use crate::protocol::ows;
+use crate::protocol::packet::{CommandType, Packet, PacketPayload, commands};
 use crate::protocol::sensor::SensorManager;
 use crate::protocol::telemetry::{DongleEvent, SensorType, TelemetryData};
-use crate::transport::GatewayTransport;
 use crate::transport::AsyncTransport;
+use crate::transport::GatewayTransport;
 
 use std::collections::{HashMap, HashSet};
-use std::io::{Result, Error, ErrorKind};
+use std::io::{Error, ErrorKind, Result};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::SystemTime;
@@ -18,10 +18,7 @@ use tracing::{debug, error, info, warn};
 /// Shared across the web server, gateway command router, and event router.
 pub type EnginesMap = std::sync::Arc<tokio::sync::Mutex<std::collections::HashMap<String, Engine>>>;
 
-type PeerContext = (
-    Weak<tokio::sync::Mutex<HashMap<String, Engine>>>,
-    Weak<Mutex<SensorManager>>,
-);
+type PeerContext = (Weak<tokio::sync::Mutex<HashMap<String, Engine>>>, Weak<Mutex<SensorManager>>);
 
 /// Overall time allowed for `initialize_handshake`, Inquiry retries included.
 pub const HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
@@ -168,13 +165,8 @@ impl Engine {
     /// Attaches weak handles to the shared `EnginesMap` and `SensorManager` so
     /// auto-pairing can clean up stale records on peer dongles without holding
     /// strong reference cycles.
-    pub fn attach_peer_context(
-        &self,
-        engines: &EnginesMap,
-        sensor_manager: &Arc<Mutex<SensorManager>>,
-    ) {
-        *self.peer_context.lock().unwrap() =
-            Some((Arc::downgrade(engines), Arc::downgrade(sensor_manager)));
+    pub fn attach_peer_context(&self, engines: &EnginesMap, sensor_manager: &Arc<Mutex<SensorManager>>) {
+        *self.peer_context.lock().unwrap() = Some((Arc::downgrade(engines), Arc::downgrade(sensor_manager)));
     }
 
     fn upgrade_peer_context(&self) -> Option<(EnginesMap, Arc<Mutex<SensorManager>>)> {
@@ -207,7 +199,10 @@ impl Engine {
                     info!("Auto-Pairing: {} joined, but this gateway isn't pairing; ignored", mac);
                     continue;
                 }
-                info!("Auto-Pairing: Scanned sensor {} detected (type={:?}, version={}). Exchanging R1 token...", mac, s_type, version);
+                info!(
+                    "Auto-Pairing: Scanned sensor {} detected (type={:?}, version={}). Exchanging R1 token...",
+                    mac, s_type, version
+                );
 
                 // Step 1: Exchange crypto token (R1) with the sensor
                 match engine_clone.get_sensor_r1(&mac).await {
@@ -235,13 +230,7 @@ impl Engine {
                     if let (Some(new_dongle), Some((engines, sensor_manager))) =
                         (dongle_mac.as_deref(), engine_clone.upgrade_peer_context())
                     {
-                        let _ = detach_sensor_from_previous_dongle(
-                            &engines,
-                            &sensor_manager,
-                            &mac,
-                            new_dongle,
-                        )
-                        .await;
+                        let _ = detach_sensor_from_previous_dongle(&engines, &sensor_manager, &mac, new_dongle).await;
                     }
                     // Emit a synthetic Paired event so SensorManager auto-discovers
                     // and associates this sensor with the correct dongle.
@@ -266,11 +255,11 @@ impl Engine {
         let shared_dongle_mac = Arc::clone(&self.shared_dongle_mac);
         let ota_listener = Arc::clone(&self.ota_listener);
         let last_radio_rx = Arc::clone(&self.last_radio_rx);
- 
+
         // Duplicate self references for local callbacks
         let mut tx_transport = self.transport.clone();
         let disconnect_notify_clone = Arc::clone(&self.disconnect_notify);
- 
+
         // Spawn read worker loop
         tokio::spawn(async move {
             let mut buffer = Vec::new();
@@ -348,8 +337,6 @@ impl Engine {
             }
         });
 
-
-
         self.exit_tx.take().unwrap()
     }
 
@@ -364,12 +351,14 @@ impl Engine {
         match (cmd, pkt.payload_bytes().and_then(|b| b.first())) {
             (
                 ows::CMD_OWS_RESPONSE,
-                Some(&(ows::SUB_OVERHEARD
+                Some(
+                    &(ows::SUB_OVERHEARD
                     | ows::SUB_OVERHEARD_SEALED
                     | ows::SUB_SENSOR_INFO
                     | ows::SUB_SENSOR_DEBUG
                     | ows::SUB_GW_BOOT
-                    | ows::SUB_SENSOR_CMD_RSP)),
+                    | ows::SUB_SENSOR_CMD_RSP),
+                ),
             ) => None,
             (ows::CMD_OWS_RESPONSE, Some(&sub)) => Some(ows::response_key(sub)),
             _ => Some(cmd),
@@ -420,7 +409,7 @@ impl Engine {
 
     fn find_magic_prefix(buf: &[u8]) -> Option<usize> {
         for i in 0..buf.len().saturating_sub(1) {
-            let val = ((buf[i] as u16) << 8) | (buf[i+1] as u16);
+            let val = ((buf[i] as u16) << 8) | (buf[i + 1] as u16);
             if val == 0x55AA || val == 0xAA55 {
                 return Some(i);
             }
@@ -452,7 +441,10 @@ impl Engine {
             }
         }
         if pkt_cmd == ows::CMD_OWS_RESPONSE
-            && matches!(pkt.payload_bytes().and_then(|b| b.first()), Some(&(ows::SUB_OTA_OFFER | ows::SUB_OTA_NEED | ows::SUB_OTA_DONE)))
+            && matches!(
+                pkt.payload_bytes().and_then(|b| b.first()),
+                Some(&(ows::SUB_OTA_OFFER | ows::SUB_OTA_NEED | ows::SUB_OTA_DONE))
+            )
         {
             if let Some(tx) = ota_listener.lock().unwrap().as_ref() {
                 let _ = tx.send(pkt.clone());
@@ -475,10 +467,8 @@ impl Engine {
             commands::CMD_TIME_SYNC => {
                 // Time Sync Notification. Send SyncTimeAck
                 debug!("Received time sync request (0x5332). Replying with timestamp.");
-                let timestamp_ms = SystemTime::now()
-                    .duration_since(SystemTime::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_millis() as u64;
+                let timestamp_ms =
+                    SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
 
                 // Reply payload: NOTIFY_SYNC_TIME + 1 = 0x5333
                 let ack_payload = timestamp_ms.to_be_bytes().to_vec();
@@ -516,9 +506,9 @@ impl Engine {
                 if let Some(bytes) = pkt.payload_bytes() {
                     match bytes.first().copied() {
                         Some(ows::SUB_OVERHEARD) => {
-                            match ows::parse_overheard(bytes)
-                                .and_then(|(short, alarm)| Ok((short, DongleEvent::parse_alarm1(alarm).map_err(|e| e.to_string())?)))
-                            {
+                            match ows::parse_overheard(bytes).and_then(|(short, alarm)| {
+                                Ok((short, DongleEvent::parse_alarm1(alarm).map_err(|e| e.to_string())?))
+                            }) {
                                 Ok((short, mut evt)) => {
                                     evt.dongle_mac = shared_dongle_mac.lock().unwrap().clone();
                                     evt.overheard_short = Some(short);
@@ -529,7 +519,8 @@ impl Engine {
                         }
                         Some(ows::SUB_OVERHEARD_SEALED) => match ows::parse_overheard_sealed(bytes) {
                             Ok((short, rssi, sealed)) => {
-                                let (mac, report_id) = if let Some((hello_mac, snonce)) = ows::sealed_hello_info(sealed) {
+                                let (mac, report_id) = if let Some((hello_mac, snonce)) = ows::sealed_hello_info(sealed)
+                                {
                                     (hello_mac, Some(snonce))
                                 } else {
                                     ("00000000".to_string(), ows::sealed_frame_counter(sealed).map(u64::from))
@@ -605,10 +596,7 @@ impl Engine {
                                         timestamp: SystemTime::now(),
                                         sensor_type: SensorType::Unknown(0),
                                         event_type: 0x27,
-                                        data: TelemetryData::GwBoot {
-                                            reset_source: src,
-                                            radio_ok,
-                                        },
+                                        data: TelemetryData::GwBoot { reset_source: src, radio_ok },
                                         dongle_mac: Some(mac.clone()),
                                         overheard_short: None,
                                     };
@@ -710,7 +698,7 @@ impl Engine {
         let _cmd_guard = self.cmd_lock.lock().await;
 
         let (tx, rx) = oneshot::channel();
-        
+
         {
             let mut pending = self.pending_requests.lock().unwrap();
             pending.insert(expected_response_cmd, tx);
@@ -727,7 +715,10 @@ impl Engine {
                 // Remove pending request on timeout
                 let mut pending = self.pending_requests.lock().unwrap();
                 pending.remove(&expected_response_cmd);
-                Err(Error::new(ErrorKind::TimedOut, format!("Command {:04X} timed out waiting for response {:04X}", pkt.cmd(), expected_response_cmd)))
+                Err(Error::new(
+                    ErrorKind::TimedOut,
+                    format!("Command {:04X} timed out waiting for response {:04X}", pkt.cmd(), expected_response_cmd),
+                ))
             }
         }
     }
@@ -763,7 +754,7 @@ impl Engine {
 
         // 2. Get ENR (0x4302) -> expect GetEnrResponse (0x4303)
         // Python passes 16 ASCII zeroes '0' as token
-        let enr_token = vec![0x30; 16]; 
+        let enr_token = vec![0x30; 16];
         let enr_cmd = Packet::new_sync((commands::CMD_GET_ENR & 0xFF) as u8, enr_token);
         let resp = self.do_command(enr_cmd, commands::CMD_ENR_RESPONSE).await?;
         debug!("Handshake 2/5: ENR Token retrieved: {}", resp);
@@ -774,8 +765,8 @@ impl Engine {
         let mac_cmd = Packet::new_sync((commands::CMD_GET_MAC & 0xFF) as u8, vec![]);
         let resp = self.do_command(mac_cmd, commands::CMD_MAC_RESPONSE).await?;
         if let PacketPayload::Bytes(bytes) = resp.payload {
-            let mac = String::from_utf8(bytes)
-                .map_err(|_| Error::new(ErrorKind::InvalidData, "MAC has non-UTF8 bytes"))?;
+            let mac =
+                String::from_utf8(bytes).map_err(|_| Error::new(ErrorKind::InvalidData, "MAC has non-UTF8 bytes"))?;
             info!("Dongle MAC address: {}", mac);
             self.dongle_mac = Some(mac.clone());
             *self.shared_dongle_mac.lock().unwrap() = Some(mac);
@@ -817,10 +808,10 @@ impl Engine {
         let pkt = Packet::new_async((commands::CMD_SET_SCAN & 0xFF) as u8, payload);
         // Expect 0x531D response
         let _resp = self.do_command(pkt, commands::CMD_SET_SCAN_RESPONSE).await?;
-        
+
         // Commit to local atomic status
         self.is_scanning.store(enable, Ordering::SeqCst);
-        
+
         Ok(())
     }
 
@@ -851,7 +842,11 @@ impl Engine {
     }
 
     /// Verifies and binds a scanned sensor.
-    pub async fn verify_sensor(&mut self, mac: &str, _sensor_type: crate::protocol::telemetry::SensorType) -> Result<()> {
+    pub async fn verify_sensor(
+        &mut self,
+        mac: &str,
+        _sensor_type: crate::protocol::telemetry::SensorType,
+    ) -> Result<()> {
         info!("Verifying sensor {}...", mac);
         if mac.len() != 8 {
             return Err(Error::new(ErrorKind::InvalidInput, "MAC address must be 8 characters"));
@@ -859,7 +854,7 @@ impl Engine {
         let mut payload = mac.as_bytes().to_vec();
         payload.push(0xFF);
         payload.push(0x04);
-        
+
         let pkt = Packet::new_async((commands::CMD_VERIFY_SENSOR & 0xFF) as u8, payload);
         // Expect 0x5324 response
         let _resp = self.do_command(pkt, commands::CMD_VERIFY_SENSOR_RESPONSE).await?;
@@ -917,7 +912,7 @@ impl Engine {
             self.sensor_list_loaded.store(true, Ordering::SeqCst);
             return Ok(Vec::new());
         }
-        
+
         // Phase 2: Register receiver channel for streamed 0x5331 responses
         let (tx, mut rx) = mpsc::channel::<String>(32);
         {
@@ -952,8 +947,7 @@ impl Engine {
                 Err(_) => {
                     // Stream settled, no more sensors returned within timeout
                     if sensors.len() < count as usize {
-                        warn!("Sensor list retrieval timed out: got {} of {} expected sensors",
-                              sensors.len(), count);
+                        warn!("Sensor list retrieval timed out: got {} of {} expected sensors", sensors.len(), count);
                     }
                     break;
                 }
@@ -1074,16 +1068,9 @@ impl Engine {
     }
 
     /// Queues a generic `APP_OWS_CMD` (`0xC6`) downlink for `mac` via `OWS_SUB_SENSOR_CMD` (`0x28`).
-    pub async fn ows_send_sensor_cmd(
-        &mut self,
-        mac: &str,
-        seq: u8,
-        op: u8,
-        flags: u8,
-        data: &[u8],
-    ) -> Result<bool> {
-        let payload = ows::build_sensor_cmd(mac, seq, op, flags, data)
-            .map_err(|e| Error::new(ErrorKind::InvalidInput, e))?;
+    pub async fn ows_send_sensor_cmd(&mut self, mac: &str, seq: u8, op: u8, flags: u8, data: &[u8]) -> Result<bool> {
+        let payload =
+            ows::build_sensor_cmd(mac, seq, op, flags, data).map_err(|e| Error::new(ErrorKind::InvalidInput, e))?;
         let p = self.ows_command(payload, OWS_TIMEOUT).await?;
         let status = ows::parse_sensor_cmd_ack(&p).map_err(|e| Error::new(ErrorKind::InvalidData, e))?;
         info!(
@@ -1147,8 +1134,9 @@ impl Engine {
                     break;
                 }
             }
-            let (count, _, entry) = reply
-                .ok_or_else(|| Error::new(ErrorKind::InvalidData, format!("sensor table index {} kept mismatching", index)))?;
+            let (count, _, entry) = reply.ok_or_else(|| {
+                Error::new(ErrorKind::InvalidData, format!("sensor table index {} kept mismatching", index))
+            })?;
             match entry {
                 Some(s) => table.push(s),
                 None => break,
@@ -1164,11 +1152,15 @@ impl Engine {
     /// Adds a sensor to the gateway's table under a given short address (a
     /// roaming handover: the sensor keeps its address and notices nothing).
     pub async fn ows_add_sensor(&mut self, mac: &str, short: u16, sensor_type: u8) -> Result<()> {
-        let payload = ows::build_add_sensor(mac, short, sensor_type).map_err(|e| Error::new(ErrorKind::InvalidInput, e))?;
+        let payload =
+            ows::build_add_sensor(mac, short, sensor_type).map_err(|e| Error::new(ErrorKind::InvalidInput, e))?;
         let p = self.ows_command(payload, OWS_TIMEOUT).await?;
         match ows::parse_add_sensor(&p).map_err(|e| Error::new(ErrorKind::InvalidData, e))? {
             ows::STATUS_OK => Ok(()),
-            status => Err(Error::new(ErrorKind::Other, format!("gateway refused to add {} at {:04X} (status {:02X})", mac, short, status))),
+            status => Err(Error::new(
+                ErrorKind::Other,
+                format!("gateway refused to add {} at {:04X} (status {:02X})", mac, short, status),
+            )),
         }
     }
 
@@ -1179,7 +1171,10 @@ impl Engine {
             (ows::STATUS_OK, f, l) if (f, l) == (first, last) => Ok(()),
             (status, f, l) => Err(Error::new(
                 ErrorKind::Other,
-                format!("gateway refused address range {:04X}-{:04X} (status {:02X}, has {:04X}-{:04X})", first, last, status, f, l),
+                format!(
+                    "gateway refused address range {:04X}-{:04X} (status {:02X}, has {:04X}-{:04X})",
+                    first, last, status, f, l
+                ),
             )),
         }
     }
@@ -1202,8 +1197,7 @@ impl Engine {
 
     /// Sends a reply to a keypad request (`0x5353`) and waits for the dongle's ACK.
     pub async fn send_keypad_reply(&mut self, keypad_mac: &str, reply: KeypadReply) -> Result<()> {
-        let pkt = reply.to_packet(keypad_mac)
-            .map_err(|e| Error::new(ErrorKind::InvalidInput, e))?;
+        let pkt = reply.to_packet(keypad_mac).map_err(|e| Error::new(ErrorKind::InvalidInput, e))?;
         debug!("Keypad {}: sending reply {:?}", keypad_mac, reply);
         // The dongle answers 0x5353 with an ACK only, keyed by the acked command.
         self.do_command(pkt, commands::CMD_SEND_KEYPAD).await?;
@@ -1255,11 +1249,7 @@ pub async fn detach_sensor_from_previous_dongle(
 ) -> Vec<String> {
     let recorded_previous = {
         let manager = sensor_manager.lock().unwrap();
-        manager
-            .get_sensors()
-            .get(mac)
-            .and_then(|s| s.dongle_mac.clone())
-            .filter(|prev| prev != new_dongle_mac)
+        manager.get_sensors().get(mac).and_then(|s| s.dongle_mac.clone()).filter(|prev| prev != new_dongle_mac)
     };
 
     let (mut stale_engines, offline_previous) = {
@@ -1269,17 +1259,13 @@ pub async fn detach_sensor_from_previous_dongle(
             .filter(|(dmac, _)| dmac.as_str() != new_dongle_mac)
             .filter(|(dmac, eng)| {
                 eng.has_paired_sensor(mac)
-                    || (!eng.sensor_list_loaded()
-                        && recorded_previous.as_deref() == Some(dmac.as_str()))
+                    || (!eng.sensor_list_loaded() && recorded_previous.as_deref() == Some(dmac.as_str()))
             })
             .map(|(dmac, eng)| (dmac.clone(), eng.clone()))
             .collect();
         stale.sort_by(|a, b| a.0.cmp(&b.0));
 
-        let offline = recorded_previous
-            .as_ref()
-            .filter(|prev| !map.contains_key(*prev))
-            .cloned();
+        let offline = recorded_previous.as_ref().filter(|prev| !map.contains_key(*prev)).cloned();
         (stale, offline)
     };
 
@@ -1289,10 +1275,8 @@ pub async fn detach_sensor_from_previous_dongle(
 
     if recorded_previous.is_some() {
         let mut manager = sensor_manager.lock().unwrap();
-        if let Some(sensor) = manager
-            .get_sensors_mut()
-            .get_mut(mac)
-            .filter(|s| s.dongle_mac.as_deref() != Some(new_dongle_mac))
+        if let Some(sensor) =
+            manager.get_sensors_mut().get_mut(mac).filter(|s| s.dongle_mac.as_deref() != Some(new_dongle_mac))
         {
             sensor.dongle_mac = None;
         }
@@ -1301,10 +1285,9 @@ pub async fn detach_sensor_from_previous_dongle(
     let mut previous_dongles = Vec::new();
     for (prev_mac, engine) in &mut stale_engines {
         match engine.delete_sensor(mac).await {
-            Ok(()) => info!(
-                "Removed sensor {} from previous dongle {} (now paired with {})",
-                mac, prev_mac, new_dongle_mac
-            ),
+            Ok(()) => {
+                info!("Removed sensor {} from previous dongle {} (now paired with {})", mac, prev_mac, new_dongle_mac)
+            }
             Err(e) => warn!(
                 "Failed to remove sensor {} from previous dongle {}: {}; \
                  it will be cleaned up when that dongle reconnects (now paired with {})",
@@ -1370,8 +1353,7 @@ pub async fn purge_sensors_claimed_by_online_dongles(
                     .filter(|(dmac, _)| dmac.as_str() != connecting_mac)
                     .find(|(dmac, eng)| {
                         eng.has_paired_sensor(sensor_mac)
-                            || (!eng.sensor_list_loaded()
-                                && recorded_owner == Some(dmac.as_str()))
+                            || (!eng.sensor_list_loaded() && recorded_owner == Some(dmac.as_str()))
                     })
                     .map(|(dmac, _)| dmac.clone());
                 owner.map(|owner_mac| (sensor_mac.clone(), owner_mac))
@@ -1467,8 +1449,7 @@ mod tests {
 
         let dir = std::env::temp_dir().join(format!("w2m_detach_unit_{}", std::process::id()));
         let (event_tx, _event_rx) = mpsc::channel(16);
-        let dongle_a = VirtualDongle::new("DONGLE_A", "V2.3.9")
-            .with_sensors(vec!["SHARED01".to_string()]);
+        let dongle_a = VirtualDongle::new("DONGLE_A", "V2.3.9").with_sensors(vec!["SHARED01".to_string()]);
         let mut engine_a = Engine::new(dongle_a.transport(), event_tx.clone());
         let exit_a = engine_a.start();
         engine_a.initialize_handshake().await.unwrap();
@@ -1493,10 +1474,7 @@ mod tests {
             dir.join("sensors.yaml").to_string_lossy().to_string(),
             dir.join("state.yaml").to_string_lossy().to_string(),
         )));
-        manager
-            .lock()
-            .unwrap()
-            .assign_dongle("DONGLE_A", &["SHARED01".to_string()]);
+        manager.lock().unwrap().assign_dongle("DONGLE_A", &["SHARED01".to_string()]);
 
         // Dispatching a Scanned broadcast from DONGLE_B before verification
         // must NOT overwrite SHARED01's association with DONGLE_A.
@@ -1510,22 +1488,12 @@ mod tests {
             overheard_short: None,
         };
         manager.lock().unwrap().dispatch_event(&scan_evt);
-        assert_eq!(
-            manager.lock().unwrap().get_sensors()["SHARED01"]
-                .dongle_mac
-                .as_deref(),
-            Some("DONGLE_A")
-        );
+        assert_eq!(manager.lock().unwrap().get_sensors()["SHARED01"].dongle_mac.as_deref(), Some("DONGLE_A"));
 
-        engine_b
-            .verify_sensor("SHARED01", SensorType::ContactV2)
-            .await
-            .unwrap();
+        engine_b.verify_sensor("SHARED01", SensorType::ContactV2).await.unwrap();
         assert!(engine_b.has_paired_sensor("SHARED01"));
 
-        let previous =
-            detach_sensor_from_previous_dongle(&engines, &manager, "SHARED01", "DONGLE_B")
-                .await;
+        let previous = detach_sensor_from_previous_dongle(&engines, &manager, "SHARED01", "DONGLE_B").await;
         assert_eq!(previous, vec!["DONGLE_A".to_string()]);
 
         assert_eq!(
@@ -1541,9 +1509,7 @@ mod tests {
 
         // Calling detach a second time (or re-pairing onto the same dongle / fresh sensor)
         // must be a complete no-op because DONGLE_A already dropped SHARED01.
-        let repeat =
-            detach_sensor_from_previous_dongle(&engines, &manager, "SHARED01", "DONGLE_B")
-                .await;
+        let repeat = detach_sensor_from_previous_dongle(&engines, &manager, "SHARED01", "DONGLE_B").await;
         assert!(repeat.is_empty());
         assert_eq!(
             count_deletes_for(&dongle_a.replay_transport().get_written(), b"SHARED01"),
@@ -1551,13 +1517,9 @@ mod tests {
             "second detach call must not send a duplicate CMD_DELETE_SENSOR"
         );
 
-        let same =
-            detach_sensor_from_previous_dongle(&engines, &manager, "SHARED01", "DONGLE_B")
-                .await;
+        let same = detach_sensor_from_previous_dongle(&engines, &manager, "SHARED01", "DONGLE_B").await;
         assert!(same.is_empty());
-        let fresh =
-            detach_sensor_from_previous_dongle(&engines, &manager, "NEWSENS1", "DONGLE_B")
-                .await;
+        let fresh = detach_sensor_from_previous_dongle(&engines, &manager, "NEWSENS1", "DONGLE_B").await;
         assert!(fresh.is_empty());
 
         drop(exit_a);
@@ -1574,8 +1536,7 @@ mod tests {
         let (event_tx, _event_rx) = mpsc::channel(16);
 
         // DONGLE_B is online and owns SHARED01 (re-paired while DONGLE_A was unplugged).
-        let dongle_b = VirtualDongle::new("DONGLE_B", "V2.3.9")
-            .with_sensors(vec!["SHARED01".to_string()]);
+        let dongle_b = VirtualDongle::new("DONGLE_B", "V2.3.9").with_sensors(vec!["SHARED01".to_string()]);
         let mut engine_b = Engine::new(dongle_b.transport(), event_tx.clone());
         let exit_b = engine_b.start();
         engine_b.initialize_handshake().await.unwrap();
@@ -1591,21 +1552,15 @@ mod tests {
         manager.lock().unwrap().assign_dongle("DONGLE_B", &list_b);
 
         // DONGLE_A comes back online still carrying stale SHARED01 plus its own ONLY_A01.
-        let dongle_a = VirtualDongle::new("DONGLE_A", "V2.3.9")
-            .with_sensors(vec!["SHARED01".to_string(), "ONLY_A01".to_string()]);
+        let dongle_a =
+            VirtualDongle::new("DONGLE_A", "V2.3.9").with_sensors(vec!["SHARED01".to_string(), "ONLY_A01".to_string()]);
         let mut engine_a = Engine::new(dongle_a.transport(), event_tx);
         let exit_a = engine_a.start();
         engine_a.initialize_handshake().await.unwrap();
         let mut list_a = engine_a.get_sensor_list().await.unwrap();
 
-        let purged = purge_sensors_claimed_by_online_dongles(
-            &engines,
-            &manager,
-            "DONGLE_A",
-            &mut engine_a,
-            &mut list_a,
-        )
-        .await;
+        let purged =
+            purge_sensors_claimed_by_online_dongles(&engines, &manager, "DONGLE_A", &mut engine_a, &mut list_a).await;
         assert_eq!(purged, vec!["SHARED01".to_string()]);
         assert_eq!(list_a, vec!["ONLY_A01".to_string()]);
         assert!(!engine_a.has_paired_sensor("SHARED01"));
@@ -1613,26 +1568,13 @@ mod tests {
 
         manager.lock().unwrap().assign_dongle("DONGLE_A", &list_a);
         assert_eq!(
-            manager.lock().unwrap().get_sensors()["SHARED01"]
-                .dongle_mac
-                .as_deref(),
+            manager.lock().unwrap().get_sensors()["SHARED01"].dongle_mac.as_deref(),
             Some("DONGLE_B"),
             "reconnecting DONGLE_A must not steal SHARED01 back from online DONGLE_B"
         );
-        assert_eq!(
-            manager.lock().unwrap().get_sensors()["ONLY_A01"]
-                .dongle_mac
-                .as_deref(),
-            Some("DONGLE_A")
-        );
-        assert_eq!(
-            count_deletes_for(&dongle_a.replay_transport().get_written(), b"SHARED01"),
-            1
-        );
-        assert_eq!(
-            count_deletes_for(&dongle_a.replay_transport().get_written(), b"ONLY_A01"),
-            0
-        );
+        assert_eq!(manager.lock().unwrap().get_sensors()["ONLY_A01"].dongle_mac.as_deref(), Some("DONGLE_A"));
+        assert_eq!(count_deletes_for(&dongle_a.replay_transport().get_written(), b"SHARED01"), 1);
+        assert_eq!(count_deletes_for(&dongle_a.replay_transport().get_written(), b"ONLY_A01"), 0);
 
         drop(exit_a);
         drop(exit_b);

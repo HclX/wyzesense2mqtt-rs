@@ -12,14 +12,14 @@
 use crate::engine::{Engine, EnginesMap, HANDSHAKE_TIMEOUT};
 use crate::gateway::mqtt::DongleStatus;
 use crate::protocol::sensor::SensorManager;
-use crate::roaming::Roaming;
 use crate::protocol::telemetry::{DongleEvent, TelemetryData};
-use crate::transport::hidraw::{discover_all_dongle_devices, HidrawTransport};
+use crate::roaming::Roaming;
 use crate::transport::GatewayTransport;
+use crate::transport::hidraw::{HidrawTransport, discover_all_dongle_devices};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::sync::{broadcast, mpsc, Notify};
+use tokio::sync::{Notify, broadcast, mpsc};
 use tracing::{debug, error, info, warn};
 
 /// How often the supervisor looks for dongles.
@@ -295,11 +295,7 @@ impl LocalDongles {
         } else {
             info!("Dongle {} already re-registered by a newer session", mac);
         }
-        if hung {
-            SessionEnd::Hung { mac }
-        } else {
-            SessionEnd::Disconnected { mac }
-        }
+        if hung { SessionEnd::Hung { mac } } else { SessionEnd::Disconnected { mac } }
     }
 
     /// Merges the dongle's sensor list into the sensor manager and triggers
@@ -363,7 +359,8 @@ impl LocalDongles {
             for path in present {
                 if self.is_reserved(&path)
                     || failed.lock().unwrap().contains_key(&path)
-                    || !attached.lock().unwrap().insert(path.clone()) {
+                    || !attached.lock().unwrap().insert(path.clone())
+                {
                     continue;
                 }
                 info!("USB dongle found on {}", path);
@@ -396,7 +393,9 @@ impl LocalDongles {
                         }
                         error!(
                             "USB dongle on {} did not answer: {}. Retrying when it is replugged or in {} s",
-                            path, reason, retry_after.as_secs()
+                            path,
+                            reason,
+                            retry_after.as_secs()
                         );
                         failed.lock().unwrap().insert(path.clone(), Instant::now());
                     }
@@ -442,7 +441,10 @@ impl LocalDongles {
                 let left = wait - entry.0.elapsed();
                 warn!(
                     "USB dongle {} on {} hung again {} s after its last reset; the next reset in {} s",
-                    mac, path, entry.0.elapsed().as_secs(), left.as_secs()
+                    mac,
+                    path,
+                    entry.0.elapsed().as_secs(),
+                    left.as_secs()
                 );
                 // Kept detached until then; the supervisor attaches it after that.
                 let until = (Instant::now() + left).checked_sub(retry_after).unwrap_or_else(Instant::now);
@@ -456,9 +458,15 @@ impl LocalDongles {
         let reset_fn = Arc::clone(&self.reset);
         let ok = tokio::task::spawn_blocking(move || reset_fn(&node)).await.unwrap_or(false);
         if ok {
-            warn!("Reset USB dongle {} on {} through its bootloader (reset {} in a row); attaching it again", mac, path, count);
+            warn!(
+                "Reset USB dongle {} on {} through its bootloader (reset {} in a row); attaching it again",
+                mac, path, count
+            );
         } else {
-            error!("Could not reset USB dongle {} on {} through its bootloader: unplug it and plug it back in", mac, path);
+            error!(
+                "Could not reset USB dongle {} on {} through its bootloader: unplug it and plug it back in",
+                mac, path
+            );
         }
     }
 }

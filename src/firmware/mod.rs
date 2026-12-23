@@ -19,12 +19,10 @@ pub mod sensor_cfg;
 mod sensors;
 
 pub use catalog::{
-    ArtifactSource, Catalog, CatalogConfig, CatalogRule, CatalogStatus, CatalogStore, LocalArtifact,
-    ReleaseEntry, DEFAULT_CATALOG_URL, REPO_OWS, REPO_RELAY,
+    ArtifactSource, Catalog, CatalogConfig, CatalogRule, CatalogStatus, CatalogStore, DEFAULT_CATALOG_URL,
+    LocalArtifact, REPO_OWS, REPO_RELAY, ReleaseEntry,
 };
-pub use policy::{
-    DeviceKind, DeviceOverride, DeviceSnapshot, LinkSecurity, OtaOverrides, PlanStatus, UpgradePlan,
-};
+pub use policy::{DeviceKind, DeviceOverride, DeviceSnapshot, LinkSecurity, OtaOverrides, PlanStatus, UpgradePlan};
 pub use relay::RelayInfo;
 pub use sensor_cfg::{ConfigSyncStatus, SensorConfigShadow, SensorConfigView};
 pub use sensors::{PendingSensorOta, SensorJob, SensorRow, SensorState, SensorStep};
@@ -34,9 +32,9 @@ use crate::engine::EnginesMap;
 use crate::local_dongle::LocalDongles;
 use crate::protocol::ows::OwsVersion;
 use crate::roaming::Roaming;
+use ows_host::HidTransport;
 use ows_host::dongle::{self, Backup, FlashOptions, Phase, Progress};
 use ows_host::nv::{self, Dropped, NvChoice};
-use ows_host::HidTransport;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -92,10 +90,7 @@ pub enum Step {
 impl Step {
     /// Whether the job still holds the dongle or waits for the user.
     pub fn active(self) -> bool {
-        matches!(
-            self,
-            Step::Download | Step::Backup | Step::Review | Step::Flash | Step::Replug | Step::Restart
-        )
+        matches!(self, Step::Download | Step::Backup | Step::Review | Step::Flash | Step::Replug | Step::Restart)
     }
 }
 
@@ -266,9 +261,7 @@ pub struct Firmware {
 }
 
 fn default_opener() -> Opener {
-    Arc::new(|p: &Path| {
-        ows_host::hidraw::Hidraw::open(p).map(|h| Box::new(h) as Box<dyn HidTransport + Send>)
-    })
+    Arc::new(|p: &Path| ows_host::hidraw::Hidraw::open(p).map(|h| Box::new(h) as Box<dyn HidTransport + Send>))
 }
 
 fn phase_name(p: Phase) -> &'static str {
@@ -308,23 +301,16 @@ impl Firmware {
     ) -> Arc<Self> {
         let cache_dir = state_dir.join("firmware");
         let local_dir = cache_dir.join("local");
-        let cfg = CatalogConfig {
-            legacy_source: source,
-            ..Default::default()
-        };
+        let cfg = CatalogConfig { legacy_source: source, ..Default::default() };
         let store = CatalogStore::new(cache_dir, local_dir, cfg);
         let overrides_path = state_dir.join("ota_overrides.yaml");
         let overrides = OtaOverrides::load_from_yaml(&overrides_path).unwrap_or_default();
         let history_path = state_dir.join("ota_history.json");
-        let history: Vec<OtaHistoryEntry> = std::fs::read_to_string(&history_path)
-            .ok()
-            .and_then(|t| serde_json::from_str(&t).ok())
-            .unwrap_or_default();
+        let history: Vec<OtaHistoryEntry> =
+            std::fs::read_to_string(&history_path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
         let queue_path = state_dir.join("ota_queue.yaml");
-        let pending_queue: Vec<PendingSensorOta> = std::fs::read_to_string(&queue_path)
-            .ok()
-            .and_then(|t| serde_yaml::from_str(&t).ok())
-            .unwrap_or_default();
+        let pending_queue: Vec<PendingSensorOta> =
+            std::fs::read_to_string(&queue_path).ok().and_then(|t| serde_yaml::from_str(&t).ok()).unwrap_or_default();
         let max_id = pending_queue.iter().map(|q| q.id).max().unwrap_or(0);
 
         let sensor_configs_path = state_dir.join("sensor_configs.yaml");
@@ -378,7 +364,12 @@ impl Firmware {
     }
 
     /// Applies [`OtaConfig`] from `config.yaml` (catalog URL, channel, check interval, overrides file).
-    pub fn with_ota_config(self: Arc<Self>, cfg: &OtaConfig, legacy_source: Option<String>, state_dir: &Path) -> Arc<Self> {
+    pub fn with_ota_config(
+        self: Arc<Self>,
+        cfg: &OtaConfig,
+        legacy_source: Option<String>,
+        state_dir: &Path,
+    ) -> Arc<Self> {
         let mut me = Arc::try_unwrap(self).ok().expect("with_ota_config before the firmware is shared");
         let cache_dir = state_dir.join("firmware");
         let local_dir = cache_dir.join("local");
@@ -396,9 +387,7 @@ impl Firmware {
         };
         me.catalog = Arc::new(tokio::sync::Mutex::new(CatalogStore::new(cache_dir, local_dir, cat_cfg)));
         me.overrides_path = PathBuf::from(&cfg.overrides_file);
-        me.overrides = Arc::new(Mutex::new(
-            OtaOverrides::load_from_yaml(&me.overrides_path).unwrap_or_default(),
-        ));
+        me.overrides = Arc::new(Mutex::new(OtaOverrides::load_from_yaml(&me.overrides_path).unwrap_or_default()));
         me.ota_enabled = cfg.enabled;
         me.check_interval = Duration::from_secs(cfg.check_interval_hours.max(1) * 3600);
         me.pending_timeout = Duration::from_secs(cfg.pending_timeout_hours.max(1) * 3600);
@@ -433,9 +422,7 @@ impl Firmware {
 
     /// For tests: override the multi-product wave rotation window (#72).
     pub fn with_wave_rotation_window(self: Arc<Self>, window: Duration) -> Arc<Self> {
-        let mut me = Arc::try_unwrap(self)
-            .ok()
-            .expect("with_wave_rotation_window before the firmware is shared");
+        let mut me = Arc::try_unwrap(self).ok().expect("with_wave_rotation_window before the firmware is shared");
         me.wave_rotation_window = window;
         Arc::new(me)
     }
@@ -522,12 +509,7 @@ impl Firmware {
     async fn precache_fleet_assets(&self) {
         let plans = self.all_plans().await;
         let mut to_cache: Vec<(ArtifactSource, String)> = Vec::new();
-        for plan in plans
-            .dongles
-            .values()
-            .chain(plans.relays.values())
-            .chain(plans.sensors.values())
-        {
+        for plan in plans.dongles.values().chain(plans.relays.values()).chain(plans.sensors.values()) {
             if plan.status == PlanStatus::UpdateAvailable {
                 if let Some(src) = &plan.artifact_source {
                     if matches!(src, ArtifactSource::CatalogRelease { .. }) {
@@ -628,11 +610,7 @@ impl Firmware {
         note: Option<String>,
         files: Vec<(String, Vec<u8>)>,
     ) -> Result<LocalArtifact, String> {
-        let art = self
-            .catalog
-            .lock()
-            .await
-            .register_local_artifact(id, product, version, note, files)?;
+        let art = self.catalog.lock().await.register_local_artifact(id, product, version, note, files)?;
         let _ = self.broadcast_tx.send(());
         Ok(art)
     }
@@ -666,11 +644,7 @@ impl Firmware {
     pub async fn all_plans(&self) -> FleetPlans {
         let (local_macs, bridged): (Vec<String>, Vec<(String, Option<String>)>) = {
             let map = self.engines.lock().await;
-            let local = map
-                .iter()
-                .filter(|(_, e)| e.transport_label == "local")
-                .map(|(m, _)| m.clone())
-                .collect();
+            let local = map.iter().filter(|(_, e)| e.transport_label == "local").map(|(m, _)| m.clone()).collect();
             let bridged = map
                 .iter()
                 .filter(|(_, e)| e.transport_label == "bridge")
@@ -748,10 +722,7 @@ impl Firmware {
             .fetch_relay_info(&addr)
             .await
             .ok_or("the gateway's address doesn't answer as an OpenWyzeSense relay")?;
-        let product = info
-            .product
-            .clone()
-            .ok_or_else(|| format!("no relay firmware for a {}", info.chip))?;
+        let product = info.product.clone().ok_or_else(|| format!("no relay firmware for a {}", info.chip))?;
         let snap = self.relay_snapshot(&mac, &info, &product);
         let (catalog, locals, channel) = {
             let cat = self.catalog.lock().await;
@@ -833,10 +804,7 @@ impl Firmware {
             let mgr = self.local.sensor_manager.lock().unwrap();
             mgr.get_sensors()
                 .values()
-                .filter(|s| {
-                    s.ows_info.is_some()
-                        || sensors::board_of(s.sensor_type).is_some()
-                })
+                .filter(|s| s.ows_info.is_some() || sensors::board_of(s.sensor_type).is_some())
                 .map(|s| s.mac.clone())
                 .collect()
         };
@@ -852,42 +820,28 @@ impl Firmware {
     async fn sensor_snapshot(&self, mac: &str, picked_gateway: Option<&str>) -> Result<DeviceSnapshot, String> {
         let (board, board_id, ows_info, battery_mv, rssi, fallback_gw) = {
             let mgr = self.local.sensor_manager.lock().unwrap();
-            let s = mgr
-                .get_sensors()
-                .get(mac)
-                .ok_or_else(|| format!("sensor {} is unknown", mac))?;
-            let ows_board = s
-                .ows_info
-                .as_ref()
-                .and_then(|i| i.board_name())
-                .and_then(crate::protocol::ows::short_board_name);
+            let s = mgr.get_sensors().get(mac).ok_or_else(|| format!("sensor {} is unknown", mac))?;
+            let ows_board =
+                s.ows_info.as_ref().and_then(|i| i.board_name()).and_then(crate::protocol::ows::short_board_name);
             let board = ows_board
                 .or_else(|| sensors::board_of(s.sensor_type))
                 .ok_or_else(|| format!("sensor {} does not run OpenWyzeSense firmware", mac))?;
-            let brd_id = s.ows_info.as_ref().map(|i| i.board_id).or_else(|| {
-                match board {
-                    "contact-v1" => Some(crate::protocol::ows::board_id_of("wyze_contact_v1")),
-                    "motion-v1" => Some(crate::protocol::ows::board_id_of("wyze_motion_v1")),
-                    "leak-v2" => Some(crate::protocol::ows::board_id_of("wyze_leak")),
-                    "climate-v2" => Some(crate::protocol::ows::board_id_of("wyze_climate")),
-                    "launchpad" => Some(crate::protocol::ows::board_id_of("launchxl_cc1310")),
-                    _ => None,
-                }
+            let brd_id = s.ows_info.as_ref().map(|i| i.board_id).or_else(|| match board {
+                "contact-v1" => Some(crate::protocol::ows::board_id_of("wyze_contact_v1")),
+                "motion-v1" => Some(crate::protocol::ows::board_id_of("wyze_motion_v1")),
+                "leak-v2" => Some(crate::protocol::ows::board_id_of("wyze_leak")),
+                "climate-v2" => Some(crate::protocol::ows::board_id_of("wyze_climate")),
+                "launchpad" => Some(crate::protocol::ows::board_id_of("launchxl_cc1310")),
+                _ => None,
             });
             let mv = s.battery_raw.map(|r| (r as u32) * 1000 / 32);
-            let best_gw = sensors::best_gateway(s)
-                .map(|(g, _)| g)
-                .or_else(|| s.dongle_mac.clone());
+            let best_gw = sensors::best_gateway(s).map(|(g, _)| g).or_else(|| s.dongle_mac.clone());
             (board.to_string(), brd_id, s.ows_info.clone(), mv, Some(s.rssi_dbm), best_gw)
         };
 
         let gw_mac = picked_gateway
             .map(|p| self.gateway_for(p, mac))
-            .or_else(|| {
-                fallback_gw
-                    .as_deref()
-                    .map(|p| self.gateway_for(p, mac))
-            });
+            .or_else(|| fallback_gw.as_deref().map(|p| self.gateway_for(p, mac)));
 
         let (gw_ver, gw_ota_ok, gw_has_key) = match &gw_mac {
             Some(gw) => {
@@ -898,24 +852,16 @@ impl Firmware {
                     .as_ref()
                     .and_then(|g| g["flags_supported"].as_str().and_then(|h| u32::from_str_radix(h, 16).ok()))
                     .unwrap_or(0);
-                let has_key = gjson
-                    .as_ref()
-                    .and_then(|g| g["net_key_loaded"].as_bool())
-                    .unwrap_or(false);
+                let has_key = gjson.as_ref().and_then(|g| g["net_key_loaded"].as_bool()).unwrap_or(false);
                 (ver, connected && (sup & ows_host::host::FLAG_OTA != 0), has_key)
             }
             None => (None, false, false),
         };
 
         let (cur_ver, cur_u32, confirmed_ows, slot, probation, sensor_secured) = match &ows_info {
-            Some(info) => (
-                Some(info.version_string()),
-                Some(info.version_u32),
-                true,
-                info.slot,
-                !info.confirmed,
-                info.secured,
-            ),
+            Some(info) => {
+                (Some(info.version_string()), Some(info.version_u32), true, info.slot, !info.confirmed, info.secured)
+            }
             None => (None, None, false, Some(0), false, false),
         };
 
@@ -949,9 +895,7 @@ impl Firmware {
     pub fn dismiss_job(&self, id: Option<u64>) -> bool {
         let cleared = {
             let mut slot = self.job.lock().unwrap();
-            let should_clear = slot
-                .as_ref()
-                .is_some_and(|j| !j.step.active() && id.is_none_or(|want| j.id == want));
+            let should_clear = slot.as_ref().is_some_and(|j| !j.step.active() && id.is_none_or(|want| j.id == want));
             if should_clear {
                 *slot = None;
                 true
@@ -1005,10 +949,7 @@ impl Firmware {
     }
 
     /// Progress from the bootloader, throttled to whole percents and phase changes.
-    fn progress_sink(
-        job: Arc<Mutex<Option<Job>>>,
-        tx: tokio::sync::broadcast::Sender<()>,
-    ) -> impl FnMut(Progress) {
+    fn progress_sink(job: Arc<Mutex<Option<Job>>>, tx: tokio::sync::broadcast::Sender<()>) -> impl FnMut(Progress) {
         let mut last = (String::new(), usize::MAX);
         move |p: Progress| {
             let name = phase_name(p.phase).to_string();
@@ -1043,10 +984,7 @@ impl Firmware {
         };
         let catalog_status = self.catalog.lock().await.status();
         let plans = self.all_plans().await;
-        let release_label = catalog_status
-            .ows_latest
-            .clone()
-            .unwrap_or_else(|| RELEASE_VERSION.to_string());
+        let release_label = catalog_status.ows_latest.clone().unwrap_or_else(|| RELEASE_VERSION.to_string());
 
         let mut out = serde_json::Map::new();
         for (mac, addr) in bridged {
@@ -1057,9 +995,7 @@ impl Firmware {
         }
         for (mac, path) in dongles {
             let firmware = match self.roaming.as_ref().map(|r| r.gateway_json(&mac)) {
-                Some(Some(g)) => {
-                    format!("OpenWyzeSense {}", g["version"].as_str().unwrap_or("")).trim().to_string()
-                }
+                Some(Some(g)) => format!("OpenWyzeSense {}", g["version"].as_str().unwrap_or("")).trim().to_string(),
                 Some(None) => "stock".to_string(),
                 None => "unknown".to_string(),
             };
@@ -1118,10 +1054,7 @@ impl Firmware {
                     })
                     .collect();
                 list.sort_by_key(|s| {
-                    (
-                        !s["heard_here"].as_bool().unwrap_or(false),
-                        s["mac"].as_str().unwrap_or("").to_string(),
-                    )
+                    (!s["heard_here"].as_bool().unwrap_or(false), s["mac"].as_str().unwrap_or("").to_string())
                 });
                 list
             };
@@ -1194,11 +1127,7 @@ impl Firmware {
                 }
                 (JobKind::Relay, _) => return Err("only a bridged relay updates over Wi-Fi".into()),
                 (_, "local") => engine.device_path.clone().ok_or("the dongle has no device path")?,
-                _ => {
-                    return Err(
-                        "only local USB dongles can be restored here".into(),
-                    )
-                }
+                _ => return Err("only local USB dongles can be restored here".into()),
             }
         };
         if self.has_active_sensor_ota_on(mac) {
@@ -1381,10 +1310,8 @@ impl Firmware {
     /// Drops the job in review (the backup stays).
     pub fn cancel(&self) -> Result<(), String> {
         let mut slot = self.job.lock().unwrap();
-        let job = slot
-            .as_mut()
-            .filter(|j| j.step == Step::Review)
-            .ok_or("no firmware job is waiting for confirmation")?;
+        let job =
+            slot.as_mut().filter(|j| j.step == Step::Review).ok_or("no firmware job is waiting for confirmation")?;
         job.step = Step::Cancelled;
         drop(slot);
         self.release.lock().unwrap().take();
@@ -1403,10 +1330,7 @@ impl Firmware {
     pub fn cancel_gateway_batch(&self) -> Result<GatewayBatch, String> {
         let updated = {
             let mut slot = self.gateway_batch.lock().unwrap();
-            let batch = slot
-                .as_mut()
-                .filter(|b| b.active)
-                .ok_or("no rolling gateway update batch is running")?;
+            let batch = slot.as_mut().filter(|b| b.active).ok_or("no rolling gateway update batch is running")?;
             batch.cancel_requested = true;
             for item in &mut batch.items {
                 if item.status == GatewayBatchStatus::Queued {
@@ -1476,10 +1400,7 @@ impl Firmware {
             };
             if let Some(ref want) = expected_hash {
                 if plan.plan_hash != *want {
-                    return Err(format!(
-                        "plan changed for {} before confirmation; refresh and review again",
-                        mac
-                    ));
+                    return Err(format!("plan changed for {} before confirmation; refresh and review again", mac));
                 }
             }
             if !plan.blockers.is_empty() {
@@ -1497,21 +1418,14 @@ impl Firmware {
             return Err("no valid gateways specified for rolling update".into());
         }
 
-        let batch = GatewayBatch {
-            id: self.alloc_id(),
-            active: true,
-            cancel_requested: false,
-            items: items.clone(),
-        };
+        let batch = GatewayBatch { id: self.alloc_id(), active: true, cancel_requested: false, items: items.clone() };
         *self.gateway_batch.lock().unwrap() = Some(batch.clone());
         let _ = self.broadcast_tx.send(());
 
         let me = Arc::clone(self);
         tokio::spawn(async move {
             for idx in 0..items.len() {
-                let cancelled = me
-                    .gateway_batch()
-                    .map_or(true, |b| b.cancel_requested);
+                let cancelled = me.gateway_batch().map_or(true, |b| b.cancel_requested);
                 if cancelled {
                     me.update_batch(|b| {
                         for it in &mut b.items[idx..] {
@@ -1533,16 +1447,9 @@ impl Firmware {
                 });
 
                 let started = match item.kind {
-                    GatewayBatchKind::Dongle => {
-                        me.start_install_confirmed(&item.mac, item.plan_hash.as_deref()).await
-                    }
+                    GatewayBatchKind::Dongle => me.start_install_confirmed(&item.mac, item.plan_hash.as_deref()).await,
                     GatewayBatchKind::Relay => {
-                        me.start_relay_update_confirmed(
-                            &item.mac,
-                            password.clone(),
-                            item.plan_hash.as_deref(),
-                        )
-                        .await
+                        me.start_relay_update_confirmed(&item.mac, password.clone(), item.plan_hash.as_deref()).await
                     }
                 };
 
@@ -1597,11 +1504,8 @@ impl Firmware {
                     let is_cancelled = final_job.step == Step::Cancelled;
                     me.update_batch(|b| {
                         if let Some(it) = b.items.get_mut(idx) {
-                            it.status = if is_cancelled {
-                                GatewayBatchStatus::Cancelled
-                            } else {
-                                GatewayBatchStatus::Failed
-                            };
+                            it.status =
+                                if is_cancelled { GatewayBatchStatus::Cancelled } else { GatewayBatchStatus::Failed };
                             it.message = final_job.message.clone();
                         }
                         for rest in &mut b.items[idx + 1..] {
@@ -1692,16 +1596,12 @@ impl Firmware {
 
     /// Writes the release (install) or the job's backup (restore), then checks the dongle came back.
     async fn write(&self, job: &Job, release: Option<Release>) -> Result<(), String> {
-        let dir = self
-            .backups_dir
-            .join(job.backup.as_deref().ok_or("the job has no backup")?);
+        let dir = self.backups_dir.join(job.backup.as_deref().ok_or("the job has no backup")?);
         let backup = Backup::load(&dir).map_err(|e| format!("backup {}: {}", dir.display(), e))?;
 
         let path = {
             let map = self.engines.lock().await;
-            map.get(&job.dongle)
-                .and_then(|e| e.device_path.clone())
-                .unwrap_or_else(|| job.device_path.clone())
+            map.get(&job.dongle).and_then(|e| e.device_path.clone()).unwrap_or_else(|| job.device_path.clone())
         };
         self.update(|j| j.device_path = path.clone());
         let reservation = self.local.reserve(&path, RESERVE_TIMEOUT).await?;
@@ -1743,10 +1643,7 @@ impl Firmware {
         .map_err(|e| e.to_string())?;
         drop(reservation);
         let (report, back, radio) = outcome.map_err(|e| {
-            format!(
-                "{} (the dongle may still be in update mode: try again, or unplug it and plug it back in)",
-                e
-            )
+            format!("{} (the dongle may still be in update mode: try again, or unplug it and plug it back in)", e)
         })?;
 
         if let Some(doc) = &report.nv_doc {
@@ -1815,7 +1712,8 @@ impl Firmware {
             tokio::time::sleep(Duration::from_secs(3)).await;
             while tokio::time::Instant::now() < deadline {
                 if engines.lock().await.contains_key(&mac) {
-                    if let Some(j) = job.lock().unwrap().as_mut().filter(|j| j.dongle == mac && j.step == Step::Replug) {
+                    if let Some(j) = job.lock().unwrap().as_mut().filter(|j| j.dongle == mac && j.step == Step::Replug)
+                    {
                         j.step = Step::Done;
                         j.message = None;
                     }
@@ -1849,15 +1747,9 @@ impl Firmware {
                 Ok((rel.version, mf.file, data))
             }
             ArtifactSource::LocalArtifact { id } => {
-                let art = cat
-                    .local_artifacts()
-                    .get(id)
-                    .ok_or_else(|| format!("local artifact {:?} not found", id))?
-                    .clone();
-                let mf = art
-                    .product_file()
-                    .ok_or_else(|| format!("local artifact {:?} has no file", id))?
-                    .clone();
+                let art =
+                    cat.local_artifacts().get(id).ok_or_else(|| format!("local artifact {:?} not found", id))?.clone();
+                let mf = art.product_file().ok_or_else(|| format!("local artifact {:?} has no file", id))?.clone();
                 let data = cat.fetch_asset(source, &mf).await?;
                 Ok((art.version, mf.file, data))
             }
@@ -1892,14 +1784,10 @@ impl Firmware {
                 Ok((rel.version, [a, b]))
             }
             ArtifactSource::LocalArtifact { id } => {
-                let art = cat
-                    .local_artifacts()
-                    .get(id)
-                    .ok_or_else(|| format!("local artifact {:?} not found", id))?
-                    .clone();
-                let (mf_a, mf_b) = art
-                    .sensor_slot_files()
-                    .ok_or_else(|| format!("local artifact {:?} lacks slot A/B images", id))?;
+                let art =
+                    cat.local_artifacts().get(id).ok_or_else(|| format!("local artifact {:?} not found", id))?.clone();
+                let (mf_a, mf_b) =
+                    art.sensor_slot_files().ok_or_else(|| format!("local artifact {:?} lacks slot A/B images", id))?;
                 let (mf_a, mf_b) = (mf_a.clone(), mf_b.clone());
                 let a = cat.fetch_asset(source, &mf_a).await?;
                 let b = cat.fetch_asset(source, &mf_b).await?;
@@ -1909,10 +1797,8 @@ impl Firmware {
     }
 
     async fn fetch_dongle_release(&self, plan: &UpgradePlan) -> Result<Release, String> {
-        let source = plan
-            .artifact_source
-            .as_ref()
-            .ok_or_else(|| format!("no {} release available in catalog", PRODUCT))?;
+        let source =
+            plan.artifact_source.as_ref().ok_or_else(|| format!("no {} release available in catalog", PRODUCT))?;
         let (version, file, image) = self.fetch_single_for_source(source, PRODUCT).await?;
         let (_, bi) = ows_host::image::check_product(&image, PRODUCT).map_err(|e| e.to_string())?;
         info!("OpenWyzeSense release {} ready: {} ({})", version, file, bi.version);
@@ -1952,13 +1838,7 @@ mod batch_tests {
         let (status_tx, _status_rx) = tokio::sync::mpsc::channel(8);
         let (broadcast_tx, _) = tokio::sync::broadcast::channel(8);
         let engines: EnginesMap = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
-        let local = LocalDongles::new(
-            engines.clone(),
-            sensor_manager,
-            event_tx,
-            status_tx,
-            broadcast_tx.clone(),
-        );
+        let local = LocalDongles::new(engines.clone(), sensor_manager, event_tx, status_tx, broadcast_tx.clone());
         Firmware::new(local, engines, None, broadcast_tx, dir, None)
     }
 
@@ -2000,11 +1880,7 @@ mod batch_tests {
 
     #[tokio::test]
     async fn gateway_batch_cancel_and_dismiss_lifecycle() {
-        let dir = std::env::temp_dir().join(format!(
-            "w2m_gw_batch_{}_{}",
-            std::process::id(),
-            unix_now()
-        ));
+        let dir = std::env::temp_dir().join(format!("w2m_gw_batch_{}_{}", std::process::id(), unix_now()));
         std::fs::create_dir_all(&dir).unwrap();
         let fw = test_firmware(&dir);
 

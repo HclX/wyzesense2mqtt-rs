@@ -1,14 +1,14 @@
-use rumqttc::v5::{AsyncClient, MqttOptions, Event};
-use rumqttc::v5::mqttbytes::{QoS, v5::Packet as MqttPacket};
-use tokio::sync::mpsc;
-use crate::protocol::telemetry::{DongleEvent, TelemetryData};
-use crate::protocol::sensor::SensorManager;
 use crate::config::app_config::KeypadConfig;
 use crate::engine::EnginesMap;
 use crate::gateway::keypad::KeypadController;
-use tracing::{info, error, debug, warn};
+use crate::protocol::sensor::SensorManager;
+use crate::protocol::telemetry::{DongleEvent, TelemetryData};
+use rumqttc::v5::mqttbytes::{QoS, v5::Packet as MqttPacket};
+use rumqttc::v5::{AsyncClient, Event, MqttOptions};
 use std::collections::{HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
+use tokio::sync::mpsc;
+use tracing::{debug, error, info, warn};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum GatewayCommand {
@@ -48,9 +48,7 @@ pub fn parse_control_command(topic_root: &str, topic: &str, payload: &str) -> Op
                 return Some(GatewayCommand::Chime { sensor_mac: mac.to_string() });
             }
         } else if let Some((mac, op)) = rest.split_once("/cmd/") {
-            if crate::protocol::sensor::is_valid_mac(mac)
-                && matches!(op, "ping" | "identify" | "reboot" | "req_info")
-            {
+            if crate::protocol::sensor::is_valid_mac(mac) && matches!(op, "ping" | "identify" | "reboot" | "req_info") {
                 info!("Received OWS sensor cmd '{}' for MAC: {}", op, mac);
                 return Some(GatewayCommand::SensorCmd {
                     sensor_mac: mac.to_string(),
@@ -74,20 +72,13 @@ pub async fn build_dongle_state_payload(
     let (version, scanning) = {
         let map = engines.lock().await;
         match map.get(dongle_mac) {
-            Some(e) => (
-                e.dongle_version().unwrap_or(dongle_version).to_string(),
-                e.is_scanning(),
-            ),
+            Some(e) => (e.dongle_version().unwrap_or(dongle_version).to_string(), e.is_scanning()),
             None => (dongle_version.to_string(), false),
         }
     };
     let sensor_count = {
         let manager = sensor_manager.lock().unwrap();
-        manager
-            .get_sensors()
-            .values()
-            .filter(|s| s.dongle_mac.as_deref() == Some(dongle_mac))
-            .count()
+        manager.get_sensors().values().filter(|s| s.dongle_mac.as_deref() == Some(dongle_mac)).count()
     };
     serde_json::json!({
         "version": version,
@@ -362,7 +353,9 @@ impl MqttGateway {
         // between overwrote their availability or state topics.
         let hass_birth_topic = "homeassistant/status".to_string();
         let keypad_loop = self.keypad.clone();
-        let keypad_topics: Vec<String> = self.keypad.as_ref()
+        let keypad_topics: Vec<String> = self
+            .keypad
+            .as_ref()
             .map(|k| vec![k.alarm_state_topic().to_string(), k.pin_result_topic(), k.pin_result_wildcard()])
             .unwrap_or_default();
 
@@ -420,7 +413,8 @@ impl MqttGateway {
                                         &engines,
                                         &sensor_manager_conn,
                                         &published_discovery_conn,
-                                    ).await;
+                                    )
+                                    .await;
                                 });
                             }
                             Event::Incoming(MqttPacket::Publish(publish)) => {
@@ -430,7 +424,9 @@ impl MqttGateway {
 
                                 if let Some(keypad) = keypad_loop.as_ref().filter(|k| topic == k.alarm_state_topic()) {
                                     keypad.on_alarm_state(&payload);
-                                } else if let Some(keypad) = keypad_loop.as_ref().filter(|k| k.is_pin_result_topic(&topic)) {
+                                } else if let Some(keypad) =
+                                    keypad_loop.as_ref().filter(|k| k.is_pin_result_topic(&topic))
+                                {
                                     keypad.on_pin_result(&topic, &payload);
                                 } else if is_ha_birth(&topic, &payload) {
                                     // HA MQTT integration birth: everything we published
@@ -452,7 +448,16 @@ impl MqttGateway {
                                                 let manager = sensor_manager_birth.lock().unwrap();
                                                 manager.get_sensors().get(&mac).map(|s| s.is_online).unwrap_or(false)
                                             };
-                                            announce_sensor(&client, &topic_root, &mac, is_online, &sensor_manager_birth, &published_discovery_birth, false).await;
+                                            announce_sensor(
+                                                &client,
+                                                &topic_root,
+                                                &mac,
+                                                is_online,
+                                                &sensor_manager_birth,
+                                                &published_discovery_birth,
+                                                false,
+                                            )
+                                            .await;
                                         }
                                     });
                                 } else if let Some(cmd) = parse_control_command(&topic_root, &topic, &payload) {
@@ -472,9 +477,22 @@ impl MqttGateway {
                                             for mac in macs {
                                                 let is_online = {
                                                     let manager = sensor_manager_reload.lock().unwrap();
-                                                    manager.get_sensors().get(&mac).map(|s| s.is_online).unwrap_or(false)
+                                                    manager
+                                                        .get_sensors()
+                                                        .get(&mac)
+                                                        .map(|s| s.is_online)
+                                                        .unwrap_or(false)
                                                 };
-                                                announce_sensor(&client, &topic_root, &mac, is_online, &sensor_manager_reload, &published_discovery_reload, true).await;
+                                                announce_sensor(
+                                                    &client,
+                                                    &topic_root,
+                                                    &mac,
+                                                    is_online,
+                                                    &sensor_manager_reload,
+                                                    &published_discovery_reload,
+                                                    true,
+                                                )
+                                                .await;
                                             }
                                         });
                                     }
@@ -502,7 +520,16 @@ impl MqttGateway {
             while let Some(status) = dongle_status_rx.recv().await {
                 if status.online {
                     let version = status.version.as_deref().unwrap_or("unknown");
-                    if let Err(e) = publish_dongle_discovery(&client_status, &topic_root_status, &status.mac, version, &engines_status, &sensor_manager_status).await {
+                    if let Err(e) = publish_dongle_discovery(
+                        &client_status,
+                        &topic_root_status,
+                        &status.mac,
+                        version,
+                        &engines_status,
+                        &sensor_manager_status,
+                    )
+                    .await
+                    {
                         error!("Failed to publish dongle discovery for {}: {}", status.mac, e);
                     }
                 } else {
@@ -524,7 +551,8 @@ impl MqttGateway {
         let engines_bcast = self.engines.clone();
         let sensor_manager_bcast = self.sensor_manager.clone();
         tokio::spawn(async move {
-            let mut last_published: std::collections::HashMap<String, serde_json::Value> = std::collections::HashMap::new();
+            let mut last_published: std::collections::HashMap<String, serde_json::Value> =
+                std::collections::HashMap::new();
             while broadcast_rx.recv().await.is_ok() {
                 let macs: Vec<(String, String)> = {
                     let map = engines_bcast.lock().await;
@@ -534,7 +562,11 @@ impl MqttGateway {
                     let state = build_dongle_state_payload(&mac, &ver, &engines_bcast, &sensor_manager_bcast).await;
                     if last_published.get(&mac) != Some(&state) {
                         let state_topic = format!("{}/dongle/{}/state", topic_root_bcast, mac);
-                        if client_bcast.publish(state_topic, QoS::AtLeastOnce, true, serde_json::to_vec(&state).unwrap()).await.is_ok() {
+                        if client_bcast
+                            .publish(state_topic, QoS::AtLeastOnce, true, serde_json::to_vec(&state).unwrap())
+                            .await
+                            .is_ok()
+                        {
                             last_published.insert(mac, state);
                         }
                     }
@@ -552,7 +584,8 @@ impl MqttGateway {
         tokio::spawn(async move {
             loop {
                 let update = outbox_publish.next().await;
-                publish_update(&client, &topic_root_publish, update, &sensor_manager_publish, &published_discovery).await;
+                publish_update(&client, &topic_root_publish, update, &sensor_manager_publish, &published_discovery)
+                    .await;
             }
         });
 
@@ -577,11 +610,8 @@ impl MqttGateway {
                 let (force_discovery, stale_topics, state) = {
                     let mut manager = sensor_manager_worker.lock().unwrap();
                     let prev = manager.get_sensors().get(&event.mac).map(|s| {
-                        let topics: Vec<String> = s
-                            .get_discovery_payloads(&topic_root)
-                            .into_iter()
-                            .map(|(t, _)| t)
-                            .collect();
+                        let topics: Vec<String> =
+                            s.get_discovery_payloads(&topic_root).into_iter().map(|(t, _)| t).collect();
                         (s.sensor_type, s.ows_info.is_some(), topics)
                     });
                     let mut needs_discovery = false;
@@ -598,10 +628,7 @@ impl MqttGateway {
                                         .into_iter()
                                         .map(|(t, _)| t)
                                         .collect();
-                                    stale_topics = old_topics
-                                        .into_iter()
-                                        .filter(|t| !new_topics.contains(t))
-                                        .collect();
+                                    stale_topics = old_topics.into_iter().filter(|t| !new_topics.contains(t)).collect();
                                 }
                             }
                         }
@@ -641,7 +668,14 @@ impl MqttGateway {
                     None
                 };
 
-                outbox.push(Update { mac: event.mac, online: is_online, state, force_discovery, stale_topics, cmd_result });
+                outbox.push(Update {
+                    mac: event.mac,
+                    online: is_online,
+                    state,
+                    force_discovery,
+                    stale_topics,
+                    cmd_result,
+                });
             } else {
                 info!("Gateway event channel closed. Stopping gateway.");
                 break;
@@ -675,7 +709,8 @@ async fn publish_update(
     }
     // Publish discovery (if not already published this connection, or forced on type change),
     // availability, and state.
-    publish_discovery(client, topic_root, &update.mac, sensor_manager, published_discovery, update.force_discovery).await;
+    publish_discovery(client, topic_root, &update.mac, sensor_manager, published_discovery, update.force_discovery)
+        .await;
     publish_state(client, topic_root, &update.mac, update.online, update.state).await;
 }
 
@@ -720,8 +755,7 @@ async fn publish_discovery(
         if !published.contains(mac) {
             let discovery_payloads = {
                 let manager = sensor_manager.lock().unwrap();
-                manager.get_sensors().get(mac)
-                    .map(|sensor| sensor.get_discovery_payloads(topic_root))
+                manager.get_sensors().get(mac).map(|sensor| sensor.get_discovery_payloads(topic_root))
             };
 
             // A sensor whose type isn't known yet (e.g. discovered only via NVRAM,
@@ -750,7 +784,13 @@ async fn publish_discovery(
 }
 
 /// Publishes a sensor's availability and state.
-async fn publish_state(client: &AsyncClient, topic_root: &str, mac: &str, is_online: bool, state: Option<serde_json::Value>) {
+async fn publish_state(
+    client: &AsyncClient,
+    topic_root: &str,
+    mac: &str,
+    is_online: bool,
+    state: Option<serde_json::Value>,
+) {
     if !crate::protocol::sensor::is_valid_mac(mac) {
         return;
     }
@@ -885,8 +925,7 @@ async fn publish_dongle_discovery(
         "entity_category": "diagnostic"
     });
     let config_topic = format!("homeassistant/binary_sensor/{}/status/config", device_id);
-    client.publish(config_topic, QoS::AtLeastOnce, true,
-        serde_json::to_vec(&status_config).unwrap()).await?;
+    client.publish(config_topic, QoS::AtLeastOnce, true, serde_json::to_vec(&status_config).unwrap()).await?;
 
     // 2. Sensor: firmware version (diagnostic)
     let version_config = serde_json::json!({
@@ -899,8 +938,7 @@ async fn publish_dongle_discovery(
         "entity_category": "diagnostic"
     });
     let config_topic = format!("homeassistant/sensor/{}/firmware/config", device_id);
-    client.publish(config_topic, QoS::AtLeastOnce, true,
-        serde_json::to_vec(&version_config).unwrap()).await?;
+    client.publish(config_topic, QoS::AtLeastOnce, true, serde_json::to_vec(&version_config).unwrap()).await?;
 
     // 3. Sensor: connected sensors count (diagnostic)
     let count_config = serde_json::json!({
@@ -913,8 +951,7 @@ async fn publish_dongle_discovery(
         "entity_category": "diagnostic"
     });
     let config_topic = format!("homeassistant/sensor/{}/sensor_count/config", device_id);
-    client.publish(config_topic, QoS::AtLeastOnce, true,
-        serde_json::to_vec(&count_config).unwrap()).await?;
+    client.publish(config_topic, QoS::AtLeastOnce, true, serde_json::to_vec(&count_config).unwrap()).await?;
 
     // 4. Switch: scan mode
     let scan_config = serde_json::json!({
@@ -931,8 +968,7 @@ async fn publish_dongle_discovery(
         "device": device,
     });
     let config_topic = format!("homeassistant/switch/{}/scan/config", device_id);
-    client.publish(config_topic, QoS::AtLeastOnce, true,
-        serde_json::to_vec(&scan_config).unwrap()).await?;
+    client.publish(config_topic, QoS::AtLeastOnce, true, serde_json::to_vec(&scan_config).unwrap()).await?;
 
     // 5. Publish initial status and state
     let status_topic = format!("{}/dongle/{}/status", topic_root, dongle_mac);
@@ -940,8 +976,7 @@ async fn publish_dongle_discovery(
 
     let state_topic = format!("{}/dongle/{}/state", topic_root, dongle_mac);
     let state = build_dongle_state_payload(dongle_mac, dongle_version, engines, sensor_manager).await;
-    client.publish(state_topic, QoS::AtLeastOnce, true,
-        serde_json::to_vec(&state).unwrap()).await?;
+    client.publish(state_topic, QoS::AtLeastOnce, true, serde_json::to_vec(&state).unwrap()).await?;
 
     Ok(())
 }
@@ -949,8 +984,8 @@ async fn publish_dongle_discovery(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::telemetry::{SensorType, TelemetryData};
     use crate::protocol::sensor::WyzeSensor;
+    use crate::protocol::telemetry::{SensorType, TelemetryData};
     use std::time::SystemTime;
 
     fn update(mac: &str, state: &str) -> Update {
@@ -1050,17 +1085,13 @@ mod tests {
 
     #[test]
     fn test_contact_discovery() {
-        let sensor = WyzeSensor::new(
-            "ABC12345".to_string(),
-            SensorType::ContactV1,
-            "Wyze Sense ABC12345".to_string(),
-        );
+        let sensor = WyzeSensor::new("ABC12345".to_string(), SensorType::ContactV1, "Wyze Sense ABC12345".to_string());
         let payloads = sensor.get_discovery_payloads("wyzesense");
         assert_eq!(payloads.len(), 5); // battery + battery_voltage + die_temperature + signal + state
-        
+
         let contact_topic = "homeassistant/binary_sensor/wyzesense_ABC12345/state/config";
         let contact_payload = payloads.iter().find(|(t, _)| t == contact_topic).unwrap().1.clone();
-        
+
         assert_eq!(contact_payload["device_class"], "opening");
         assert_eq!(contact_payload["unique_id"], "wyzesense_ABC12345_state");
         assert_eq!(contact_payload["state_topic"], "wyzesense/ABC12345");
@@ -1076,14 +1107,10 @@ mod tests {
 
     #[test]
     fn test_climate_discovery() {
-        let sensor = WyzeSensor::new(
-            "ABC12345".to_string(),
-            SensorType::ClimateV2,
-            "Wyze Sense ABC12345".to_string()
-        );
+        let sensor = WyzeSensor::new("ABC12345".to_string(), SensorType::ClimateV2, "Wyze Sense ABC12345".to_string());
         let payloads = sensor.get_discovery_payloads("wyzesense");
         assert_eq!(payloads.len(), 6); // battery + battery_voltage + die_temperature + signal + temp + humidity
-        
+
         let temp_topic = "homeassistant/sensor/wyzesense_ABC12345/temperature/config";
         let temp_payload = payloads.iter().find(|(t, _)| t == temp_topic).unwrap().1.clone();
         assert_eq!(temp_payload["device_class"], "temperature");
@@ -1101,11 +1128,7 @@ mod tests {
 
     #[test]
     fn test_leak_discovery() {
-        let sensor = WyzeSensor::new(
-            "ABC12345".to_string(),
-            SensorType::LeakV2,
-            "Wyze Sense ABC12345".to_string(),
-        );
+        let sensor = WyzeSensor::new("ABC12345".to_string(), SensorType::LeakV2, "Wyze Sense ABC12345".to_string());
         let payloads = sensor.get_discovery_payloads("wyzesense");
         assert_eq!(payloads.len(), 7); // battery + battery_voltage + die_temperature + signal + main moisture + probe available + probe moisture
 
@@ -1121,44 +1144,41 @@ mod tests {
         let probe_state_payload = payloads.iter().find(|(t, _)| t == probe_state_topic).unwrap().1.clone();
         assert_eq!(probe_state_payload["device_class"], "moisture");
         // Probe moisture entity uses availability_template to go unavailable when probe disconnected
-        assert_eq!(probe_state_payload["availability_template"],
-            "{{ 'online' if value_json.probe_available else 'offline' }}");
+        assert_eq!(
+            probe_state_payload["availability_template"],
+            "{{ 'online' if value_json.probe_available else 'offline' }}"
+        );
         assert_eq!(probe_state_payload["payload_available"], "online");
         assert_eq!(probe_state_payload["payload_not_available"], "offline");
     }
 
     #[test]
     fn test_keypad_discovery() {
-        let sensor = WyzeSensor::new(
-            "77C066C0".to_string(),
-            SensorType::Keypad,
-            "Wyze Sense 77C066C0".to_string(),
-        );
+        let sensor = WyzeSensor::new("77C066C0".to_string(), SensorType::Keypad, "Wyze Sense 77C066C0".to_string());
         let payloads = sensor.get_discovery_payloads("wyzesense");
         assert_eq!(payloads.len(), 5); // battery + battery_voltage + signal + motion + button event
 
-        let motion = payloads.iter().find(|(t, _)| t == "homeassistant/binary_sensor/wyzesense_77C066C0/state/config").unwrap();
+        let motion =
+            payloads.iter().find(|(t, _)| t == "homeassistant/binary_sensor/wyzesense_77C066C0/state/config").unwrap();
         assert_eq!(motion.1["device_class"], "motion");
 
-        let button = payloads.iter().find(|(t, _)| t == "homeassistant/event/wyzesense_77C066C0/button/config").unwrap();
+        let button =
+            payloads.iter().find(|(t, _)| t == "homeassistant/event/wyzesense_77C066C0/button/config").unwrap();
         assert_eq!(button.1["state_topic"], "wyzesense/77C066C0/keypad/event");
         assert_eq!(button.1["event_types"], serde_json::json!(["disarm", "arm_home", "arm_away", "panic"]));
 
         // The keypad has no die temperature byte: no entity advertised for it
         assert!(payloads.iter().all(|(t, _)| !t.contains("die_temperature")));
 
-        let battery = payloads.iter().find(|(t, _)| t == "homeassistant/sensor/wyzesense_77C066C0/battery/config").unwrap();
+        let battery =
+            payloads.iter().find(|(t, _)| t == "homeassistant/sensor/wyzesense_77C066C0/battery/config").unwrap();
         assert_eq!(battery.1["device_class"], "battery");
     }
 
     #[test]
     fn test_keypad_state_payload() {
         use crate::protocol::keypad::{KeypadEvent, KeypadPin};
-        let mut sensor = WyzeSensor::new(
-            "77C066C0".to_string(),
-            SensorType::Keypad,
-            "Wyze Sense 77C066C0".to_string(),
-        );
+        let mut sensor = WyzeSensor::new("77C066C0".to_string(), SensorType::Keypad, "Wyze Sense 77C066C0".to_string());
         let event = |event| DongleEvent {
             mac: "77C066C0".to_string(),
             timestamp: SystemTime::now(),
@@ -1185,24 +1205,17 @@ mod tests {
 
     #[test]
     fn test_contact_state_payload() {
-        let mut sensor = WyzeSensor::new(
-            "ABC12345".to_string(),
-            SensorType::ContactV1,
-            "Wyze Sense ABC12345".to_string(),
-        );
+        let mut sensor =
+            WyzeSensor::new("ABC12345".to_string(), SensorType::ContactV1, "Wyze Sense ABC12345".to_string());
         let event = DongleEvent {
             mac: "ABC12345".to_string(),
             timestamp: SystemTime::now(),
             sensor_type: SensorType::ContactV1,
             event_type: 0xA1,
-            data: TelemetryData::Alarm {
-                battery: 90,
-                rssi: -60,
-                state: 1,
-                die_temperature_c: 22,
-                event_sequence: 0,
-            },
-        dongle_mac: None, overheard_short: None, };
+            data: TelemetryData::Alarm { battery: 90, rssi: -60, state: 1, die_temperature_c: 22, event_sequence: 0 },
+            dongle_mac: None,
+            overheard_short: None,
+        };
         sensor.update_from_event(&event).unwrap();
         let payload = sensor.get_state_payload();
         assert_eq!(payload["state"], "open");
@@ -1213,24 +1226,16 @@ mod tests {
 
     #[test]
     fn test_leak_state_payload() {
-        let mut sensor = WyzeSensor::new(
-            "ABC12345".to_string(),
-            SensorType::LeakV2,
-            "Wyze Sense ABC12345".to_string(),
-        );
+        let mut sensor = WyzeSensor::new("ABC12345".to_string(), SensorType::LeakV2, "Wyze Sense ABC12345".to_string());
         let event = DongleEvent {
             mac: "ABC12345".to_string(),
             timestamp: SystemTime::now(),
             sensor_type: SensorType::LeakV2,
             event_type: 0xEA,
-            data: TelemetryData::Leak {
-                battery: 85,
-                rssi: -55,
-                state: 1,
-                probe_state: 1,
-                probe_available: true,
-            },
-        dongle_mac: None, overheard_short: None, };
+            data: TelemetryData::Leak { battery: 85, rssi: -55, state: 1, probe_state: 1, probe_available: true },
+            dongle_mac: None,
+            overheard_short: None,
+        };
         sensor.update_from_event(&event).unwrap();
         let payload = sensor.get_state_payload();
         assert_eq!(payload["state"], "wet");
@@ -1240,24 +1245,16 @@ mod tests {
 
     #[test]
     fn test_leak_state_payload_no_probe() {
-        let mut sensor = WyzeSensor::new(
-            "ABC12345".to_string(),
-            SensorType::LeakV2,
-            "Wyze Sense ABC12345".to_string(),
-        );
+        let mut sensor = WyzeSensor::new("ABC12345".to_string(), SensorType::LeakV2, "Wyze Sense ABC12345".to_string());
         let event = DongleEvent {
             mac: "ABC12345".to_string(),
             timestamp: SystemTime::now(),
             sensor_type: SensorType::LeakV2,
             event_type: 0xEA,
-            data: TelemetryData::Leak {
-                battery: 85,
-                rssi: -55,
-                state: 0,
-                probe_state: 0,
-                probe_available: false,
-            },
-        dongle_mac: None, overheard_short: None, };
+            data: TelemetryData::Leak { battery: 85, rssi: -55, state: 0, probe_state: 0, probe_available: false },
+            dongle_mac: None,
+            overheard_short: None,
+        };
         sensor.update_from_event(&event).unwrap();
         let payload = sensor.get_state_payload();
         assert_eq!(payload["state"], "dry");
@@ -1279,7 +1276,7 @@ mod tests {
     #[tokio::test]
     async fn mqtt_chime_button_topic_triggers_play_chime() {
         use crate::engine::Engine;
-        use crate::protocol::packet::{commands, Packet, PacketPayload};
+        use crate::protocol::packet::{Packet, PacketPayload, commands};
         use crate::transport::virtual_dongle::VirtualDongle;
 
         let cmd = parse_control_command("wyzesense2mqtt", "wyzesense2mqtt/CHIME001/chime", "PRESS")
@@ -1371,11 +1368,7 @@ mod tests {
         let _ = std::fs::create_dir_all(&tmp);
         let sensors_path = tmp.join("sensors.yaml");
         let state_path = tmp.join("state.yaml");
-        std::fs::write(
-            &sensors_path,
-            "sensors:\n  SENSOR01:\n    name: Old Name\n    timeout_sec: 120\n",
-        )
-        .unwrap();
+        std::fs::write(&sensors_path, "sensors:\n  SENSOR01:\n    name: Old Name\n    timeout_sec: 120\n").unwrap();
 
         let sensor_manager = Arc::new(Mutex::new(SensorManager::new(
             sensors_path.to_str().unwrap().to_string(),
@@ -1409,20 +1402,10 @@ mod tests {
         assert!(!e2.is_scanning(), "DONGLE02 must not enter scan mode while DONGLE01 is scanning");
 
         // 3. Reload re-reads sensors.yaml and updates friendly_name + timeout_sec
-        std::fs::write(
-            &sensors_path,
-            "sensors:\n  SENSOR01:\n    name: Updated Front Door\n    timeout_sec: 300\n",
-        )
-        .unwrap();
+        std::fs::write(&sensors_path, "sensors:\n  SENSOR01:\n    name: Updated Front Door\n    timeout_sec: 300\n")
+            .unwrap();
         while broadcast_rx.try_recv().is_ok() {}
-        handle_gateway_command(
-            GatewayCommand::Reload,
-            &engines,
-            &sensor_manager,
-            &None,
-            &broadcast_tx,
-        )
-        .await;
+        handle_gateway_command(GatewayCommand::Reload, &engines, &sensor_manager, &None, &broadcast_tx).await;
         {
             let mgr = sensor_manager.lock().unwrap();
             let s = mgr.get_sensors().get("SENSOR01").unwrap();
@@ -1462,10 +1445,7 @@ mod tests {
 
         let mut sensor = WyzeSensor::new("777B42DF".into(), SensorType::ContactV1, "Front Door".into());
         assert!(
-            !sensor
-                .get_discovery_payloads("wyzesense")
-                .iter()
-                .any(|(t, _)| t.ends_with("/identify/config")),
+            !sensor.get_discovery_payloads("wyzesense").iter().any(|(t, _)| t.ends_with("/identify/config")),
             "Stock sensor without ows_info must not publish Identify button"
         );
 

@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use ows_host::manifest::{sha256_hex, Manifest, ManifestFile};
+use ows_host::manifest::{Manifest, ManifestFile, sha256_hex};
 use serde::{Deserialize, Serialize};
 use tracing::{debug, info, warn};
 
@@ -90,14 +90,8 @@ impl ReleaseEntry {
     }
 
     pub fn sensor_slot_files(&self, product: &str) -> Option<(&ManifestFile, &ManifestFile)> {
-        let a = self
-            .files
-            .iter()
-            .find(|f| f.product.as_deref() == Some(product) && f.file.contains("-slot-a"))?;
-        let b = self
-            .files
-            .iter()
-            .find(|f| f.product.as_deref() == Some(product) && f.file.contains("-slot-b"))?;
+        let a = self.files.iter().find(|f| f.product.as_deref() == Some(product) && f.file.contains("-slot-a"))?;
+        let b = self.files.iter().find(|f| f.product.as_deref() == Some(product) && f.file.contains("-slot-b"))?;
         Some((a, b))
     }
 }
@@ -233,11 +227,7 @@ fn unix_now() -> u64 {
 }
 
 pub fn repo_for_product(product: &str) -> &'static str {
-    if product.starts_with("relay-") {
-        REPO_RELAY
-    } else {
-        REPO_OWS
-    }
+    if product.starts_with("relay-") { REPO_RELAY } else { REPO_OWS }
 }
 
 impl CatalogStore {
@@ -448,12 +438,11 @@ impl CatalogStore {
             (ver_str, ver_u32, None, vec![mf])
         } else if product.starts_with("relay-") {
             let (name, bytes) = &uploaded_files[0];
-            let built_as = super::relay::relay_image_version(bytes)
-                .ok_or_else(|| "not a valid OpenWyzeSense relay image (missing OWS-RELAY-VERSION marker)".to_string())?;
-            let ver_str = version_override
-                .filter(|s| !s.trim().is_empty())
-                .map(|s| s.trim().to_string())
-                .unwrap_or(built_as);
+            let built_as = super::relay::relay_image_version(bytes).ok_or_else(|| {
+                "not a valid OpenWyzeSense relay image (missing OWS-RELAY-VERSION marker)".to_string()
+            })?;
+            let ver_str =
+                version_override.filter(|s| !s.trim().is_empty()).map(|s| s.trim().to_string()).unwrap_or(built_as);
             let ver_u32 = OwsVersion::parse(&ver_str).map(|v| v.0);
             let dir = self.local_dir.join(&clean_id);
             std::fs::create_dir_all(&dir).map_err(|e| format!("create {}: {}", dir.display(), e))?;
@@ -585,11 +574,7 @@ impl CatalogStore {
     }
 
     /// Reads a cached/local file or downloads & verifies it against `mf`.
-    pub async fn fetch_asset(
-        &self,
-        source: &ArtifactSource,
-        mf: &ManifestFile,
-    ) -> Result<Vec<u8>, String> {
+    pub async fn fetch_asset(&self, source: &ArtifactSource, mf: &ManifestFile) -> Result<Vec<u8>, String> {
         match source {
             ArtifactSource::LocalArtifact { id } => {
                 let path = self.local_dir.join(id).join(&mf.file);
@@ -644,8 +629,10 @@ impl CatalogStore {
             match fetch_single_manifest(&manifest_url, &url).await {
                 Ok(rel) => {
                     let mut cat = Catalog { format: CATALOG_FORMAT.into(), schema: 1, ..Default::default() };
-                    let has_relay = rel.files.iter().any(|f| f.product.as_deref().is_some_and(|p| p.starts_with("relay-")));
-                    let has_ows = rel.files.iter().any(|f| f.product.as_deref().is_some_and(|p| !p.starts_with("relay-")));
+                    let has_relay =
+                        rel.files.iter().any(|f| f.product.as_deref().is_some_and(|p| p.starts_with("relay-")));
+                    let has_ows =
+                        rel.files.iter().any(|f| f.product.as_deref().is_some_and(|p| !p.starts_with("relay-")));
                     if has_ows {
                         cat.releases.insert(REPO_OWS.into(), vec![rel.clone()]);
                     }
@@ -690,7 +677,10 @@ impl CatalogStore {
                     return Ok(self.status());
                 }
                 Err(e) => {
-                    warn!("Primary OTA catalog fetch failed ({}): {}; falling back to latest release manifests", url, e);
+                    warn!(
+                        "Primary OTA catalog fetch failed ({}): {}; falling back to latest release manifests",
+                        url, e
+                    );
                 }
             }
         }
@@ -698,10 +688,9 @@ impl CatalogStore {
         // 3. Fallback: fetch each repo's `/releases/latest/download/manifest.json` directly (zero API rate limit)
         let mut releases: BTreeMap<String, Vec<ReleaseEntry>> = BTreeMap::new();
         let mut errs = Vec::new();
-        for (repo, manifest_url) in [
-            (REPO_OWS, self.config.ows_manifest_url.as_str()),
-            (REPO_RELAY, self.config.relay_manifest_url.as_str()),
-        ] {
+        for (repo, manifest_url) in
+            [(REPO_OWS, self.config.ows_manifest_url.as_str()), (REPO_RELAY, self.config.relay_manifest_url.as_str())]
+        {
             match fetch_latest_manifest_redirect(manifest_url).await {
                 Ok(rel) => {
                     info!("Fetched latest {} release manifest: {}", repo, rel.version);
@@ -759,11 +748,7 @@ async fn fetch_catalog_url(url: &str, etag: Option<&str>) -> Result<FetchOutcome
     if !resp.status().is_success() {
         return Err(format!("{}: HTTP {}", url, resp.status()));
     }
-    let new_etag = resp
-        .headers()
-        .get("etag")
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string);
+    let new_etag = resp.headers().get("etag").and_then(|v| v.to_str().ok()).map(str::to_string);
     let text = resp.text().await.map_err(|e| format!("{}: {}", url, e))?;
     let cat: Catalog = serde_json::from_str(&text).map_err(|e| format!("parsing catalog {}: {}", url, e))?;
     if !cat.format.is_empty() && cat.format != CATALOG_FORMAT {
@@ -783,10 +768,7 @@ async fn fetch_latest_manifest_redirect(manifest_url: &str) -> Result<ReleaseEnt
         return Err(format!("HTTP {}", resp.status()));
     }
     let final_url = resp.url().as_str().to_string();
-    let base_url = final_url
-        .rsplit_once('/')
-        .map(|(b, _)| b.to_string())
-        .unwrap_or_else(|| final_url.clone());
+    let base_url = final_url.rsplit_once('/').map(|(b, _)| b.to_string()).unwrap_or_else(|| final_url.clone());
     let text = resp.text().await.map_err(|e| e.to_string())?;
     let manifest = Manifest::from_json(&text).map_err(|e| e.to_string())?;
     let version_u32 = OwsVersion::parse(&manifest.version).map(|v| v.0);
@@ -844,10 +826,8 @@ pub(crate) async fn download_bytes(url: &str) -> Result<Vec<u8>, String> {
 pub fn load_local_source_catalog(dir: &Path) -> Result<Catalog, String> {
     let catalog_path = dir.join("ota-catalog.json");
     if catalog_path.is_file() {
-        let text = std::fs::read_to_string(&catalog_path)
-            .map_err(|e| format!("{}: {}", catalog_path.display(), e))?;
-        let mut cat: Catalog =
-            serde_json::from_str(&text).map_err(|e| format!("{}: {}", catalog_path.display(), e))?;
+        let text = std::fs::read_to_string(&catalog_path).map_err(|e| format!("{}: {}", catalog_path.display(), e))?;
+        let mut cat: Catalog = serde_json::from_str(&text).map_err(|e| format!("{}: {}", catalog_path.display(), e))?;
         // Resolve relative base_urls against `dir`
         for rels in cat.releases.values_mut() {
             for rel in rels.iter_mut() {
@@ -863,8 +843,7 @@ pub fn load_local_source_catalog(dir: &Path) -> Result<Catalog, String> {
     }
 
     let manifest_path = dir.join("manifest.json");
-    let text = std::fs::read_to_string(&manifest_path)
-        .map_err(|e| format!("{}: {}", manifest_path.display(), e))?;
+    let text = std::fs::read_to_string(&manifest_path).map_err(|e| format!("{}: {}", manifest_path.display(), e))?;
     let manifest = Manifest::from_json(&text).map_err(|e| e.to_string())?;
     let base = dir.to_string_lossy().to_string();
     let version_u32 = OwsVersion::parse(&manifest.version).map(|v| v.0);
@@ -897,9 +876,7 @@ fn sanitize_id(id: &str) -> Result<String, String> {
     if trimmed.is_empty() || trimmed.len() > 64 {
         return Err("artifact id must be 1..64 characters".into());
     }
-    if !trimmed
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'+'))
+    if !trimmed.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'+'))
         || trimmed.starts_with('.')
     {
         return Err("artifact id may only contain letters, digits, '-', '_', '.', '+'".into());
@@ -908,10 +885,8 @@ fn sanitize_id(id: &str) -> Result<String, String> {
 }
 
 fn sanitize_filename(name: &str) -> Result<String, String> {
-    let base = Path::new(name)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .ok_or_else(|| format!("invalid filename {:?}", name))?;
+    let base =
+        Path::new(name).file_name().and_then(|s| s.to_str()).ok_or_else(|| format!("invalid filename {:?}", name))?;
     if base.is_empty() || base.starts_with('.') {
         return Err(format!("invalid filename {:?}", name));
     }
@@ -1017,42 +992,43 @@ mod tests {
 
     #[tokio::test]
     async fn etag_sync_handles_200_and_304() {
+        use axum::Router;
         use axum::extract::State;
         use axum::http::{HeaderMap, StatusCode};
         use axum::routing::get;
-        use axum::Router;
         use std::sync::{Arc, Mutex};
 
         let hits = Arc::new(Mutex::new(0usize));
         let hits_c = Arc::clone(&hits);
-        let app = Router::new().route(
-            "/ota-catalog.json",
-            get(move |State(h): State<Arc<Mutex<usize>>>, headers: HeaderMap| async move {
-                *h.lock().unwrap() += 1;
-                if headers.get("if-none-match").and_then(|v| v.to_str().ok()) == Some("\"v1\"") {
-                    return (StatusCode::NOT_MODIFIED, HeaderMap::new(), String::new());
-                }
-                let mut out_headers = HeaderMap::new();
-                out_headers.insert("etag", "\"v1\"".parse().unwrap());
-                let body = serde_json::json!({
-                    "format": CATALOG_FORMAT,
-                    "schema": 1,
-                    "generated_at": "2026-12-01T00:00:00Z",
-                    "releases": {
-                        "openwyzesense": [{
-                            "version": "v0.2.8",
-                            "channel": "stable",
-                            "base_url": "http://example.invalid/v0.2.8",
-                            "files": []
-                        }]
-                    },
-                    "rules": []
-                })
-                .to_string();
-                (StatusCode::OK, out_headers, body)
-            }),
-        )
-        .with_state(hits_c);
+        let app = Router::new()
+            .route(
+                "/ota-catalog.json",
+                get(move |State(h): State<Arc<Mutex<usize>>>, headers: HeaderMap| async move {
+                    *h.lock().unwrap() += 1;
+                    if headers.get("if-none-match").and_then(|v| v.to_str().ok()) == Some("\"v1\"") {
+                        return (StatusCode::NOT_MODIFIED, HeaderMap::new(), String::new());
+                    }
+                    let mut out_headers = HeaderMap::new();
+                    out_headers.insert("etag", "\"v1\"".parse().unwrap());
+                    let body = serde_json::json!({
+                        "format": CATALOG_FORMAT,
+                        "schema": 1,
+                        "generated_at": "2026-12-01T00:00:00Z",
+                        "releases": {
+                            "openwyzesense": [{
+                                "version": "v0.2.8",
+                                "channel": "stable",
+                                "base_url": "http://example.invalid/v0.2.8",
+                                "files": []
+                            }]
+                        },
+                        "rules": []
+                    })
+                    .to_string();
+                    (StatusCode::OK, out_headers, body)
+                }),
+            )
+            .with_state(hits_c);
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1063,10 +1039,7 @@ mod tests {
         let mut store = CatalogStore::new(
             dir.join("cache"),
             dir.join("local"),
-            CatalogConfig {
-                catalog_url: Some(format!("http://{}/ota-catalog.json", addr)),
-                ..Default::default()
-            },
+            CatalogConfig { catalog_url: Some(format!("http://{}/ota-catalog.json", addr)), ..Default::default() },
         );
         let st1 = store.sync().await.unwrap();
         assert_eq!(st1.ows_latest.as_deref(), Some("v0.2.8"));
@@ -1130,10 +1103,7 @@ mod tests {
         let mut store = CatalogStore::new(
             dir.join("cache"),
             dir.join("local"),
-            CatalogConfig {
-                legacy_source: Some(rel_dir.to_string_lossy().into_owned()),
-                ..Default::default()
-            },
+            CatalogConfig { legacy_source: Some(rel_dir.to_string_lossy().into_owned()), ..Default::default() },
         );
         let (loc_a, loc_b) = (mk_slot(0, brd, 11), mk_slot(1, brd, 11));
         store
@@ -1142,10 +1112,7 @@ mod tests {
                 "sensor-contact-v1",
                 Some("v0.2.11"),
                 None,
-                vec![
-                    ("slot-a.img".into(), loc_a.clone()),
-                    ("slot-b.img".into(), loc_b.clone()),
-                ],
+                vec![("slot-a.img".into(), loc_a.clone()), ("slot-b.img".into(), loc_b.clone())],
             )
             .unwrap();
 

@@ -4,9 +4,9 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
 
-use wyzesense2mqtt_rs::config::sensors::SensorsConfig;
-use wyzesense2mqtt_rs::config::state::{SystemState, PersistedSensorState};
 use wyzesense2mqtt_rs::config::monitor::AvailabilityMonitor;
+use wyzesense2mqtt_rs::config::sensors::SensorsConfig;
+use wyzesense2mqtt_rs::config::state::{PersistedSensorState, SystemState};
 use wyzesense2mqtt_rs::protocol::sensor::SensorManager;
 
 fn get_temp_file(name: &str) -> PathBuf {
@@ -35,7 +35,7 @@ sensors:
     let config = config_res.unwrap();
 
     assert_eq!(config.sensors.len(), 2);
-    
+
     let front_door = config.sensors.get("777A1234").unwrap();
     assert_eq!(front_door.name, "Front Door");
     assert_eq!(front_door.r#type, Some("contact".to_string()));
@@ -116,10 +116,7 @@ sensors:
     fs::write(&config_path, config_yaml).unwrap();
 
     // 3. Write a warm state file with last seen = now
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_secs();
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
 
     let state_yaml = format!(
         r#"

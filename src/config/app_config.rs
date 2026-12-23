@@ -4,14 +4,30 @@ use std::io::Read;
 use std::path::Path;
 
 // --- Default Serde helper functions ---
-fn default_dongle() -> String { "auto".to_string() }
-fn default_true() -> bool { true }
-fn default_false() -> bool { false }
-fn default_web_port() -> u16 { 8080 }
-fn default_mqtt_port() -> u16 { 1883 }
-fn default_self_topic() -> String { "wyzesense2mqtt".to_string() }
-fn default_hass_topic() -> String { "homeassistant".to_string() }
-fn default_log_level() -> String { "info".to_string() }
+fn default_dongle() -> String {
+    "auto".to_string()
+}
+fn default_true() -> bool {
+    true
+}
+fn default_false() -> bool {
+    false
+}
+fn default_web_port() -> u16 {
+    8080
+}
+fn default_mqtt_port() -> u16 {
+    1883
+}
+fn default_self_topic() -> String {
+    "wyzesense2mqtt".to_string()
+}
+fn default_hass_topic() -> String {
+    "homeassistant".to_string()
+}
+fn default_log_level() -> String {
+    "info".to_string()
+}
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct UsbConfig {
@@ -35,10 +51,7 @@ pub struct WebConfig {
 
 impl Default for WebConfig {
     fn default() -> Self {
-        Self {
-            enabled: default_true(),
-            port: default_web_port(),
-        }
+        Self { enabled: default_true(), port: default_web_port() }
     }
 }
 
@@ -71,7 +84,9 @@ impl Default for MqttConfig {
     }
 }
 
-fn default_max_log_files() -> usize { 7 }
+fn default_max_log_files() -> usize {
+    7
+}
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct LoggingConfig {
@@ -91,12 +106,7 @@ pub struct LoggingConfig {
 
 impl Default for LoggingConfig {
     fn default() -> Self {
-        Self {
-            level: default_log_level(),
-            log_file: None,
-            max_log_files: default_max_log_files(),
-            no_ansi: false,
-        }
+        Self { level: default_log_level(), log_file: None, max_log_files: default_max_log_files(), no_ansi: false }
     }
 }
 
@@ -114,12 +124,24 @@ impl Default for BridgeConfig {
     }
 }
 
-fn default_hysteresis_db() -> f32 { 10.0 }
-fn default_offline_gateway_forget_days() -> u64 { 7 }
-fn default_ota_channel() -> String { "stable".to_string() }
-fn default_ota_check_hours() -> u64 { 6 }
-fn default_ota_pending_hours() -> u64 { 48 }
-fn default_ota_overrides_file() -> String { "config/ota_overrides.yaml".to_string() }
+fn default_hysteresis_db() -> f32 {
+    10.0
+}
+fn default_offline_gateway_forget_days() -> u64 {
+    7
+}
+fn default_ota_channel() -> String {
+    "stable".to_string()
+}
+fn default_ota_check_hours() -> u64 {
+    6
+}
+fn default_ota_pending_hours() -> u64 {
+    48
+}
+fn default_ota_overrides_file() -> String {
+    "config/ota_overrides.yaml".to_string()
+}
 
 /// Automated OTA distribution, caching, and policy settings.
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -284,7 +306,9 @@ impl OwsSettings {
     }
 }
 
-fn default_keypad_timeout_ms() -> u64 { 2000 }
+fn default_keypad_timeout_ms() -> u64 {
+    2000
+}
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct KeypadConfig {
@@ -303,11 +327,7 @@ pub struct KeypadConfig {
 
 impl Default for KeypadConfig {
     fn default() -> Self {
-        Self {
-            enabled: default_true(),
-            alarm_state_topic: None,
-            response_timeout_ms: default_keypad_timeout_ms(),
-        }
+        Self { enabled: default_true(), alarm_state_topic: None, response_timeout_ms: default_keypad_timeout_ms() }
     }
 }
 
@@ -367,35 +387,90 @@ impl AppConfig {
         // e.g. a docker-compose file forwarding `MQTT_HOST: "${MQTT_HOST:-}"`
         // doesn't clobber a value the user set directly in config.yaml just
         // because they never bothered to also set it on the host.
-        if let Some(val) = std::env::var("USB_DONGLE").ok().filter(|v| !v.is_empty()) { config.usb.dongle = val; }
-        if let Ok(val) = std::env::var("WEB_ENABLED") { config.web.enabled = val.parse().unwrap_or(config.web.enabled); }
-        if let Ok(val) = std::env::var("WEB_PORT") { config.web.port = val.parse().unwrap_or(config.web.port); }
-        if let Ok(val) = std::env::var("MQTT_ENABLED") { config.mqtt.enabled = val.parse().unwrap_or(config.mqtt.enabled); }
-        if let Some(val) = std::env::var("MQTT_HOST").ok().filter(|v| !v.is_empty()) { config.mqtt.host = Some(val); }
-        if let Ok(val) = std::env::var("MQTT_PORT") { config.mqtt.port = val.parse().unwrap_or(config.mqtt.port); }
-        if let Some(val) = std::env::var("MQTT_USERNAME").ok().filter(|v| !v.is_empty()) { config.mqtt.username = Some(val); }
-        if let Some(val) = std::env::var("MQTT_PASSWORD").ok().filter(|v| !v.is_empty()) { config.mqtt.password = Some(val); }
-        if let Some(val) = std::env::var("SELF_TOPIC_ROOT").ok().filter(|v| !v.is_empty()) { config.mqtt.self_topic_root = val; }
-        if let Some(val) = std::env::var("HASS_TOPIC_ROOT").ok().filter(|v| !v.is_empty()) { config.mqtt.hass_topic_root = val; }
-        if let Some(val) = std::env::var("LOG_LEVEL").ok().filter(|v| !v.is_empty()) { config.logging.level = val; }
-        if let Ok(val) = std::env::var("LOG_NO_ANSI") { config.logging.no_ansi = val.parse().unwrap_or(config.logging.no_ansi); }
-        if let Ok(val) = std::env::var("BRIDGE_ENABLED") { config.bridge.enabled = val.parse().unwrap_or(config.bridge.enabled); }
-        let ows = &mut config.openwyzesense.defaults;
-        for (var, field) in [("OWS_DEDUP", &mut ows.dedup), ("OWS_FIX_ZERO_MAC", &mut ows.fix_zero_mac),
-                             ("OWS_ANNOUNCE", &mut ows.announce), ("OWS_ROAM", &mut ows.roam)] {
-            if let Some(val) = std::env::var(var).ok().and_then(|v| v.parse().ok()) { *field = Some(val); }
+        if let Some(val) = std::env::var("USB_DONGLE").ok().filter(|v| !v.is_empty()) {
+            config.usb.dongle = val;
         }
-        if let Some(val) = std::env::var("OWS_FIRMWARE_SOURCE").ok().filter(|v| !v.is_empty()) { config.openwyzesense.firmware_source = Some(val); }
-        if let Some(val) = std::env::var("OWS_NETWORK_KEY").ok().filter(|v| !v.is_empty()) { config.openwyzesense.network_key = Some(val); }
-        if let Ok(val) = std::env::var("OWS_OTA_ENABLED") { config.openwyzesense.ota.enabled = val.parse().unwrap_or(config.openwyzesense.ota.enabled); }
-        if let Some(val) = std::env::var("OWS_OTA_CHANNEL").ok().filter(|v| !v.is_empty()) { config.openwyzesense.ota.channel = val; }
-        if let Ok(val) = std::env::var("OWS_OTA_CATALOG_URL") { config.openwyzesense.ota.catalog_url = Some(val); }
-        if let Ok(val) = std::env::var("OWS_OTA_AUTO_DOWNLOAD") { config.openwyzesense.ota.auto_download = val.parse().unwrap_or(config.openwyzesense.ota.auto_download); }
-        if let Ok(val) = std::env::var("OWS_OTA_CHECK_INTERVAL_HOURS") { config.openwyzesense.ota.check_interval_hours = val.parse().unwrap_or(config.openwyzesense.ota.check_interval_hours); }
-        if let Some(val) = std::env::var("OWS_OTA_OVERRIDES_FILE").ok().filter(|v| !v.is_empty()) { config.openwyzesense.ota.overrides_file = val; }
-        if let Some(val) = std::env::var("BRIDGE_AUTH_TOKEN").ok().filter(|v| !v.is_empty()) { config.bridge.auth_token = Some(val); }
-        if let Ok(val) = std::env::var("KEYPAD_ENABLED") { config.keypad.enabled = val.parse().unwrap_or(config.keypad.enabled); }
-        if let Some(val) = std::env::var("KEYPAD_ALARM_STATE_TOPIC").ok().filter(|v| !v.is_empty()) { config.keypad.alarm_state_topic = Some(val); }
+        if let Ok(val) = std::env::var("WEB_ENABLED") {
+            config.web.enabled = val.parse().unwrap_or(config.web.enabled);
+        }
+        if let Ok(val) = std::env::var("WEB_PORT") {
+            config.web.port = val.parse().unwrap_or(config.web.port);
+        }
+        if let Ok(val) = std::env::var("MQTT_ENABLED") {
+            config.mqtt.enabled = val.parse().unwrap_or(config.mqtt.enabled);
+        }
+        if let Some(val) = std::env::var("MQTT_HOST").ok().filter(|v| !v.is_empty()) {
+            config.mqtt.host = Some(val);
+        }
+        if let Ok(val) = std::env::var("MQTT_PORT") {
+            config.mqtt.port = val.parse().unwrap_or(config.mqtt.port);
+        }
+        if let Some(val) = std::env::var("MQTT_USERNAME").ok().filter(|v| !v.is_empty()) {
+            config.mqtt.username = Some(val);
+        }
+        if let Some(val) = std::env::var("MQTT_PASSWORD").ok().filter(|v| !v.is_empty()) {
+            config.mqtt.password = Some(val);
+        }
+        if let Some(val) = std::env::var("SELF_TOPIC_ROOT").ok().filter(|v| !v.is_empty()) {
+            config.mqtt.self_topic_root = val;
+        }
+        if let Some(val) = std::env::var("HASS_TOPIC_ROOT").ok().filter(|v| !v.is_empty()) {
+            config.mqtt.hass_topic_root = val;
+        }
+        if let Some(val) = std::env::var("LOG_LEVEL").ok().filter(|v| !v.is_empty()) {
+            config.logging.level = val;
+        }
+        if let Ok(val) = std::env::var("LOG_NO_ANSI") {
+            config.logging.no_ansi = val.parse().unwrap_or(config.logging.no_ansi);
+        }
+        if let Ok(val) = std::env::var("BRIDGE_ENABLED") {
+            config.bridge.enabled = val.parse().unwrap_or(config.bridge.enabled);
+        }
+        let ows = &mut config.openwyzesense.defaults;
+        for (var, field) in [
+            ("OWS_DEDUP", &mut ows.dedup),
+            ("OWS_FIX_ZERO_MAC", &mut ows.fix_zero_mac),
+            ("OWS_ANNOUNCE", &mut ows.announce),
+            ("OWS_ROAM", &mut ows.roam),
+        ] {
+            if let Some(val) = std::env::var(var).ok().and_then(|v| v.parse().ok()) {
+                *field = Some(val);
+            }
+        }
+        if let Some(val) = std::env::var("OWS_FIRMWARE_SOURCE").ok().filter(|v| !v.is_empty()) {
+            config.openwyzesense.firmware_source = Some(val);
+        }
+        if let Some(val) = std::env::var("OWS_NETWORK_KEY").ok().filter(|v| !v.is_empty()) {
+            config.openwyzesense.network_key = Some(val);
+        }
+        if let Ok(val) = std::env::var("OWS_OTA_ENABLED") {
+            config.openwyzesense.ota.enabled = val.parse().unwrap_or(config.openwyzesense.ota.enabled);
+        }
+        if let Some(val) = std::env::var("OWS_OTA_CHANNEL").ok().filter(|v| !v.is_empty()) {
+            config.openwyzesense.ota.channel = val;
+        }
+        if let Ok(val) = std::env::var("OWS_OTA_CATALOG_URL") {
+            config.openwyzesense.ota.catalog_url = Some(val);
+        }
+        if let Ok(val) = std::env::var("OWS_OTA_AUTO_DOWNLOAD") {
+            config.openwyzesense.ota.auto_download = val.parse().unwrap_or(config.openwyzesense.ota.auto_download);
+        }
+        if let Ok(val) = std::env::var("OWS_OTA_CHECK_INTERVAL_HOURS") {
+            config.openwyzesense.ota.check_interval_hours =
+                val.parse().unwrap_or(config.openwyzesense.ota.check_interval_hours);
+        }
+        if let Some(val) = std::env::var("OWS_OTA_OVERRIDES_FILE").ok().filter(|v| !v.is_empty()) {
+            config.openwyzesense.ota.overrides_file = val;
+        }
+        if let Some(val) = std::env::var("BRIDGE_AUTH_TOKEN").ok().filter(|v| !v.is_empty()) {
+            config.bridge.auth_token = Some(val);
+        }
+        if let Ok(val) = std::env::var("KEYPAD_ENABLED") {
+            config.keypad.enabled = val.parse().unwrap_or(config.keypad.enabled);
+        }
+        if let Some(val) = std::env::var("KEYPAD_ALARM_STATE_TOPIC").ok().filter(|v| !v.is_empty()) {
+            config.keypad.alarm_state_topic = Some(val);
+        }
 
         // Ensure that if host is set, MQTT is enabled
         if config.mqtt.host.is_some() {
@@ -483,6 +558,7 @@ logging:
   level: "info"
   # log_file: "logs/wyzesense2mqtt-rs.log"
   # max_log_files: 7
-"#.to_string()
+"#
+        .to_string()
     }
 }
