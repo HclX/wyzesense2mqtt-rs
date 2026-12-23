@@ -110,6 +110,7 @@ pub(super) async fn list_dongles(State(state): State<Arc<WebState>>) -> impl Int
                 "name": names.name_of(mac),
                 "version": engine.dongle_version(),
                 "scanning": engine.is_scanning(),
+                "last_pair_event": engine.last_pair_event(),
                 "transport": engine.transport_label,
                 "device_path": engine.device_path,
                 "remote_addr": engine.remote_addr,
