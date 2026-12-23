@@ -14,10 +14,10 @@
 //!   polls via `OWS_SUB_REQ_SENSOR_INFO` (`0x25`, 8-byte MAC) — to confirm
 //!   the new slot (`Verified`) or detect a probation rollback (`RolledBack`).
 
+use super::wave::{self, Action, Check, Ending, Known, Recheck, Rules, SensorEvent};
 use super::{ArtifactSource, DeviceKind, Firmware, OtaHistoryEntry, UpgradePlan, unix_now};
-use crate::protocol::packet::Packet;
 use ows_host::host;
-use ows_host::ota::{self, Event, Ota, Outcome, Targets};
+use ows_host::ota::{Event, Ota, Outcome, Targets};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -32,13 +32,7 @@ const VERIFY_POLL_DELAY: Duration = Duration::from_secs(65);
 /// Maximum time to wait for post-OTA verification before settling to `Done` (unverified).
 const VERIFY_TIMEOUT: Duration = Duration::from_secs(180);
 /// Maximum automatic cooldown retries before settling to terminal Failed (#87).
-const MAX_AUTO_RETRIES: u8 = 4;
-/// Maximum cooldown backoff cap (2 hours).
-const MAX_COOLDOWN_SECS: u64 = 7200;
-/// Battery threshold (mV) for retrying legacy `2 (refused)` outcomes before firmware splits status 5 (#87).
-const LEGACY_LOW_BAT_RETRY_MV: f32 = 2150.0;
-/// `OTA_DEFERRED_BATTERY` status code (openwyzesense#134).
-const OTA_STATUS_DEFERRED_BATTERY: u8 = 5;
+pub(super) const MAX_AUTO_RETRIES: u8 = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -119,6 +113,46 @@ impl Drop for OtaPinGuard {
         if let Some(r) = &self.roaming {
             r.unpin_for_ota(&self.mac);
         }
+    }
+}
+
+/// What a running wave keeps about its transfers.
+struct LiveWave {
+    /// Sensors kept on this gateway while their transfer runs.
+    pinned: HashSet<String>,
+    /// When each transferring sensor last asked for a block.
+    last_progress: HashMap<String, Instant>,
+    /// Sensors that stopped in the middle of their transfer.
+    stalled: HashSet<String>,
+    /// When any sensor last asked for a block or finished.
+    last_activity: Instant,
+}
+
+impl Default for LiveWave {
+    fn default() -> Self {
+        Self {
+            pinned: HashSet::new(),
+            last_progress: HashMap::new(),
+            stalled: HashSet::new(),
+            last_activity: Instant::now(),
+        }
+    }
+}
+
+impl LiveWave {
+    /// Moves the sensors without a block request for `timeout` to `stalled` and returns them.
+    fn take_stalled(&mut self, now: Instant, timeout: Duration) -> Vec<String> {
+        let macs: Vec<String> = self
+            .last_progress
+            .iter()
+            .filter(|(_, at)| now.duration_since(**at) >= timeout)
+            .map(|(mac, _)| mac.clone())
+            .collect();
+        for mac in &macs {
+            self.last_progress.remove(mac);
+            self.stalled.insert(mac.clone());
+        }
+        macs
     }
 }
 
@@ -636,17 +670,7 @@ impl Firmware {
         });
 
         for item in cancelled_items {
-            self.record_history(OtaHistoryEntry {
-                time: now,
-                kind: DeviceKind::Sensor,
-                mac: item.mac,
-                product: item.product,
-                from_version: item.from_version,
-                target_version: Some(item.target_version),
-                rule_source: item.rule_source,
-                outcome: "cancelled".into(),
-                message: item.message,
-            });
+            self.record_sensor_history(now, "cancelled", &item);
         }
 
         if !found && !self.sensor_job().is_some_and(|j| j.active()) {
@@ -789,17 +813,7 @@ impl Firmware {
             });
 
             for exp in expired_entries {
-                self.record_history(OtaHistoryEntry {
-                    time: now,
-                    kind: DeviceKind::Sensor,
-                    mac: exp.mac,
-                    product: exp.product,
-                    from_version: exp.from_version,
-                    target_version: Some(exp.target_version),
-                    rule_source: exp.rule_source,
-                    outcome: "timed_out".into(),
-                    message: exp.message,
-                });
+                self.record_sensor_history(now, "timed_out", &exp);
             }
 
             {
@@ -897,17 +911,7 @@ impl Firmware {
                 }
             });
             for item in stale_done {
-                self.record_history(OtaHistoryEntry {
-                    time: now,
-                    kind: DeviceKind::Sensor,
-                    mac: item.mac,
-                    product: item.product,
-                    from_version: item.from_version,
-                    target_version: Some(item.target_version),
-                    rule_source: item.rule_source,
-                    outcome: "up_to_date".into(),
-                    message: item.message,
-                });
+                self.record_sensor_history(now, "up_to_date", &item);
             }
 
             // Pick next wave: first active item on this gateway defines `(product, artifact_source)`
@@ -972,27 +976,7 @@ impl Firmware {
         let image_total = builds[0].len();
         let targets: Vec<[u8; 8]> = wave.iter().map(|w| mac_bytes(&w.mac)).collect::<Result<_, _>>()?;
         let wave_macs: HashSet<String> = wave.iter().map(|w| w.mac.clone()).collect();
-
-        // Best-effort prefetch any wave sensor's active catalog release if not yet cached locally,
-        // so fresh installs can synthesize intra-page CAP_DELTA patches immediately.
-        let mut to_prefetch: Vec<String> = Vec::new();
-        {
-            let cat = self.catalog.lock().await;
-            for w in wave {
-                for ver in
-                    cat.uncached_matching_release_versions(product, w.from_version.as_deref(), w.from_version_u32)
-                {
-                    if !to_prefetch.contains(&ver) {
-                        to_prefetch.push(ver);
-                    }
-                }
-            }
-        }
-        let repo = super::catalog::repo_for_product(product).to_string();
-        for ver in to_prefetch {
-            let src = ArtifactSource::CatalogRelease { repo: repo.clone(), version: ver };
-            let _ = self.fetch_sensor_slots_for_source(&src, product).await;
-        }
+        self.prefetch_running_versions(wave, product).await;
 
         let mut ota = Ota::new(builds, Targets::Macs(targets), self.pending_timeout, Instant::now())
             .map_err(|e| e.to_string())?;
@@ -1012,6 +996,14 @@ impl Firmware {
             wave.len(),
             base_builds
         );
+        let rules = Rules {
+            retry_battery_secs: self.retry_cooldown_battery_secs,
+            retry_rf_secs: self.retry_cooldown_rf_secs,
+            retry_crc_secs: self.retry_cooldown_crc_secs,
+            verify: self.verify_after_ota,
+            image_total,
+            board_id,
+        };
 
         let before = engine
             .ows_probe(OWS_TIMEOUT)
@@ -1019,29 +1011,10 @@ impl Firmware {
             .map_err(|e| format!("reading the gateway's flags: {}", e))?
             .ok_or("the gateway doesn't answer as OpenWyzeSense")?;
         let mut rx = engine.subscribe_ota();
-        let mut pinned_macs: HashSet<String> = HashSet::new();
-        let mut last_progress: HashMap<String, Instant> = HashMap::new();
-        let mut stalled_macs: HashSet<String> = HashSet::new();
-        let mut wave_finished_normally = false;
-        let mut wave_rotated = false;
-        let mut last_wave_activity = Instant::now();
-        let wave_board = wave[0].board.clone();
-        let wave_len = wave.len();
-
-        // Surface why other queued sensors on this gateway are waiting (#72).
-        self.mutate_queue(|q| {
-            let hint = format!(
-                "Waiting behind {} wave ({} sensor{})",
-                wave_board,
-                wave_len,
-                if wave_len == 1 { "" } else { "s" }
-            );
-            for item in q.iter_mut() {
-                if item.gateway == gateway && item.state == SensorState::Queued && !wave_macs.contains(&item.mac) {
-                    item.message = Some(hint.clone());
-                }
-            }
-        });
+        let mut live = LiveWave::default();
+        let mut complete = false;
+        let mut rotated = false;
+        self.explain_waiting(gateway, &wave[0].board, &wave_macs);
 
         let res = async {
             let enabled_flags = engine
@@ -1052,10 +1025,11 @@ impl Firmware {
                 r.update_gateway_flags(gateway, enabled_flags.enabled);
             }
             if let Some(j) = self.sensor_job.lock().unwrap().as_mut()
-                && j.gateway == gateway {
-                    j.target = version.clone();
-                    j.step = SensorStep::Running;
-                }
+                && j.gateway == gateway
+            {
+                j.target = version.clone();
+                j.step = SensorStep::Running;
+            }
             let _ = self.broadcast_tx.send(());
 
             for p in ota.start() {
@@ -1064,314 +1038,64 @@ impl Firmware {
 
             loop {
                 if ota.finished(Instant::now()) {
-                    wave_finished_normally = true;
+                    complete = true;
                     break;
                 }
-                // Detect mid-wave gateway restart wiping RAM-staged offers & FLAG_OTA (#90):
-                // roaming restores flags without FLAG_OTA; break out so the worker re-enables FLAG_OTA & re-stages.
-                if let Some(enabled) = self.roaming.as_ref().and_then(|r| r.gateway_flags_enabled(gateway))
-                    && enabled & host::FLAG_OTA == 0 {
-                        warn!(
-                            "Gateway {} lost FLAG_OTA mid-wave (flags now {:08X}; restarted?); re-staging remaining sensors",
-                            gateway, enabled
+                // Leave a restarted gateway, so that the worker turns the flag on and stages again (#90).
+                let enabled = self.roaming.as_ref().and_then(|r| r.gateway_flags_enabled(gateway));
+                if wave::lost_update_flag(enabled) {
+                    warn!(
+                        "Gateway {} lost FLAG_OTA mid-wave (flags now {:08X}; restarted?); re-staging remaining sensors",
+                        gateway,
+                        enabled.unwrap_or(0)
+                    );
+                    break;
+                }
+                self.end_stalled_transfers(&mut live, &rules);
+                let check = wave::check(
+                    &self.pending_queue.lock().unwrap(),
+                    gateway,
+                    &wave_macs,
+                    &live.stalled,
+                    live.last_activity.elapsed(),
+                    self.wave_rotation_window,
+                );
+                match check {
+                    Check::Continue => {}
+                    Check::Leave => break,
+                    Check::Rotate => {
+                        info!(
+                            "Rotating idle {} wave on {} after {:?} so queued updates can run (#72)",
+                            wave[0].board, gateway, self.wave_rotation_window
                         );
+                        rotated = true;
                         break;
                     }
-                // Detect mid-transfer stalls (#83): Updating with no block requests for transfer_stall_timeout
-                let now_inst = Instant::now();
-                let newly_stalled: Vec<String> = last_progress
-                    .iter()
-                    .filter(|(_, t)| now_inst.duration_since(**t) >= self.transfer_stall_timeout)
-                    .map(|(m, _)| m.clone())
-                    .collect();
-                if !newly_stalled.is_empty() {
-                    let now_unix = unix_now();
-                    let mut stall_history = Vec::new();
-                    for mac_s in &newly_stalled {
-                        last_progress.remove(mac_s);
-                        stalled_macs.insert(mac_s.clone());
-                        if pinned_macs.remove(mac_s)
-                            && let Some(r) = &self.roaming {
-                                r.unpin_for_ota(mac_s);
-                            }
-                    }
-                    self.mutate_queue(|q| {
-                        for mac_s in &newly_stalled {
-                            if let Some(item) = q.iter_mut().find(|i| &i.mac == mac_s && i.state == SensorState::Updating) {
-                                warn!(
-                                    "Sensor OTA {} stalled mid-transfer at {}/{} bytes",
-                                    mac_s, item.done, item.total
-                                );
-                                if let Some(entry) = self.apply_recoverable_outcome(
-                                    item,
-                                    "stalled",
-                                    SensorState::Failed,
-                                    None,
-                                    "Transfer stalled (no block requests)".into(),
-                                    Some(self.retry_cooldown_rf_secs),
-                                    now_unix,
-                                ) {
-                                    stall_history.push(entry);
-                                }
-                            }
-                        }
-                    });
-                    for (outcome, item) in stall_history {
-                        self.record_history(OtaHistoryEntry {
-                            time: now_unix,
-                            kind: DeviceKind::Sensor,
-                            mac: item.mac,
-                            product: item.product,
-                            from_version: item.from_version,
-                            target_version: Some(item.target_version),
-                            rule_source: item.rule_source,
-                            outcome: outcome.into(),
-                            message: item.message,
-                        });
-                    }
-                }
-
-                // Check if all wave sensors left (cancelled/roamed/stalled), or if a non-transferring wave
-                // had one of its sensors leave so we should cleanly re-stage the remainder, or if other
-                // products/sensors are queued behind an idle wave and it is time to rotate (#72).
-                let (still_wanted, any_updating, any_left, has_other_waiting) = {
-                    let q = self.pending_queue.lock().unwrap();
-                    let still = q.iter().any(|i| wave_macs.contains(&i.mac) && i.gateway == gateway && i.active());
-                    let updating = q.iter().any(|i| {
-                        wave_macs.contains(&i.mac) && i.gateway == gateway && i.state == SensorState::Updating
-                    });
-                    let left = wave_macs.iter().any(|m| {
-                        q.iter().find(|i| &i.mac == m).is_some_and(|i| {
-                            i.gateway != gateway
-                                || i.state == SensorState::Stopped
-                                || stalled_macs.contains(&i.mac)
-                        })
-                    });
-                    let other_waiting = q.iter().any(|i| {
-                        i.gateway == gateway && i.active() && !wave_macs.contains(&i.mac)
-                    });
-                    (still, updating, left, other_waiting)
-                };
-                if !still_wanted || (any_left && !any_updating) {
-                    break;
-                }
-                if !any_updating && has_other_waiting && last_wave_activity.elapsed() >= self.wave_rotation_window {
-                    info!(
-                        "Rotating idle {} wave on {} after {:?} so queued updates can run (#72)",
-                        wave_board,
-                        gateway,
-                        self.wave_rotation_window
-                    );
-                    wave_rotated = true;
-                    break;
                 }
 
                 let pkt = tokio::select! {
                     p = rx.recv() => p,
                     _ = tokio::time::sleep(Duration::from_millis(250)) => continue,
-                    _ = wake.notified() => {
-                        // A sensor in this wave may have been cancelled or roamed away; re-check loop condition
-                        continue;
-                    }
-                    _ = self.sensor_cancel.notified() => {
-                        break;
-                    }
+                    // A sensor in this wave may have been cancelled or roamed away: check again.
+                    _ = wake.notified() => continue,
+                    _ = self.sensor_cancel.notified() => break,
                 };
                 let Some(pkt) = pkt else {
-                    // Gateway disconnected: keep items Queued so supervisor resumes on reconnect!
-                    let now = unix_now();
-                    self.mutate_queue(|q| {
-                        for item in q.iter_mut() {
-                            if wave_macs.contains(&item.mac) && item.active() {
-                                item.state = SensorState::Queued;
-                                item.message = Some("Gateway disconnected; will resume when reconnected".into());
-                                item.updated_at = now;
-                            }
-                        }
-                    });
+                    self.requeue_after_disconnect(&wave_macs);
                     return Ok(());
                 };
-                let Some(hp) = host::parse(&to_host_bytes(&pkt)) else { continue };
-                // Extract optional 2-byte detail from 15-byte OWS_SUB_OTA_DONE (openwyzesense#134) and
-                // normalize to 13 bytes so ows-host v0.2.4 processes it cleanly.
-                let mut done_detail: Option<([u8; 8], u16)> = None;
-                let need_offset: Option<([u8; 8], usize)> = hp
-                    .ows(host::OWS_SUB_OTA_NEED)
-                    .filter(|r| r.len() >= 13)
-                    .map(|r| {
-                        let mac: [u8; 8] = r[..8].try_into().unwrap();
-                        let off = u32::from_be_bytes([r[9], r[10], r[11], r[12]]) as usize;
-                        (mac, off)
-                    });
-                let normalized_hp = if let Some(r) = hp.ows(host::OWS_SUB_OTA_DONE).filter(|r| r.len() >= 15) {
-                    let mac: [u8; 8] = r[..8].try_into().unwrap();
-                    let detail = u16::from_be_bytes([r[13], r[14]]);
-                    done_detail = Some((mac, detail));
-                    let mut p13 = Vec::with_capacity(14);
-                    p13.push(host::OWS_SUB_OTA_DONE);
-                    p13.extend_from_slice(&r[..13]);
-                    host::parse(&Packet::new_async((crate::protocol::ows::CMD_OWS_RESPONSE & 0xFF) as u8, p13).to_bytes())
-                } else {
-                    None
+                let Some(hp) = host::parse(&pkt.to_bytes()) else { continue };
+                let need = wave::need_offset(&hp);
+                let (hp, detail) = match wave::split_done_detail(&hp) {
+                    Some((short, detail)) => (short, Some(detail)),
+                    None => (hp, None),
                 };
-                let step = ota.handle(normalized_hp.as_ref().unwrap_or(&hp), Instant::now());
+                let step = ota.handle(&hp, Instant::now());
                 for p in &step.send {
                     engine.write_raw(p).await.map_err(|e| e.to_string())?;
                 }
                 if !step.events.is_empty() {
-                    let now = unix_now();
-                    let mut newly_verifying: Vec<(PendingSensorOta, OtaPinGuard)> = Vec::new();
-                    let mut done_history: Vec<(&'static str, PendingSensorOta)> = Vec::new();
-                    self.mutate_queue(|q| {
-                        for ev in &step.events {
-                            match ev {
-                                Event::Staged(mac) => {
-                                    let mac_s = String::from_utf8_lossy(mac).to_string();
-                                    if let Some(item) = q.iter_mut().find(|i| i.mac == mac_s && i.active()) {
-                                        item.state = SensorState::PendingCheckIn;
-                                        item.message = None;
-                                        item.updated_at = now;
-                                    }
-                                }
-                                Event::Refused(mac) => {
-                                    let mac_s = String::from_utf8_lossy(mac).to_string();
-                                    if let Some(item) = q.iter_mut().find(|i| i.mac == mac_s && i.active()) {
-                                        item.state = SensorState::Refused;
-                                        item.message = Some("the gateway didn't stage the offer".into());
-                                        item.updated_at = now;
-                                    }
-                                }
-                                Event::Progress { mac, done, total, .. } => {
-                                    last_wave_activity = Instant::now();
-                                    let mac_s = String::from_utf8_lossy(mac).to_string();
-                                    last_progress.insert(mac_s.clone(), Instant::now());
-                                    if let Some(r) = &self.roaming {
-                                        if pinned_macs.insert(mac_s.clone()) {
-                                            r.pin_for_ota(&mac_s);
-                                        }
-                                        r.note_ota_activity(&mac_s, gateway);
-                                    }
-                                    if let Some(item) = q.iter_mut().find(|i| i.mac == mac_s && i.active()) {
-                                        if item.state != SensorState::Updating
-                                            && let Some((_, off)) = need_offset.filter(|(m, _)| m == mac) {
-                                                if off > 0 && off < 0x8000_0000 {
-                                                    item.resumed_offset = Some(off);
-                                                } else if off >= 0x8000_0000 && *done > 0 {
-                                                    item.resumed_offset = Some(*done);
-                                                }
-                                            }
-                                        item.state = SensorState::Updating;
-                                        item.done = item.done.max(*done);
-                                        item.total = *total;
-                                        item.message = None;
-                                        item.updated_at = now;
-                                    }
-                                }
-                                Event::Done { mac, status } => {
-                                    last_wave_activity = Instant::now();
-                                    let mac_s = String::from_utf8_lossy(mac).to_string();
-                                    last_progress.remove(&mac_s);
-                                    if let Some(r) = &self.roaming {
-                                        r.note_ota_activity(&mac_s, gateway);
-                                    }
-                                    let detail_mv = done_detail.filter(|(m, _)| m == mac).map(|(_, d)| d);
-                                    if let Some(item) = q.iter_mut().find(|i| i.mac == mac_s) {
-                                        item.updated_at = now;
-                                        if *status == 0 {
-                                            if item.total == 0 {
-                                                item.total = image_total;
-                                            }
-                                            item.done = item.total;
-                                            item.retry_after = None;
-                                            item.last_outcome = Some("ok".into());
-                                            item.last_detail_mv = None;
-                                            if self.verify_after_ota {
-                                                // Acquire post-OTA confirmation pin BEFORE releasing the transfer pin
-                                                // so roaming cannot hand over the sensor while it reboots into the new slot.
-                                                let verify_pin = OtaPinGuard::new(&self.roaming, &mac_s);
-                                                item.state = SensorState::Verifying;
-                                                item.message = Some("Rebooting into new firmware; waiting for confirmation…".into());
-                                                newly_verifying.push((item.clone(), verify_pin));
-                                            } else {
-                                                item.state = SensorState::Done;
-                                                item.message = None;
-                                                done_history.push(("done", item.clone()));
-                                            }
-                                        } else if *status == 2 {
-                                            // Disambiguate generic refusal status 2 (#76) using latest ows_info & battery.
-                                            let (term_state, outcome_label, msg, allow_low_bat_retry) =
-                                                self.disambiguate_refusal(item, board_id, detail_mv);
-                                            if term_state == SensorState::Done {
-                                                item.state = SensorState::Done;
-                                                item.retry_after = None;
-                                                item.last_outcome = Some(outcome_label.into());
-                                                item.last_detail_mv = None;
-                                                item.message = Some(msg);
-                                                done_history.push((outcome_label, item.clone()));
-                                            } else {
-                                                let cooldown = allow_low_bat_retry
-                                                    .then_some(self.retry_cooldown_battery_secs);
-                                                if let Some(entry) = self.apply_recoverable_outcome(
-                                                    item,
-                                                    outcome_label,
-                                                    term_state,
-                                                    detail_mv,
-                                                    msg,
-                                                    cooldown,
-                                                    now,
-                                                ) {
-                                                    done_history.push(entry);
-                                                }
-                                            }
-                                        } else {
-                                            let cooldown = self.retry_cooldown_for_status(item, *status);
-                                            if *status == 1 && cooldown.is_some() {
-                                                item.bad_crc_retried = true;
-                                            }
-                                            let outcome_label = status_outcome_label(*status);
-                                            let term_state = state_of(*status);
-                                            let msg = status_message(*status, detail_mv);
-                                            if let Some(entry) = self.apply_recoverable_outcome(
-                                                item,
-                                                outcome_label,
-                                                term_state,
-                                                detail_mv,
-                                                msg,
-                                                cooldown,
-                                                now,
-                                            ) {
-                                                done_history.push(entry);
-                                            }
-                                        }
-                                    }
-                                    if pinned_macs.remove(&mac_s)
-                                        && let Some(r) = &self.roaming {
-                                            r.unpin_for_ota(&mac_s);
-                                        }
-                                }
-                            }
-                        }
-                    });
-                    for (outcome, item) in done_history {
-                        self.record_history(OtaHistoryEntry {
-                            time: now,
-                            kind: DeviceKind::Sensor,
-                            mac: item.mac,
-                            product: item.product,
-                            from_version: item.from_version,
-                            target_version: Some(item.target_version),
-                            rule_source: item.rule_source,
-                            outcome: outcome.into(),
-                            message: item.message,
-                        });
-                    }
-                    // Spawn post-OTA verification immediately so other sensors in the wave don't delay it.
-                    for (item, pin) in newly_verifying {
-                        let me = Arc::clone(self);
-                        tokio::spawn(async move {
-                            me.verify_sensor_after_ota(item, pin).await;
-                        });
-                    }
+                    self.apply_wave_events(gateway, &step.events, need, detail, &rules, &mut live);
                 }
             }
             if ota.refused() {
@@ -1383,12 +1107,175 @@ impl Firmware {
 
         // Release any remaining roaming pins
         if let Some(r) = &self.roaming {
-            for mac in pinned_macs {
-                r.unpin_for_ota(&mac);
+            for mac in &live.pinned {
+                r.unpin_for_ota(mac);
             }
         }
+        self.withdraw_offers(&mut engine, gateway).await;
+        self.settle_wave(gateway, &wave_macs, &ota.results(), &live.stalled, complete, rotated);
+        if self.verify_after_ota {
+            self.recheck_wave(gateway, &wave_macs).await;
+        }
+        res
+    }
 
-        // Withdraw offers & always clear FLAG_OTA when leaving a wave
+    /// Downloads the versions the wave's sensors run now, if missing, so that
+    /// even a fresh install can send them delta patches. Best effort.
+    async fn prefetch_running_versions(&self, wave: &[PendingSensorOta], product: &str) {
+        let mut to_prefetch: Vec<String> = Vec::new();
+        {
+            let cat = self.catalog.lock().await;
+            for w in wave {
+                for ver in
+                    cat.uncached_matching_release_versions(product, w.from_version.as_deref(), w.from_version_u32)
+                {
+                    if !to_prefetch.contains(&ver) {
+                        to_prefetch.push(ver);
+                    }
+                }
+            }
+        }
+        let repo = super::catalog::repo_for_product(product).to_string();
+        for ver in to_prefetch {
+            let src = ArtifactSource::CatalogRelease { repo: repo.clone(), version: ver };
+            let _ = self.fetch_sensor_slots_for_source(&src, product).await;
+        }
+    }
+
+    /// Tells the other sensors queued on this gateway what they wait for (#72).
+    fn explain_waiting(&self, gateway: &str, board: &str, wave: &HashSet<String>) {
+        let n = wave.len();
+        let hint = format!("Waiting behind {} wave ({} sensor{})", board, n, if n == 1 { "" } else { "s" });
+        self.mutate_queue(|q| {
+            for item in q.iter_mut() {
+                if item.gateway == gateway && item.state == SensorState::Queued && !wave.contains(&item.mac) {
+                    item.message = Some(hint.clone());
+                }
+            }
+        });
+    }
+
+    /// The gateway went away: its sensors wait for it to come back.
+    fn requeue_after_disconnect(&self, wave: &HashSet<String>) {
+        let now = unix_now();
+        self.mutate_queue(|q| {
+            for item in q.iter_mut() {
+                if wave.contains(&item.mac) && item.active() {
+                    item.state = SensorState::Queued;
+                    item.message = Some("Gateway disconnected; will resume when reconnected".into());
+                    item.updated_at = now;
+                }
+            }
+        });
+    }
+
+    /// Ends the transfers without a block request for `transfer_stall_timeout` (#83).
+    fn end_stalled_transfers(&self, live: &mut LiveWave, rules: &Rules) {
+        let macs = live.take_stalled(Instant::now(), self.transfer_stall_timeout);
+        if macs.is_empty() {
+            return;
+        }
+        for mac in &macs {
+            self.unpin_transfer(live, mac);
+        }
+        let now = unix_now();
+        let mut ended = Vec::new();
+        self.mutate_queue(|q| {
+            for mac in &macs {
+                let Some((item, action)) = wave::apply(q, mac, &SensorEvent::Stalled, rules, now) else { continue };
+                warn!("Sensor OTA {} stalled mid-transfer at {}/{} bytes", mac, item.done, item.total);
+                if let Some(Action::Record(outcome)) = action {
+                    ended.push((outcome, item));
+                }
+            }
+        });
+        for (outcome, item) in ended {
+            self.record_sensor_history(now, outcome, &item);
+        }
+    }
+
+    fn unpin_transfer(&self, live: &mut LiveWave, mac: &str) {
+        if live.pinned.remove(mac)
+            && let Some(r) = &self.roaming
+        {
+            r.unpin_for_ota(mac);
+        }
+    }
+
+    /// Carries out what a packet from the gateway means for the wave's sensors.
+    /// `need`: the offset in a block request; `detail`: the extra field of a result.
+    fn apply_wave_events(
+        self: &Arc<Self>,
+        gateway: &str,
+        events: &[Event],
+        need: Option<([u8; 8], usize)>,
+        detail: Option<([u8; 8], u16)>,
+        rules: &Rules,
+        live: &mut LiveWave,
+    ) {
+        let now = unix_now();
+        let mut to_verify: Vec<(PendingSensorOta, OtaPinGuard)> = Vec::new();
+        let mut ended: Vec<(&'static str, PendingSensorOta)> = Vec::new();
+        self.mutate_queue(|q| {
+            for ev in events {
+                let (mac, event) = match ev {
+                    Event::Staged(mac) => (mac, SensorEvent::Staged),
+                    Event::Refused(mac) => (mac, SensorEvent::NotStaged),
+                    Event::Progress { mac, done, total, .. } => {
+                        let need_offset = need.filter(|(m, _)| m == mac).map(|(_, off)| off);
+                        (mac, SensorEvent::Progress { done: *done, total: *total, need_offset })
+                    }
+                    Event::Done { mac, status } => {
+                        let detail_mv = detail.filter(|(m, _)| m == mac).map(|(_, d)| d);
+                        let known = self.known_sensor(&String::from_utf8_lossy(mac));
+                        (mac, SensorEvent::Finished { status: *status, detail_mv, known })
+                    }
+                };
+                let mac = String::from_utf8_lossy(mac).to_string();
+                match &event {
+                    SensorEvent::Progress { .. } => {
+                        live.last_activity = Instant::now();
+                        live.last_progress.insert(mac.clone(), Instant::now());
+                        if let Some(r) = &self.roaming {
+                            if live.pinned.insert(mac.clone()) {
+                                r.pin_for_ota(&mac);
+                            }
+                            r.note_ota_activity(&mac, gateway);
+                        }
+                    }
+                    SensorEvent::Finished { .. } => {
+                        live.last_activity = Instant::now();
+                        live.last_progress.remove(&mac);
+                        if let Some(r) = &self.roaming {
+                            r.note_ota_activity(&mac, gateway);
+                        }
+                    }
+                    _ => {}
+                }
+                match wave::apply(q, &mac, &event, rules, now) {
+                    // Pinned for the verification before the transfer's pin goes, so that roaming
+                    // can't hand the sensor over while it reboots into the new slot.
+                    Some((item, Some(Action::Verify))) => to_verify.push((item, OtaPinGuard::new(&self.roaming, &mac))),
+                    Some((item, Some(Action::Record(outcome)))) => ended.push((outcome, item)),
+                    _ => {}
+                }
+                if matches!(event, SensorEvent::Finished { .. }) {
+                    self.unpin_transfer(live, &mac);
+                }
+            }
+        });
+        for (outcome, item) in ended {
+            self.record_sensor_history(now, outcome, &item);
+        }
+        // At once, so that the wave's other sensors don't delay it.
+        for (item, pin) in to_verify {
+            let me = Arc::clone(self);
+            tokio::spawn(async move { me.verify_sensor_after_ota(item, pin).await });
+        }
+    }
+
+    /// Withdraws the offers and always turns the update flag off when a wave ends.
+    async fn withdraw_offers(&self, engine: &mut crate::engine::Engine, gateway: &str) {
         engine.unsubscribe_ota();
         let _ = engine.write_raw(&Ota::cancel()).await;
         if let Ok(Some(now_flags)) = engine.ows_probe(OWS_TIMEOUT).await {
@@ -1406,132 +1293,98 @@ impl Firmware {
                 r.update_gateway_flags(gateway, now_flags.enabled);
             }
         }
+    }
 
-        // Reconcile any final outcomes from ota.results() and record history
-        let results = ota.results();
+    /// Settles the sensors that sent no result before the wave ended.
+    fn settle_wave(
+        &self,
+        gateway: &str,
+        wave: &HashSet<String>,
+        results: &std::collections::BTreeMap<[u8; 8], Outcome>,
+        stalled: &HashSet<String>,
+        complete: bool,
+        rotated: bool,
+    ) {
+        let ending = Ending { complete, pending_timeout_secs: self.pending_timeout.as_secs() };
         let now = unix_now();
-        let mut history_batch = Vec::new();
+        let mut ended = Vec::new();
         self.mutate_queue(|q| {
-            for (mac, outcome) in &results {
-                let mac_s = String::from_utf8_lossy(mac).to_string();
-                if let Some(item) = q.iter_mut().find(|i| i.mac == mac_s) {
-                    if item.gateway != gateway
-                        || item.state == SensorState::CoolingDown
-                        || stalled_macs.contains(&mac_s)
-                    {
-                        continue; // roamed, cooling down for retry, or already handled as stalled
-                    }
-                    match outcome {
-                        Outcome::Done(_) => {
-                            // Already handled and recorded on Event::Done above.
-                        }
-                        Outcome::Refused if item.active() => {
-                            item.state = SensorState::Refused;
-                            item.updated_at = now;
-                            history_batch.push(("refused", item.clone()));
-                        }
-                        Outcome::Refused => {}
-                        Outcome::TimedOut
-                            if item.active()
-                                && (wave_finished_normally
-                                    || now.saturating_sub(item.created_at) >= self.pending_timeout.as_secs()) =>
-                        {
-                            item.state = SensorState::TimedOut;
-                            item.message = Some("Timed out waiting for sensor check-in".into());
-                            item.updated_at = now;
-                            history_batch.push(("timed_out", item.clone()));
-                        }
-                        Outcome::TimedOut if item.active() => {
-                            // Wave rotated or restarted early (cancelled/roamed/stalled); keep Queued
-                            // so the gateway worker re-stages it on its next turn.
-                            item.state = SensorState::Queued;
-                            item.message = None;
-                            item.updated_at = now;
-                        }
-                        Outcome::TimedOut => {}
-                    }
+            for (mac, outcome) in results {
+                let mac = String::from_utf8_lossy(mac).to_string();
+                let Some(item) = q.iter_mut().find(|i| i.mac == mac) else { continue };
+                if item.gateway != gateway || stalled.contains(&mac) {
+                    continue; // roamed away, or handled when it stalled
+                }
+                if let Some(recorded) = wave::settle(item, outcome, ending, now) {
+                    ended.push((recorded, item.clone()));
                 }
             }
-            if wave_rotated {
-                // Move rotated wave items to the back of the queue so waiting products/batches go next (#72).
-                let mut rotated_items = Vec::new();
-                q.retain(|i| {
-                    if i.gateway == gateway && i.state == SensorState::Queued && wave_macs.contains(&i.mac) {
-                        rotated_items.push(i.clone());
-                        false
-                    } else {
-                        true
-                    }
-                });
-                q.extend(rotated_items);
+            if rotated {
+                wave::move_to_back(q, gateway, wave);
             }
         });
-
-        for (outcome, item) in history_batch {
-            self.record_history(OtaHistoryEntry {
-                time: now,
-                kind: DeviceKind::Sensor,
-                mac: item.mac,
-                product: item.product,
-                from_version: item.from_version,
-                target_version: Some(item.target_version),
-                rule_source: item.rule_source,
-                outcome: outcome.into(),
-                message: item.message,
-            });
+        for (outcome, item) in ended {
+            self.record_sensor_history(now, outcome, &item);
         }
+    }
 
-        // Post-wave idle verification recovery (#91):
-        // During multi-sensor waves, an earlier sensor's 0x24/0x25 probation exchange can collide
-        // with the next sensor's RF OTA transfer. Now that FLAG_OTA is cleared and the gateway is
-        // idle, re-queue 0x25 (OWS_SUB_REQ_SENSOR_INFO) for any wave sensor still awaiting
-        // verification, and re-arm verification if it timed out into `Done` while the wave was busy.
-        if self.verify_after_ota {
-            let mut to_requery: Vec<PendingSensorOta> = Vec::new();
-            let mut to_reverify: Vec<PendingSensorOta> = Vec::new();
-            self.mutate_queue(|q| {
-                let mgr = self.local.sensor_manager.lock().unwrap();
-                for item in q.iter_mut() {
-                    if !wave_macs.contains(&item.mac) || item.gateway != gateway {
-                        continue;
-                    }
-                    if !matches!(item.state, SensorState::Verifying | SensorState::Done) {
-                        continue;
-                    }
-                    let already_confirmed =
-                        mgr.get_sensors().get(&item.mac).and_then(|s| s.ows_info.as_ref()).is_some_and(|info| {
-                            info.reported_at >= item.updated_at
-                                && info.confirmed
-                                && item.target_version_u32.is_some_and(|t| info.version_u32 == t)
-                        });
-                    if already_confirmed {
-                        continue;
-                    }
-                    if item.state == SensorState::Done {
+    /// Asks the wave's unconfirmed sensors for their version again, now that
+    /// the gateway is idle (#91).
+    async fn recheck_wave(self: &Arc<Self>, gateway: &str, wave: &HashSet<String>) {
+        let mut to_ask: Vec<PendingSensorOta> = Vec::new();
+        let mut to_verify: Vec<PendingSensorOta> = Vec::new();
+        self.mutate_queue(|q| {
+            let mgr = self.local.sensor_manager.lock().unwrap();
+            for item in q.iter_mut().filter(|i| i.gateway == gateway && wave.contains(&i.mac)) {
+                let info = mgr.get_sensors().get(&item.mac).and_then(|s| s.ows_info.as_ref());
+                match wave::recheck(item, info) {
+                    Recheck::Nothing => continue,
+                    Recheck::Ask => {}
+                    Recheck::AskAndVerify => {
                         item.state = SensorState::Verifying;
                         item.message = Some("Re-requesting sensor version report after wave completion…".into());
-                        to_reverify.push(item.clone());
+                        to_verify.push(item.clone());
                     }
-                    to_requery.push(item.clone());
                 }
-            });
-            for item in &to_requery {
-                info!(
-                    "Wave on {} finished; re-requesting OWS sensor info (0x25) for unverified sensor {}",
-                    gateway, item.mac
-                );
-                let _ = self.request_sensor_info(&item.mac).await;
+                to_ask.push(item.clone());
             }
-            for item in to_reverify {
-                let pin = OtaPinGuard::new(&self.roaming, &item.mac);
-                let this = Arc::clone(self);
-                tokio::spawn(async move {
-                    this.verify_sensor_after_ota(item, pin).await;
-                });
-            }
+        });
+        for item in &to_ask {
+            info!(
+                "Wave on {} finished; re-requesting OWS sensor info (0x25) for unverified sensor {}",
+                gateway, item.mac
+            );
+            let _ = self.request_sensor_info(&item.mac).await;
         }
+        for item in to_verify {
+            let pin = OtaPinGuard::new(&self.roaming, &item.mac);
+            let me = Arc::clone(self);
+            tokio::spawn(async move { me.verify_sensor_after_ota(item, pin).await });
+        }
+    }
 
-        res
+    /// What the sensor's own reports say about it.
+    fn known_sensor(&self, mac: &str) -> Known {
+        let mgr = self.local.sensor_manager.lock().unwrap();
+        mgr.get_sensors()
+            .get(mac)
+            .map(|s| Known { info: s.ows_info.clone(), battery_raw: s.battery_raw })
+            .unwrap_or_default()
+    }
+
+    /// Adds a sensor's queue entry to the history.
+    fn record_sensor_history(&self, time: u64, outcome: &str, item: &PendingSensorOta) {
+        self.record_history(OtaHistoryEntry {
+            time,
+            kind: DeviceKind::Sensor,
+            mac: item.mac.clone(),
+            product: item.product.clone(),
+            from_version: item.from_version.clone(),
+            target_version: Some(item.target_version.clone()),
+            rule_source: item.rule_source.clone(),
+            outcome: outcome.into(),
+            message: item.message.clone(),
+        });
     }
 
     async fn verify_sensor_after_ota(self: &Arc<Self>, item: PendingSensorOta, _ota_pin: OtaPinGuard) {
@@ -1606,143 +1459,6 @@ impl Firmware {
         let info = mgr.get_sensors().get(&item.mac)?.ows_info.as_ref()?;
         if info.confirmed && info.version_u32 >= target_u32 { Some(info.version_string()) } else { None }
     }
-
-    /// Disambiguate generic sensor refusal status `2` using known `ows_info` (version/board)
-    /// and last battery reading (#76). Returns `(terminal_state, outcome_label, message, allow_low_bat_retry)`.
-    fn disambiguate_refusal(
-        &self,
-        item: &PendingSensorOta,
-        wave_board_id: u32,
-        detail_mv: Option<u16>,
-    ) -> (SensorState, &'static str, String, bool) {
-        let mgr = self.local.sensor_manager.lock().unwrap();
-        let sensor = mgr.get_sensors().get(&item.mac);
-        if let Some(info) = sensor.and_then(|s| s.ows_info.as_ref()) {
-            if item.target_version_u32.is_some_and(|t| info.version_u32 >= t) {
-                return (
-                    SensorState::Done,
-                    "up_to_date",
-                    format!("Already up to date ({})", info.version_string()),
-                    false,
-                );
-            }
-            if info.board_id != 0 && wave_board_id != 0 && info.board_id != wave_board_id {
-                return (
-                    SensorState::Refused,
-                    "refused",
-                    format!(
-                        "Board mismatch: sensor is {} ({:08X}), image is {:08X}",
-                        info.board_name().unwrap_or("unknown"),
-                        info.board_id,
-                        wave_board_id
-                    ),
-                    false,
-                );
-            }
-        }
-        if let Some(raw) = sensor.and_then(|s| s.battery_raw) {
-            let mv = (raw as f32) * (1000.0 / 32.0);
-            if mv < LEGACY_LOW_BAT_RETRY_MV {
-                return (
-                    SensorState::Refused,
-                    "refused",
-                    format!("Battery too low for OTA ({:.2} V)", mv / 1000.0),
-                    true,
-                );
-            }
-        }
-        (SensorState::Refused, "refused", status_message(2, detail_mv), false)
-    }
-
-    fn sensor_battery_is_low(&self, mac: &str) -> bool {
-        let mgr = self.local.sensor_manager.lock().unwrap();
-        let Some(s) = mgr.get_sensors().get(mac) else {
-            return false;
-        };
-        // AON_BATMON raw byte: voltage = raw / 32.0 V -> mV = raw * 1000 / 32
-        s.battery_raw.is_some_and(|raw| (raw as f32) * (1000.0 / 32.0) < LEGACY_LOW_BAT_RETRY_MV)
-    }
-
-    fn retry_cooldown_for_status(&self, item: &PendingSensorOta, status: u8) -> Option<u64> {
-        match status {
-            OTA_STATUS_DEFERRED_BATTERY => Some(self.retry_cooldown_battery_secs),
-            3 => Some(self.retry_cooldown_rf_secs),
-            1 if !item.bad_crc_retried => Some(self.retry_cooldown_crc_secs),
-            2 if self.sensor_battery_is_low(&item.mac) => Some(self.retry_cooldown_battery_secs),
-            _ => None,
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn apply_recoverable_outcome(
-        &self,
-        item: &mut PendingSensorOta,
-        outcome_label: &str,
-        terminal_state: SensorState,
-        detail_mv: Option<u16>,
-        msg: String,
-        cooldown_base_secs: Option<u64>,
-        now: u64,
-    ) -> Option<(&'static str, PendingSensorOta)> {
-        item.last_outcome = Some(outcome_label.into());
-        item.last_detail_mv = detail_mv;
-        item.updated_at = now;
-        if let Some(base) = cooldown_base_secs
-            && item.retry_count < MAX_AUTO_RETRIES
-        {
-            let shift = (item.retry_count as u32).min(4);
-            let wait = base.saturating_mul(1u64 << shift).min(MAX_COOLDOWN_SECS);
-            item.retry_count += 1;
-            item.state = SensorState::CoolingDown;
-            item.retry_after = Some(now + wait);
-            item.message = Some(format!("{} — retry {}/{} in {}s", msg, item.retry_count, MAX_AUTO_RETRIES, wait));
-            return None;
-        }
-        item.state = terminal_state;
-        item.retry_after = None;
-        item.message = Some(msg);
-        let hist_label = if terminal_state == SensorState::Refused { "refused" } else { "failed" };
-        Some((hist_label, item.clone()))
-    }
-}
-
-/// w2m's parsed packet back to the bytes `ows-host` parses.
-fn to_host_bytes(pkt: &Packet) -> Vec<u8> {
-    pkt.to_bytes()
-}
-
-fn status_outcome_label(status: u8) -> &'static str {
-    match status {
-        0 => "ok",
-        1 => "bad_crc",
-        2 => "refused",
-        3 => "gave_up",
-        4 => "flash_failed",
-        OTA_STATUS_DEFERRED_BATTERY => "deferred_battery",
-        _ => "failed",
-    }
-}
-
-/// A sensor's reported status in words.
-fn status_message(status: u8, detail_mv: Option<u16>) -> String {
-    match status {
-        2 => "it already runs this version or newer, is another board, or its battery is low".into(),
-        4 => "flash write failed".into(),
-        OTA_STATUS_DEFERRED_BATTERY => match detail_mv {
-            Some(mv) => format!("deferred: battery low ({:.2} V)", mv as f64 / 1000.0),
-            None => "deferred: battery low".into(),
-        },
-        _ => ota::status_text(status).to_string(),
-    }
-}
-
-/// A sensor's reported status: 0 ok, 2 it turned the update down, else it failed.
-fn state_of(status: u8) -> SensorState {
-    match status {
-        0 => SensorState::Done,
-        2 => SensorState::Refused,
-        _ => SensorState::Failed,
-    }
 }
 
 #[cfg(test)]
@@ -1750,10 +1466,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn statuses() {
-        assert_eq!(state_of(0), SensorState::Done);
-        assert_eq!(state_of(2), SensorState::Refused);
-        assert_eq!(state_of(1), SensorState::Failed);
+    fn mac_must_be_eight_characters() {
         assert_eq!(mac_bytes("777b42df").unwrap(), *b"777B42DF");
         assert!(mac_bytes("777B42").is_err());
     }

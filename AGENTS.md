@@ -35,10 +35,11 @@ Several agents may work here at once, with the user (HclX) reviewing. Read this 
 | Where | What |
 |---|---|
 | `src/engine/` | One dongle's protocol engine: handshake, commands, ACKs, events |
+| `src/session.rs` | What every gateway session does, USB or WebSocket: handshake, paired sensors, registry |
 | `src/local_dongle.rs` | USB dongles: hot-plug supervisor, sessions, reservations for firmware jobs |
 | `src/protocol/` | Packets, sensor events and state (`sensor.rs`), battery curves, OpenWyzeSense extensions |
 | `src/roaming/` | Multi-gateway roaming (`mod.rs`: owners, handovers, primary network onboarding, cross-PAN target picking) & Secured Link key management (`seclink.rs`) |
-| `src/firmware/` | Dongle install/restore, relay updates, catalog/policy, sensor OTA waves (`sensors.rs`), and sensor config shadow / downlink actions / `0x2A` enrollment / `0x08` migration (`sensor_cfg.rs`) |
+| `src/firmware/` | Dongle install/restore, relay updates, catalog/policy, sensor OTA waves (`sensors.rs`; their decisions, without I/O, in `wave.rs`), and sensor config shadow / downlink actions / `0x2A` enrollment / `0x08` migration (`sensor_cfg.rs`) |
 | `src/gateway/mqtt.rs` | MQTT and Home Assistant discovery |
 | `src/web/` | The web interface: start and routes (`server.rs`), the WebSocket bridge (`bridge.rs`), and the REST API by area (`gateways.rs`, `sensors.rs`, `roaming.rs`, `firmware.rs`) |
 | `src/web/static/` | The dashboard: `index.html`, `dashboard.css`, `dashboard.js` (Tailwind from a CDN), joined into one page and built into the binary |

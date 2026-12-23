@@ -17,6 +17,7 @@ pub mod policy;
 mod relay;
 pub mod sensor_cfg;
 mod sensors;
+mod wave;
 
 pub use catalog::{
     ArtifactSource, Catalog, CatalogConfig, CatalogRule, CatalogStatus, CatalogStore, DEFAULT_CATALOG_URL,

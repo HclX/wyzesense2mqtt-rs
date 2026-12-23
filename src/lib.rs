@@ -5,5 +5,6 @@ pub mod gateway;
 pub mod local_dongle;
 pub mod protocol;
 pub mod roaming;
+pub mod session;
 pub mod transport;
 pub mod web;
