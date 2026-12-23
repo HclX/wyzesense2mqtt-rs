@@ -35,6 +35,7 @@ Several agents may work here at once, with the user (HclX) reviewing. Read this 
 | Where | What |
 |---|---|
 | `src/engine/` | One dongle's protocol engine: handshake, commands, ACKs, events |
+| `src/session.rs` | What every gateway session does, USB or WebSocket: handshake, paired sensors, registry |
 | `src/local_dongle.rs` | USB dongles: hot-plug supervisor, sessions, reservations for firmware jobs |
 | `src/protocol/` | Packets, sensor events and state (`sensor.rs`), battery curves, OpenWyzeSense extensions |
 | `src/roaming/` | Multi-gateway roaming (`mod.rs`: owners, handovers, primary network onboarding, cross-PAN target picking) & Secured Link key management (`seclink.rs`) |

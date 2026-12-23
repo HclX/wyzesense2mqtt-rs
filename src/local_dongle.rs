@@ -12,8 +12,9 @@
 use crate::engine::{Engine, EnginesMap, HANDSHAKE_TIMEOUT};
 use crate::gateway::mqtt::DongleStatus;
 use crate::protocol::sensor::SensorManager;
-use crate::protocol::telemetry::{DongleEvent, TelemetryData};
+use crate::protocol::telemetry::DongleEvent;
 use crate::roaming::Roaming;
+use crate::session::{self, SessionContext};
 use crate::transport::GatewayTransport;
 use crate::transport::hidraw::{HidrawTransport, discover_all_dongle_devices};
 use std::collections::{HashMap, HashSet};
@@ -202,6 +203,17 @@ impl LocalDongles {
         self
     }
 
+    fn context(&self) -> SessionContext {
+        SessionContext {
+            engines: Arc::clone(&self.engines),
+            sensor_manager: Arc::clone(&self.sensor_manager),
+            event_tx: self.event_tx.clone(),
+            dongle_status_tx: self.dongle_status_tx.clone(),
+            broadcast_tx: self.broadcast_tx.clone(),
+            roaming: self.roaming.clone(),
+        }
+    }
+
     /// Runs one dongle from handshake to disconnect.
     pub async fn run_session(&self, device_path: &str, transport: GatewayTransport) -> SessionEnd {
         let stop = Arc::new(Notify::new());
@@ -219,46 +231,32 @@ impl LocalDongles {
         // Held for the life of the session; dropping it stops the engine worker.
         let exit_tx = engine.start();
 
-        match tokio::time::timeout(HANDSHAKE_TIMEOUT, engine.initialize_handshake()).await {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => return SessionEnd::HandshakeFailed(e.to_string()),
-            Err(_) => return SessionEnd::HandshakeFailed("timed out".to_string()),
+        if let Err(reason) = session::handshake(&mut engine, HANDSHAKE_TIMEOUT).await {
+            return SessionEnd::HandshakeFailed(reason);
         }
         info!("Dongle on {} successfully unlocked and authenticated!", device_path);
-        engine.set_auto_verify(true);
 
         let mac = engine.dongle_mac().unwrap_or("unknown").to_string();
         let version = engine.dongle_version().map(|s| s.to_string());
         info!("Registering dongle {} ({}) in engines registry", mac, device_path);
 
         info!("Warming up paired sensors cache from NVRAM for dongle {}...", mac);
-        match engine.get_sensor_list().await {
-            Ok(mut sensors) => {
-                crate::engine::purge_sensors_claimed_by_online_dongles(
-                    &self.engines,
-                    &self.sensor_manager,
-                    &mac,
-                    &mut engine,
-                    &mut sensors,
-                )
-                .await;
-                self.load_sensors(&mac, &sensors);
-            }
+        let ctx = self.context();
+        match ctx.paired_sensors(&mac, &mut engine).await {
+            Ok(sensors) => self.load_sensors(&ctx, &mac, &sensors),
             Err(e) => warn!("Failed to warm up sensors cache for dongle {}: {}", mac, e),
         }
 
-        let disconnect_notify = Arc::clone(&engine.disconnect_notify);
         let watched = engine.clone();
-        self.engines.lock().await.insert(mac.clone(), engine);
+        let registered = ctx.register(&mac, engine).await;
         if let Some(r) = &self.roaming {
             r.gateway_connected(&mac).await;
         }
-        let _ = self.dongle_status_tx.try_send(DongleStatus { mac: mac.clone(), online: true, version });
-        let _ = self.broadcast_tx.send(());
+        ctx.announce_online(&mac, version);
 
         let mut hung = false;
         tokio::select! {
-            _ = disconnect_notify.notified() => {
+            _ = registered.disconnected.notified() => {
                 warn!("Local USB dongle {} ({}) disconnected", mac, device_path);
             }
             _ = stop.notified() => {
@@ -277,22 +275,7 @@ impl LocalDongles {
 
         // The same dongle may already be back on another node: leave its new
         // session alone.
-        let still_ours = {
-            let mut map = self.engines.lock().await;
-            let ours = map.get(&mac).is_some_and(|e| Arc::ptr_eq(&e.disconnect_notify, &disconnect_notify));
-            if ours {
-                map.remove(&mac);
-            }
-            ours
-        };
-        if still_ours {
-            if let Some(r) = &self.roaming {
-                r.gateway_disconnected(&mac);
-            }
-            self.sensor_manager.lock().unwrap().unassign_dongle(&mac);
-            let _ = self.dongle_status_tx.try_send(DongleStatus { mac: mac.clone(), online: false, version: None });
-            let _ = self.broadcast_tx.send(());
-        } else {
+        if !ctx.unregister(&registered).await {
             info!("Dongle {} already re-registered by a newer session", mac);
         }
         if hung { SessionEnd::Hung { mac } } else { SessionEnd::Disconnected { mac } }
@@ -300,7 +283,7 @@ impl LocalDongles {
 
     /// Merges the dongle's sensor list into the sensor manager and triggers
     /// MQTT discovery for its sensors.
-    fn load_sensors(&self, mac: &str, sensors: &[String]) {
+    fn load_sensors(&self, ctx: &SessionContext, mac: &str, sensors: &[String]) {
         let first_time = self.seen.lock().unwrap().insert(mac.to_string());
         let mut manager = self.sensor_manager.lock().unwrap();
         // The first time: from the files on disk, as at start-up. After a
@@ -318,19 +301,7 @@ impl LocalDongles {
         manager.assign_dongle(mac, sensors);
         info!("Sensors memory cache for dongle {} successfully warmed up ({} sensors)", mac, sensors.len());
 
-        for sensor_mac in sensors {
-            if let Some(sensor) = manager.get_sensors().get(sensor_mac) {
-                let _ = self.event_tx.try_send(DongleEvent {
-                    mac: sensor.mac.clone(),
-                    timestamp: std::time::SystemTime::now(),
-                    sensor_type: sensor.sensor_type,
-                    event_type: 0xFF,
-                    data: TelemetryData::UnknownEvent(Vec::new()),
-                    dongle_mac: None,
-                    overheard_short: None,
-                });
-            }
-        }
+        ctx.announce_sensors(&manager, sensors);
     }
 
     /// Attaches dongles as they appear, forever.

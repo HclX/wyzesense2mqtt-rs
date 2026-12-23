@@ -45,6 +45,19 @@ pub struct WebState {
     pub firmware: Option<Arc<crate::firmware::Firmware>>,
 }
 
+impl WebState {
+    pub(super) fn session_context(&self) -> crate::session::SessionContext {
+        crate::session::SessionContext {
+            engines: Arc::clone(&self.engines),
+            sensor_manager: Arc::clone(&self.sensor_manager),
+            event_tx: self.event_tx.clone(),
+            dongle_status_tx: self.dongle_status_tx.clone(),
+            broadcast_tx: self.broadcast_tx.clone(),
+            roaming: self.roaming.clone(),
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct SuccessResponse {
     pub success: bool,

@@ -2,7 +2,7 @@
 
 use super::server::WebState;
 use crate::engine::Engine;
-use crate::gateway::mqtt::DongleStatus;
+use crate::session;
 use crate::transport::GatewayTransport;
 use axum::extract::ws::{CloseFrame, Message, WebSocket};
 use axum::{extract::State, extract::ws::WebSocketUpgrade, http::StatusCode, response::IntoResponse};
@@ -93,12 +93,7 @@ pub(super) async fn handle_bridge_connection(
     // Held for the life of the connection; dropping it stops the engine worker.
     let exit_tx = engine.start();
 
-    let handshake = match tokio::time::timeout(state.bridge.handshake_timeout, engine.initialize_handshake()).await {
-        Ok(Ok(())) => Ok(()),
-        Ok(Err(e)) => Err(e.to_string()),
-        Err(_) => Err("timed out".to_string()),
-    };
-    if let Err(reason) = handshake {
+    if let Err(reason) = session::handshake(&mut engine, state.bridge.handshake_timeout).await {
         error!("WebSocket bridge handshake with {} failed: {}", remote_addr, reason);
         drop(exit_tx);
         // Without a close frame the client keeps thinking it is connected and
@@ -110,38 +105,22 @@ pub(super) async fn handle_bridge_connection(
     let mac = engine.dongle_mac().unwrap_or("unknown").to_string();
     let version = engine.dongle_version().map(|s| s.to_string());
     info!("WebSocket bridge dongle registered: MAC={}", mac);
-    engine.set_auto_verify(true);
 
     // Warm up sensor cache from dongle NVRAM
     info!("Warming up sensors cache for bridge dongle {}...", mac);
-    match engine.get_sensor_list().await {
-        Ok(mut sensors_list) => {
-            crate::engine::purge_sensors_claimed_by_online_dongles(
-                &state.engines,
-                &state.sensor_manager,
-                &mac,
-                &mut engine,
-                &mut sensors_list,
-            )
-            .await;
+    let ctx = state.session_context();
+    match ctx.paired_sensors(&mac, &mut engine).await {
+        Ok(sensors) => {
             let mut manager = state.sensor_manager.lock().unwrap();
-            // Assign NVRAM sensors to this dongle in the single source of truth
-            manager.assign_dongle(&mac, &sensors_list);
-            info!("Assigned {} NVRAM sensors to bridge dongle {}", sensors_list.len(), mac);
-
-            // Inject dummy events to trigger MQTT discovery for assigned sensors
-            inject_discovery_events(&manager, &state.event_tx, &sensors_list);
+            manager.assign_dongle(&mac, &sensors);
+            info!("Assigned {} NVRAM sensors to bridge dongle {}", sensors.len(), mac);
+            ctx.announce_sensors(&manager, &sensors);
         }
-        Err(e) => {
-            error!("Failed to get sensor list for bridge dongle {}: {}", mac, e);
-        }
+        Err(e) => error!("Failed to get sensor list for bridge dongle {}: {}", mac, e),
     }
 
-    // Register in engines map
-    let disconnect_notify = Arc::clone(&engine.disconnect_notify);
-    state.engines.lock().await.insert(mac.clone(), engine);
-    let _ = state.dongle_status_tx.try_send(DongleStatus { mac: mac.clone(), online: true, version });
-    let _ = state.broadcast_tx.send(());
+    let registered = ctx.register(&mac, engine).await;
+    ctx.announce_online(&mac, version);
     if let Some(r) = &state.roaming {
         // In the background: the heartbeat below must start right away.
         let (r, mac) = (Arc::clone(r), mac.clone());
@@ -152,7 +131,7 @@ pub(super) async fn handle_bridge_connection(
     // loop fires disconnect_notify) or for the client to stop answering pings,
     // which is how a half-open TCP connection shows up.
     tokio::select! {
-        _ = disconnect_notify.notified() => {
+        _ = registered.disconnected.notified() => {
             info!("Bridge dongle {} disconnected, cleaning up", mac);
         }
         _ = heartbeat(&writer, &pongs, state.bridge.ping_interval, state.bridge.max_missed_pongs) => {
@@ -162,33 +141,12 @@ pub(super) async fn handle_bridge_connection(
     }
     drop(exit_tx);
 
-    // Remove engine from the shared map, unless the client has already
-    // reconnected and a new connection registered the same dongle.
-    let still_ours = {
-        let mut map = state.engines.lock().await;
-        let ours = map.get(&mac).is_some_and(|e| Arc::ptr_eq(&e.disconnect_notify, &disconnect_notify));
-        if ours {
-            map.remove(&mac);
-        }
-        ours
-    };
-    if !still_ours {
-        info!("Bridge dongle {} already re-registered by a newer connection", mac);
-        return;
-    }
-
-    if let Some(r) = &state.roaming {
-        r.gateway_disconnected(&mac);
-    }
-
-    // Cleanup: unassign sensors from disconnected dongle
-    {
-        let mut manager = state.sensor_manager.lock().unwrap();
-        manager.unassign_dongle(&mac);
+    if ctx.unregister(&registered).await {
         info!("Unassigned sensors from disconnected bridge dongle {}", mac);
+    } else {
+        // The client has already reconnected.
+        info!("Bridge dongle {} already re-registered by a newer connection", mac);
     }
-    let _ = state.dongle_status_tx.try_send(DongleStatus { mac, online: false, version: None });
-    let _ = state.broadcast_tx.send(());
 }
 
 /// Pings the bridge client every `interval` and returns once `max_missed`
@@ -248,27 +206,4 @@ pub(super) async fn close_bridge(reader: &BridgeReader, writer: &BridgeWriter, c
         .await;
         drop(writer);
     });
-}
-
-/// Injects dummy events for each sensor MAC to trigger initial MQTT discovery & state sync.
-/// Used during both local dongle startup and bridge dongle connection.
-pub(super) fn inject_discovery_events(
-    manager: &crate::protocol::sensor::SensorManager,
-    event_tx: &tokio::sync::mpsc::Sender<crate::protocol::telemetry::DongleEvent>,
-    sensor_macs: &[String],
-) {
-    for sensor_mac in sensor_macs {
-        if let Some(sensor) = manager.get_sensors().get(sensor_mac) {
-            let dummy = crate::protocol::telemetry::DongleEvent {
-                mac: sensor.mac.clone(),
-                timestamp: std::time::SystemTime::now(),
-                sensor_type: sensor.sensor_type,
-                event_type: 0xFF,
-                data: crate::protocol::telemetry::TelemetryData::UnknownEvent(Vec::new()),
-                dongle_mac: None,
-                overheard_short: None,
-            };
-            let _ = event_tx.try_send(dummy);
-        }
-    }
 }
