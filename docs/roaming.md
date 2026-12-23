@@ -165,10 +165,11 @@ gateway with `roam` never gets `DEDUP`, and the host drops the copies itself.
 The host also drops a **stale replay**: an alarm or climate report whose
 counter is not newer than the last one delivered for that sensor and event
 type (the host remembers that counter for 24 h, and forgets it when the sensor
-is paired again; counters `<= 2` arriving outside the 30 s dedup window are
-accepted as a sensor reboot or brownout restart, `#114`). This covers a
-returning relay sending on its buffer. Heartbeats repeat the last event's
-counter, so they are dropped only as copies within 30 s.
+is paired again). This covers a returning relay sending on its buffer. A
+sensor that restarts counts from 0 again: its events happened later than the
+last one delivered, by the gateways' clocks (allowing 5 s between them), so
+they are accepted whatever their counter (`#114`, `#146`). Heartbeats repeat
+the last event's counter, so they are dropped only as copies within 30 s.
 
 A **handover** first deletes the sensor at the old owner. This is skipped while
 the old owner is disconnected, or when it's unreachable and the evidence is

@@ -880,7 +880,7 @@ async fn overheard_sl_hello_hands_over_on_owner_power_loss_without_learned_copie
     b.inject_overheard_sealed(S_SHORT, 70, &sl_hello(0x1111_2222_3333_4444));
     a.inject_report(S, SensorType::ContactV2, 1, 1, 70);
     let _ = w.next_event().await;
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    wait_for("the report judged", || w.roaming.status_json()["evidence"][S].is_object()).await;
 
     let ev = &w.roaming.status_json()["evidence"][S];
     assert_eq!(ev["missed_in_a_row"].as_u64(), Some(0));
