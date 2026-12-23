@@ -216,6 +216,8 @@ pub struct Evidence {
 /// The last event delivered of one sensor and event type.
 struct Delivered {
     counter: u16,
+    /// The body part of `ReportKey` (includes state for alarms).
+    body: u64,
     /// When it was delivered.
     when: Instant,
     /// When it happened, by the clock of `gateway`.
@@ -370,9 +372,9 @@ impl Tracker {
             let same_clock = last.gateway == gateway;
             let later = at > last.at + if same_clock { Duration::ZERO } else { CLOCK_SKEW };
             let new_event = if c == last.counter {
-                // a copy, unless it says something else (not seen) or, for the first
-                // events after a restart, comes much later
-                later && !seen && (age <= window || c <= 2)
+                // a copy, unless it says something else (different body/state, not seen)
+                // or, for the first events after a restart, comes much later
+                later && !seen && (key.2 != last.body || c <= 2)
             } else {
                 later && (same_clock || !seen)
             };
@@ -383,7 +385,10 @@ impl Tracker {
         } else if seen {
             return true;
         }
-        self.counters.insert(slot, Delivered { counter: c, when: now, at, gateway: gateway.to_string() });
+        self.counters.insert(
+            slot,
+            Delivered { counter: c, body: key.2, when: now, at, gateway: gateway.to_string() },
+        );
         self.seen.insert(key, now);
         false
     }
@@ -2462,6 +2467,14 @@ mod tests {
         let mut e = Events::new();
         assert!(e.heard_by("A", 1, 1, 0, 0));
         assert!(e.heard_by("A", 1, 0, 1000, 1000));
+
+        // the same counter > 2 with another state arriving after the 30 s window
+        let mut e = Events::new();
+        assert!(e.heard_by("A", 5, 1, 0, 0));
+        assert!(e.heard_by("A", 5, 0, 60_000, 60_000), "different state with counter > 2 after window");
+        assert!(!e.heard_by("A", 5, 0, 60_030, 60_030), "a resend of it");
+        // same counter > 2 with the same state after the window is still dropped
+        assert!(!e.heard_by("A", 5, 0, 120_000, 120_000), "same state replay with counter > 2");
     }
 
     #[test]
