@@ -969,7 +969,7 @@ mod tests {
     use super::*;
     use wyzesense2mqtt_rs::config::state::PersistedSensorState;
     use wyzesense2mqtt_rs::protocol::sensor::SensorState;
-    use wyzesense2mqtt_rs::web::server::SensorsListResponse;
+    use wyzesense2mqtt_rs::web::SensorsListResponse;
 
     #[test]
     fn cli_list_deserializes_api_sensors_response() {

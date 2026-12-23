@@ -1,0 +1,29 @@
+
+        body { font-family: 'Inter', sans-serif; }
+        .chevron { transition: transform .2s ease; display: inline-block; }
+        .chevron.open { transform: rotate(90deg); }
+        .detail-wrap { display: grid; grid-template-rows: 0fr; transition: grid-template-rows .25s ease; }
+        .detail-wrap.open { grid-template-rows: 1fr; }
+        .detail-inner { overflow: hidden; min-height: 0; }
+        .dongle-detail { display: grid; grid-template-rows: 0fr; transition: grid-template-rows .25s ease; }
+        .dongle-detail.open { grid-template-rows: 1fr; }
+        .dongle-detail-inner { overflow: hidden; min-height: 0; }
+        .sensor-row { transition: background-color .15s ease; }
+        .sensor-row:hover, .sensor-row.open { background: rgba(30, 41, 59, .35); }
+        .sensor-row.offline { background: rgba(127, 29, 29, .22); }
+        .sensor-row.offline:hover, .sensor-row.offline.open { background: rgba(127, 29, 29, .32); }
+        .sensor-card { transition: border-color .2s ease; }
+        .sensor-card.offline { background: rgba(127, 29, 29, .12); }
+        .sensor-card.open { border-color: rgba(45, 212, 191, .35); }
+        .tag { display: inline-flex; align-items: center; gap: 4px; font-size: .65rem; padding: 2px 8px; border-radius: 9999px; font-weight: 600; white-space: nowrap; }
+        .modal-backdrop { position: fixed; inset: 0; background: rgba(0, 0, 0, .6); backdrop-filter: blur(4px); z-index: 100; display: none; align-items: center; justify-content: center; }
+        .modal-backdrop.open { display: flex; }
+        .modal-panel { background: #0f172a; border: 1px solid #1e293b; border-radius: 1rem; width: 90%; max-width: 460px; max-height: 85vh; overflow-y: auto; box-shadow: 0 25px 50px rgba(0, 0, 0, .5); }
+        .modal-panel.wide { max-width: 760px; }
+        /* Touch: keep controls at least 40px tall on phones, except compact header/inline pills. */
+        @media (max-width: 639px) {
+            button { min-height: 40px; }
+            header button, .compact-btn { min-height: 0; }
+            .modal-panel { width: calc(100% - 1.5rem); }
+        }
+    

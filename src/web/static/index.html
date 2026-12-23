@@ -1,0 +1,153 @@
+
+<!DOCTYPE html>
+<html lang="en" class="dark">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Wyze Sense Bridge — Control Panel</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+    <style>@@STYLE@@</style>
+</head>
+<body class="bg-slate-950 text-slate-100 min-h-screen flex flex-col">
+    <header class="border-b border-slate-800 bg-slate-900/50 backdrop-blur sticky top-0 z-50">
+        <div class="max-w-5xl w-full mx-auto px-3 sm:px-6 py-2.5 sm:py-3 flex items-center justify-between gap-2">
+            <div class="flex items-center space-x-2 sm:space-x-3 min-w-0">
+                <span class="text-xl sm:text-2xl">📡</span>
+                <h1 class="text-base sm:text-xl font-bold tracking-tight text-teal-400 truncate"><span class="sm:hidden">WyzeSense</span><span class="hidden sm:inline">Wyze Sense Bridge</span></h1>
+                <span class="hidden sm:inline text-xs text-slate-400 font-mono">v@@VERSION@@</span>
+            </div>
+            <div class="flex items-center gap-1.5 sm:gap-2.5 shrink-0">
+                <button onclick="loadDongles()" title="Refresh" aria-label="Refresh" class="inline-flex items-center justify-center gap-1 h-8 bg-slate-800 hover:bg-slate-700 border border-slate-700 px-2.5 sm:px-3 rounded-full text-xs font-semibold leading-none text-slate-300 transition">
+                    <span class="text-sm leading-none">↻</span><span class="hidden sm:inline">Refresh</span>
+                </button>
+                <button id="updates-btn" onclick="openOtaManager('updates')" class="inline-flex items-center gap-1.5 h-8 bg-slate-800 hover:bg-slate-700 border border-slate-700 px-2.5 sm:px-3 rounded-full text-xs font-semibold leading-none text-slate-300 transition">
+                    <span class="leading-none">⬆️</span><span id="updates-btn-text">OTA</span>
+                </button>
+                <div class="inline-flex items-center space-x-1.5 sm:space-x-2 h-8 bg-slate-800 border border-transparent px-2.5 sm:px-3 rounded-full text-xs font-semibold leading-none text-slate-400" id="header-badge">
+                    <span class="w-2 h-2 rounded-full bg-slate-600" id="status-dot"></span>
+                    <span id="status-text">Connecting...</span>
+                </div>
+            </div>
+        </div>
+    </header>
+
+    <main class="flex-1 max-w-5xl w-full mx-auto px-3 sm:px-6 py-4 sm:py-6 flex flex-col gap-4 sm:gap-5">
+        <div id="dongles-container" class="space-y-4">
+            <div class="text-center text-sm text-slate-500 py-12">Loading devices...</div>
+        </div>
+    </main>
+
+    <footer class="border-t border-slate-800 bg-slate-900/20 py-3">
+        <div class="max-w-5xl w-full mx-auto px-4 sm:px-6 text-center text-xs text-slate-500">
+            Wyze Sense to MQTT Bridge (Rust) <span class="font-mono text-slate-400">v@@VERSION@@@@GIT_SUFFIX@@</span> — Multi-Dongle WebSocket Architecture
+        </div>
+    </footer>
+
+    <div id="rename-modal" class="modal-backdrop" onmousedown="this.dataset.bd=(event.target===this?'1':'')" onclick="if(event.target===this&&this.dataset.bd==='1')closeRename()">
+        <div class="modal-panel p-5">
+            <div class="flex items-center justify-between mb-1">
+                <h3 id="rename-title" class="font-bold text-base text-teal-400">✏️ Rename</h3>
+                <button onclick="closeRename()" class="text-slate-500 hover:text-slate-300 text-xl leading-none px-2">✕</button>
+            </div>
+            <div class="text-xs text-slate-500 font-mono mb-4" id="rename-subtitle"></div>
+            <label class="block text-[10px] uppercase tracking-wide text-slate-600 mb-1">Name</label>
+            <input id="rename-input" maxlength="64" autocomplete="off" class="w-full bg-slate-950 border border-slate-800 text-sm rounded-xl px-3 py-2.5 focus:outline-none focus:border-teal-500" onkeydown="if(event.key==='Enter'){event.preventDefault();saveRename()}else if(event.key==='Escape')closeRename()">
+            <div class="mt-1 text-[11px] text-rose-400 hidden" id="rename-error">A name is required.</div>
+            <div class="flex justify-end gap-2 mt-5">
+                <button onclick="closeRename()" class="py-2 px-4 bg-slate-800 hover:bg-slate-700 text-slate-300 text-sm font-semibold rounded-xl border border-slate-700">Cancel</button>
+                <button onclick="saveRename()" class="py-2 px-4 bg-teal-600 hover:bg-teal-500 text-white text-sm font-semibold rounded-xl">Save</button>
+            </div>
+        </div>
+    </div>
+
+    <div id="sensor-cfg-modal" class="modal-backdrop" onmousedown="this.dataset.bd=(event.target===this?'1':'')" onclick="if(event.target===this&&this.dataset.bd==='1')closeSensorCfg()">
+        <div class="w-full max-w-2xl rounded-2xl border border-slate-800 bg-slate-950 shadow-2xl overflow-hidden max-h-[90vh] flex flex-col">
+            <div class="flex items-center justify-between px-5 py-4 border-b border-slate-800">
+                <div>
+                    <h3 id="scfg-title" class="text-base font-bold text-white">Sensor Configuration</h3>
+                    <div id="scfg-sub" class="text-xs text-slate-400 mt-0.5"></div>
+                </div>
+                <button onclick="closeSensorCfg()" class="text-slate-500 hover:text-slate-300 text-xl leading-none px-1">&times;</button>
+            </div>
+            <div id="scfg-body" class="p-5 space-y-4 overflow-y-auto text-xs text-slate-300"></div>
+            <div class="flex flex-wrap items-center justify-between gap-2 px-5 py-3.5 border-t border-slate-800 bg-slate-900/40">
+                <div class="flex flex-wrap items-center gap-1.5">
+                    <button onclick="scfgAction('identify')" class="py-1.5 px-2.5 bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold rounded-lg border border-slate-700 transition">💡 Identify</button>
+                    <button onclick="scfgRefresh()" class="py-1.5 px-2.5 bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold rounded-lg border border-slate-700 transition">↻ Read</button>
+                    <button onclick="scfgResetAll()" class="py-1.5 px-2.5 bg-amber-950/40 hover:bg-amber-900/50 text-amber-300 text-xs font-semibold rounded-lg border border-amber-900/60 transition">↺ Reset Defaults</button>
+                    <button onclick="scfgAction('reboot')" class="py-1.5 px-2.5 bg-rose-950/40 hover:bg-rose-900/50 text-rose-300 text-xs font-semibold rounded-lg border border-rose-900/60 transition">⚡ Reboot</button>
+                </div>
+                <div class="flex items-center gap-2">
+                    <button onclick="closeSensorCfg()" class="py-2 px-3 bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold rounded-lg transition">Close</button>
+                    <button onclick="scfgSave()" class="py-2 px-4 bg-teal-600 hover:bg-teal-500 text-white text-xs font-semibold rounded-lg transition">Save &amp; Queue</button>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <div id="ota-confirm-modal" class="modal-backdrop" style="z-index:60" onmousedown="this.dataset.bd=(event.target===this?'1':'')" onclick="if(event.target===this&&this.dataset.bd==='1')closeOtaConfirm()">
+        <div class="modal-panel wide p-5">
+            <div class="flex items-center justify-between mb-2">
+                <h3 id="ota-confirm-title" class="font-bold text-base text-emerald-400">⬆️ Confirm Firmware Update</h3>
+                <button onclick="closeOtaConfirm()" class="text-slate-500 hover:text-slate-300 text-xl leading-none px-2">✕</button>
+            </div>
+            <div id="ota-confirm-body" class="text-xs text-slate-300 space-y-3"></div>
+            <div id="ota-confirm-actions" class="flex flex-wrap justify-end gap-2 mt-5"></div>
+        </div>
+    </div>
+
+    <div id="ota-manager-modal" class="modal-backdrop" onmousedown="this.dataset.bd=(event.target===this?'1':'')" onclick="if(event.target===this&&this.dataset.bd==='1')closeOtaManager()">
+        <div class="modal-panel wide p-4 sm:p-5">
+            <div class="flex items-center justify-between gap-2 mb-1.5">
+                <h3 class="font-bold text-base text-teal-400 truncate">⬆️ Firmware &amp; OTA</h3>
+                <button onclick="closeOtaManager()" aria-label="Close" class="compact-btn inline-flex items-center justify-center w-8 h-8 rounded-lg text-slate-400 hover:text-slate-100 hover:bg-slate-800 text-lg leading-none shrink-0 transition">✕</button>
+            </div>
+            <div class="flex items-center justify-between gap-2 mb-3">
+                <div id="ota-manager-sub" class="text-[11px] text-slate-400 min-w-0 truncate"></div>
+                <button onclick="fwCheckCatalog()" class="compact-btn shrink-0 inline-flex items-center gap-1 h-7 px-2.5 bg-slate-800 hover:bg-slate-700 text-teal-300 text-[11px] font-semibold rounded-lg border border-slate-700 transition">↻ Check</button>
+            </div>
+            <div class="flex items-center gap-1.5 overflow-x-auto border-b border-slate-800 pb-2.5 mb-3.5 text-xs" id="ota-manager-tabs"></div>
+            <div id="ota-manager-body" class="space-y-3.5"></div>
+        </div>
+    </div>
+
+    <div id="pair-confirm-modal" class="modal-backdrop" onmousedown="this.dataset.bd=(event.target===this?'1':'')" onclick="if(event.target===this&&this.dataset.bd==='1')closePairConfirm()">
+        <div class="modal-panel p-5">
+            <div class="flex items-center justify-between mb-1">
+                <h3 id="pair-confirm-title" class="font-bold text-base text-teal-400">✅ Sensor paired</h3>
+                <button onclick="closePairConfirm()" class="text-slate-500 hover:text-slate-300 text-xl leading-none px-2">✕</button>
+            </div>
+            <p id="pair-confirm-subtitle" class="text-xs text-slate-500 mb-4">The following sensor was just paired. Check the details before you put it to use.</p>
+            <div id="pair-confirm-list" class="flex flex-col gap-2"></div>
+            <div class="flex justify-end gap-2 mt-5">
+                <button onclick="closePairConfirm()" class="py-2 px-4 bg-teal-600 hover:bg-teal-500 text-white text-sm font-semibold rounded-xl">Done</button>
+            </div>
+        </div>
+    </div>
+
+    <div id="roaming-join-modal" class="modal-backdrop" onmousedown="this.dataset.bd=(event.target===this?'1':'')" onclick="if(event.target===this&&this.dataset.bd==='1')closeRoamingJoinModal()">
+        <div class="modal-panel p-5">
+            <div class="flex items-center justify-between mb-2">
+                <h3 id="roaming-join-title" class="font-bold text-base text-amber-400">🔄 Join Roaming Network</h3>
+                <button onclick="closeRoamingJoinModal()" class="text-slate-500 hover:text-slate-300 text-xl leading-none px-2">✕</button>
+            </div>
+            <div id="roaming-join-body" class="text-xs text-slate-300 space-y-3"></div>
+            <div id="roaming-join-actions" class="flex flex-wrap justify-end gap-2 mt-5"></div>
+        </div>
+    </div>
+
+    <div id="generic-modal" class="modal-backdrop" onmousedown="this.dataset.bd=(event.target===this?'1':'')" onclick="if(event.target===this&&this.dataset.bd==='1')closeModal()">
+        <div class="modal-panel p-5">
+            <div class="flex items-center justify-between mb-3">
+                <h3 id="generic-modal-title" class="font-bold text-base text-slate-100"></h3>
+                <button onclick="closeModal()" class="text-slate-500 hover:text-slate-300 text-xl leading-none px-2">✕</button>
+            </div>
+            <div id="generic-modal-body"></div>
+        </div>
+    </div>
+
+    <script>@@SCRIPT@@</script>
+</body>
+</html>
+

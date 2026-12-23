@@ -40,7 +40,8 @@ Several agents may work here at once, with the user (HclX) reviewing. Read this 
 | `src/roaming/` | Multi-gateway roaming (`mod.rs`: owners, handovers, primary network onboarding, cross-PAN target picking) & Secured Link key management (`seclink.rs`) |
 | `src/firmware/` | Dongle install/restore, relay updates, catalog/policy, sensor OTA waves (`sensors.rs`), and sensor config shadow / downlink actions / `0x2A` enrollment / `0x08` migration (`sensor_cfg.rs`) |
 | `src/gateway/mqtt.rs` | MQTT and Home Assistant discovery |
-| `src/web/server.rs` | REST API, WebSocket bridge, and the dashboard (inline HTML/JS, Tailwind from a CDN) |
+| `src/web/` | The web interface: start and routes (`server.rs`), the WebSocket bridge (`bridge.rs`), and the REST API by area (`gateways.rs`, `sensors.rs`, `roaming.rs`, `firmware.rs`) |
+| `src/web/static/` | The dashboard: `index.html`, `dashboard.css`, `dashboard.js` (Tailwind from a CDN), joined into one page and built into the binary |
 | `src/config/` | `config.yaml`, `sensors.yaml`, `dongles.yaml`, `state.yaml` |
 | `tests/` | Integration tests, using `transport::virtual_dongle::VirtualDongle` and `ows_host::sim::SimDongle` instead of hardware |
 
