@@ -265,7 +265,11 @@ async fn run_daemon(
         let mut mgr = sensor_manager.lock().unwrap();
         match mgr.load_all_from_state() {
             Ok(n) => info!("Loaded {} sensors from state.yaml", n),
-            Err(e) => warn!("Failed to load sensors from state: {}", e),
+            Err(e) => {
+                // Going on would overwrite the file with an empty state.
+                error!("Cannot use the saved sensor states: {}. Move or correct the file, then start again.", e);
+                std::process::exit(1);
+            }
         }
     }
 

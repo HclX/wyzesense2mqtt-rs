@@ -155,7 +155,14 @@ pub async fn start_web_server(
     firmware: Option<Arc<crate::firmware::Firmware>>,
     dongle_config_path: String,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let dongle_names = DonglesConfig::load_from_yaml(&dongle_config_path).unwrap_or_default();
+    let dongle_names = DonglesConfig::load_from_yaml(&dongle_config_path).unwrap_or_else(|e| {
+        tracing::error!(
+            "Could not read {}: {}. Gateway names are not used, and changes are not saved, until it is corrected and the daemon restarted.",
+            dongle_config_path,
+            e
+        );
+        DonglesConfig::default()
+    });
     let shared_state = Arc::new(WebState {
         engines,
         sensor_manager,

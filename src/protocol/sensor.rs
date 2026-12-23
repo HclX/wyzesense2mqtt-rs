@@ -1047,14 +1047,24 @@ impl SensorManager {
         stale_gws
     }
 
+    /// sensors.yaml, or nothing if it cannot be read. The file itself is left as it
+    /// is: `save_to_yaml_atomic` does not replace it until it is corrected.
+    fn load_config(&self) -> SensorsConfig {
+        SensorsConfig::load_from_yaml(&self.config_path).unwrap_or_else(|e| {
+            error!(
+                "Could not read {}: {}. Sensor names and timeouts are not used, and changes are not saved, until it is corrected.",
+                self.config_path, e
+            );
+            SensorsConfig { sensors: HashMap::new() }
+        })
+    }
+
     /// Load ALL sensors from state.yaml at startup. This is the single source of truth.
     /// Sensors are loaded with their persisted dongle_mac (if any).
     pub fn load_all_from_state(&mut self) -> Result<usize, Box<dyn std::error::Error>> {
-        let system_state = SystemState::load_from_yaml(&self.state_path).unwrap_or_default();
+        let system_state = SystemState::load_or_set_aside(&self.state_path)?;
         self.gateways = system_state.gateways.clone();
-        let sensors_config = SensorsConfig::load_from_yaml(&self.config_path).unwrap_or_else(|_| SensorsConfig {
-            sensors: HashMap::new(),
-        });
+        let sensors_config = self.load_config();
         let now = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
             .unwrap_or_default()
@@ -1125,12 +1135,10 @@ impl SensorManager {
     /// Load all sensors by merging the user config, the dynamic state config, and the NVRAM MAC list.
     pub fn load_sensors(&mut self, nvram_macs: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         // 1. Load user config (config/sensors.yaml)
-        let mut sensors_config = SensorsConfig::load_from_yaml(&self.config_path).unwrap_or_else(|_| SensorsConfig {
-            sensors: HashMap::new(),
-        });
+        let mut sensors_config = self.load_config();
 
         // 2. Load system state cache (config/state.yaml)
-        let system_state = SystemState::load_from_yaml(&self.state_path).unwrap_or_default();
+        let system_state = SystemState::load_or_set_aside(&self.state_path)?;
         let now = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
             .unwrap_or_default()
@@ -1215,7 +1223,9 @@ impl SensorManager {
         // If new sensors were auto-populated, save sensors.yaml back to disk atomically
         if config_changed {
             info!("Auto-generating sensors.yaml with stub entries for newly discovered NVRAM sensors.");
-            sensors_config.save_to_yaml_atomic(&self.config_path)?;
+            if let Err(e) = sensors_config.save_to_yaml_atomic(&self.config_path) {
+                error!("Could not save the new sensors: {}", e);
+            }
         }
 
         // Also save loaded sensors back to system state cache to ensure consistency
@@ -1255,7 +1265,7 @@ impl SensorManager {
     /// Reserved for Phase 5 disconnect handling.
     #[allow(dead_code)]
     pub fn load_state_orphans(&mut self) -> Result<usize, Box<dyn std::error::Error>> {
-        let system_state = SystemState::load_from_yaml(&self.state_path).unwrap_or_default();
+        let system_state = SystemState::load_or_set_aside(&self.state_path)?;
         let now = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
             .unwrap_or_default()
@@ -1321,9 +1331,7 @@ impl SensorManager {
         let type_str = sensor_type.as_str();
         
         // 1. Load existing user configuration
-        let mut config = SensorsConfig::load_from_yaml(&self.config_path).unwrap_or_else(|_| SensorsConfig {
-            sensors: HashMap::new(),
-        });
+        let mut config = self.load_config();
 
         // 2. Determine settings: preserve existing custom metadata if re-pairing
         let (name, mut custom_timeout) = if let Some(existing) = config.sensors.get(&mac) {
@@ -1390,8 +1398,11 @@ impl SensorManager {
 
         self.sensors.insert(mac.clone(), sensor);
 
-        // 5. Save both configurations atomically to disk
-        config.save_to_yaml_atomic(&self.config_path)?;
+        // 5. Save both configurations atomically to disk. The sensor works without
+        // its entry in sensors.yaml, so a file with a mistake in it is no reason to refuse it.
+        if let Err(e) = config.save_to_yaml_atomic(&self.config_path) {
+            error!("Could not save the name of sensor {}: {}", mac, e);
+        }
         self.save_state_to_disk()?;
 
         Ok(())
@@ -1733,6 +1744,75 @@ mod tests {
         assert!(!m.dispatch_event(&evt), "and again, without registering it");
         assert_eq!(m.get_sensors().keys().collect::<Vec<_>>(), vec!["77BD514D"]);
         assert!(m.register_and_persist_sensor(evt.mac.clone(), SensorType::ContactV1, None).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A manager on files with these contents (none: no file), in a directory of its own.
+    fn manager_on(name: &str, config: Option<&str>, state: Option<&str>) -> (SensorManager, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("w2m_{}_{}", name, std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for (file, text) in [("sensors.yaml", config), ("state.yaml", state)] {
+            if let Some(t) = text {
+                std::fs::write(dir.join(file), t).unwrap();
+            }
+        }
+        let path = |f: &str| dir.join(f).to_string_lossy().to_string();
+        (SensorManager::new(path("sensors.yaml"), path("state.yaml")), dir)
+    }
+
+    const STATE_YAML: &str =
+        "sensors:\n  77BD514D:\n    mac: 77BD514D\n    sensor_type: switch\n    last_seen: 1\n    signal: -60\n";
+    const BROKEN_YAML: &str = "sensors:\n  77BD514D:\n    name: \"Front door\n   timeout_sec: 60\n";
+
+    #[test]
+    fn a_state_file_that_cannot_be_read_is_kept() {
+        let (mut m, dir) = manager_on("state_broken", None, Some(BROKEN_YAML));
+        assert_eq!(m.load_all_from_state().unwrap(), 0);
+        let mut evt = alarm_event(1);
+        evt.sensor_type = SensorType::ContactV1;
+        assert!(m.dispatch_event(&evt));
+        let kept: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|f| f.unwrap().path())
+            .filter(|p| p.to_string_lossy().contains("state.yaml.corrupt-"))
+            .collect();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(std::fs::read_to_string(&kept[0]).unwrap(), BROKEN_YAML);
+        assert_eq!(SystemState::load_from_yaml(dir.join("state.yaml")).unwrap().sensors.len(), 1, "a new one is written");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_sensors_file_with_a_mistake_is_not_touched_until_corrected() {
+        let (mut m, dir) = manager_on("config_broken", Some(BROKEN_YAML), Some(STATE_YAML));
+        let config = || std::fs::read_to_string(dir.join("sensors.yaml")).unwrap();
+        assert_eq!(m.load_all_from_state().unwrap(), 1, "the sensors still work");
+        m.load_sensors(&["77BD514D".to_string(), "77C6853E".to_string()]).unwrap();
+        let mut evt = alarm_event(1);
+        evt.sensor_type = SensorType::ContactV1;
+        assert!(m.dispatch_event(&evt), "a new sensor is taken on");
+        assert!(m.rename_sensor("77BD514D", "Back door").is_err());
+        assert_eq!(config(), BROKEN_YAML);
+
+        let fixed = "sensors:\n  77BD514D:\n    name: Front door\n    timeout_sec: 60\n";
+        std::fs::write(dir.join("sensors.yaml"), fixed).unwrap();
+        m.reload_config().unwrap();
+        assert_eq!(m.get_sensors()["77BD514D"].friendly_name, "Front door");
+        m.rename_sensor("77BD514D", "Back door").unwrap();
+        assert!(config().contains("Back door"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_first_start_without_files_is_clean() {
+        let (mut m, dir) = manager_on("first_start", None, None);
+        assert_eq!(m.load_all_from_state().unwrap(), 0);
+        m.load_sensors(&["77BD514D".to_string()]).unwrap();
+        let mut files: Vec<_> =
+            std::fs::read_dir(&dir).unwrap().map(|f| f.unwrap().file_name().into_string().unwrap()).collect();
+        files.sort();
+        assert_eq!(files, ["sensors.yaml", "state.yaml"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

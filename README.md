@@ -342,7 +342,12 @@ Local dongles can be plugged in and out while the daemon runs. It checks for the
 
 An OpenWyzeSense dongle can also hang while still plugged in: its radio chip stops answering, while its USB chip keeps the device attached (seen with v0.2.4, which has no watchdog yet). When such a dongle has sent nothing for 30 seconds, the daemon asks it for its version. If it stays silent for a minute, the daemon marks it offline (dashboard and MQTT) and resets it through its bootloader, which restarts its firmware without writing anything, then attaches it again. A dongle that keeps hanging is reset at most every 2 minutes at first, then less often, up to every 30 minutes. A dongle in a firmware job or a sensor update is never probed or reset, and stock dongles aren't watched: stock firmware hasn't shown this hang, and it blinks its LED on every version request.
 
-### 3. Capturing raw data for debugging
+### 3. Sensor names or states are gone after an edit or a crash
+A file that cannot be read is never overwritten; the log names it and the reason.
+*   `config/sensors.yaml` or the gateway names file: correct the mistake, then restart the daemon. Until then the sensors keep working, but without their names and timeouts, and renaming is refused.
+*   `state/state.yaml`: the daemon moves it to `state.yaml.corrupt-<time>` and starts without the saved states; they return with each sensor's next report.
+
+### 4. Capturing raw data for debugging
 To capture raw USB packet logs, increase log verbosity in `config.yaml`:
 ```yaml
 logging:
