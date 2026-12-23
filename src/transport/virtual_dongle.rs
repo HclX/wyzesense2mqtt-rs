@@ -549,15 +549,15 @@ impl VirtualDongle {
         self.transport.enqueue_read(&pkt.to_bytes());
     }
 
-    /// Inject a heartbeat event.
+    /// Inject a heartbeat event, repeating `state`.
     pub fn inject_heartbeat_event(
         &self, mac: &str, sensor_type: SensorType,
-        battery: u8, rssi: u8,
+        state: u8, battery: u8, rssi: u8,
     ) {
         let payload = self.build_alarm1_payload(
             DongleEvent::EVENT_TYPE_HEARTBEAT,
             mac, sensor_type,
-            &[0x02, battery, 0x00, 0x00, 0x00, 0x00, 0x0B, rssi],
+            &[0x02, battery, 0x00, 0x00, state, 0x00, 0x0B, rssi],
         );
         let pkt = Packet::new_async(0x19, payload);
         self.transport.enqueue_read(&pkt.to_bytes());
@@ -568,8 +568,9 @@ impl VirtualDongle {
         &self, mac: &str, temperature: f32, humidity: u8,
         battery: u8, rssi: u8,
     ) {
-        let temp_hi = temperature.trunc() as i8;
-        let temp_lo = ((temperature.fract()) * 100.0) as u8;
+        let centi = (temperature * 100.0).round() as i16;
+        let temp_hi = (centi / 100) as i8;
+        let temp_lo = (centi % 100) as i8;
 
         let remaining = vec![
             0x01,       // die temperature
@@ -577,7 +578,7 @@ impl VirtualDongle {
             0x00,       // marker
             0x03,       // marker for climate
             temp_hi as u8,
-            temp_lo,
+            temp_lo as u8,
             humidity,
             0x00, 0x0C, // event sequence
             rssi,

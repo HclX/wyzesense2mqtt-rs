@@ -241,7 +241,7 @@ fn a_sensor_heard_by_two_gateways_stays_with_the_one_that_hears_it_best() {
         timestamp: std::time::SystemTime::now(),
         sensor_type: SensorType::ContactV1,
         event_type: 0xA2,
-        data: TelemetryData::Heartbeat { battery: 100, rssi, die_temperature_c: 20, event_sequence: 1 },
+        data: TelemetryData::Heartbeat { battery: 100, state: 0, rssi, die_temperature_c: 20, event_sequence: 1 },
         dongle_mac: Some(gw.into()),
         overheard_short: None,
     };

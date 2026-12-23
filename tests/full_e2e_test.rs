@@ -121,7 +121,7 @@ async fn test_multi_dongle_sensor_isolation() {
     assert_eq!(event.mac, "SENSOR_A");
 
     // Inject heartbeat on DONGLE_B's sensor — verify isolation
-    dongle_b.inject_heartbeat_event("SENSOR_B", SensorType::MotionV2, 0x64, 40);
+    dongle_b.inject_heartbeat_event("SENSOR_B", SensorType::MotionV2, 0, 0x64, 40);
     let event = harness.expect_event(3000).await
         .expect("Should receive heartbeat from DONGLE_B");
     assert_eq!(event.mac, "SENSOR_B");
@@ -264,17 +264,23 @@ async fn test_alarm_state_change_open_close() {
     assert!(sensor.battery_pct.is_some(), "Battery should be computed");
     assert_eq!(sensor.rssi_dbm, -60);
 
-    // Inject heartbeat: state should NOT change
-    dongle.inject_heartbeat_event("SENSOR01", SensorType::ContactV2, 0x5A, 60);
+    // Inject heartbeat: it repeats the state
+    dongle.inject_heartbeat_event("SENSOR01", SensorType::ContactV2, 1, 0x5A, 60);
     let hb_event = harness.expect_event(3000).await.expect("heartbeat event");
     sensor.update_from_event(&hb_event).unwrap();
-    assert_eq!(sensor.get_state_payload()["state"], "open", "Heartbeat should not change state");
+    assert_eq!(sensor.get_state_payload()["state"], "open", "the heartbeat agrees");
 
     // Inject alarm: door closes
     dongle.inject_alarm_event("SENSOR01", SensorType::ContactV2, 0, 0x5A, 60);
     let close_event = harness.expect_event(3000).await.expect("close event");
     sensor.update_from_event(&close_event).unwrap();
     assert_eq!(sensor.get_state_payload()["state"], "closed");
+
+    // The door opens and that event is lost: the next heartbeat tells
+    dongle.inject_heartbeat_event("SENSOR01", SensorType::ContactV2, 1, 0x5A, 60);
+    let hb_event = harness.expect_event(3000).await.expect("heartbeat event");
+    sensor.update_from_event(&hb_event).unwrap();
+    assert_eq!(sensor.get_state_payload()["state"], "open");
 }
 
 // ---------------------------------------------------------------------------

@@ -98,6 +98,10 @@ impl std::str::FromStr for SensorType {
 pub enum TelemetryData {
     Heartbeat {
         battery: u8,
+        /// The state byte: contact sensors send whether they are open, OpenWyzeSense
+        /// motion sensors whether they are active. Stock motion sensors send the PIR
+        /// pin as it is at that moment, leak sensors whether a probe is plugged in.
+        state: u8,
         /// RSSI in negative dBm. Dongle-appended — NOT part of the sensor's
         /// transmitted RF payload; measured by the dongle during reception.
         rssi: i8,
@@ -195,6 +199,23 @@ pub struct DongleEvent {
     pub overheard_short: Option<u16>,
 }
 
+/// A gateway clock before this (2020-01-01) was never set.
+const CLOCK_SET_MS: u64 = 1_577_836_800_000;
+/// How far a gateway clock may run ahead of ours.
+const CLOCK_AHEAD: Duration = Duration::from_secs(300);
+
+/// When a report came in, by the gateway's clock; `now` if that clock is not
+/// set yet (it starts at 1970) or runs ahead of ours.
+fn report_time(gateway_ms: u64, now: SystemTime) -> SystemTime {
+    if gateway_ms < CLOCK_SET_MS {
+        return now;
+    }
+    match SystemTime::UNIX_EPOCH.checked_add(Duration::from_millis(gateway_ms)) {
+        Some(t) if t <= now + CLOCK_AHEAD => t.min(now),
+        _ => now,
+    }
+}
+
 impl DongleEvent {
     pub const EVENT_TYPE_HEARTBEAT: u8 = 0xA1;
     pub const EVENT_TYPE_ALARM: u8 = 0xA2;
@@ -249,7 +270,7 @@ impl DongleEvent {
         let mac = String::from_utf8(mac_bytes.to_vec())
             .map_err(|_| "Invalid MAC characters (non-UTF8)")?;
         let sensor_type = SensorType::from(sensor_type_val);
-        let timestamp = SystemTime::UNIX_EPOCH + Duration::from_millis(timestamp_ms);
+        let timestamp = report_time(timestamp_ms, SystemTime::now());
         let remaining = &payload[18..];
 
         // Common `remaining` byte layout pattern shared by 0xA1, 0xA2, and 0xE8:
@@ -275,7 +296,7 @@ impl DongleEvent {
                 //   [1] = battery voltage (AON_BATMON:BAT >> 3, voltage ≈ byte/32.0)
                 //   [2] = config flags (typically 0x00)
                 //   [3] = marker (constant 0x01)
-                //   [4] = state/flags
+                //   [4] = state, by sensor type (see TelemetryData::Heartbeat)
                 //   [5..7] = event sequence counter (16-bit BE, monotonic +1 per event)
                 //   [7] = RSSI (dongle-appended, negate for dBm)
                 if remaining.len() < 8 {
@@ -283,9 +304,10 @@ impl DongleEvent {
                 }
                 let die_temperature_c = remaining[0] as i8;
                 let battery = remaining[1];
+                let state = remaining[4];
                 let event_sequence = u16::from_be_bytes([remaining[5], remaining[6]]);
                 let rssi = (remaining[7] as i8).saturating_neg();
-                TelemetryData::Heartbeat { battery, rssi, die_temperature_c, event_sequence }
+                TelemetryData::Heartbeat { battery, state, rssi, die_temperature_c, event_sequence }
             }
             Self::EVENT_TYPE_ALARM => {
                 // 0xA2 Registration — AES-encrypted, 32B (2 blocks)
@@ -327,7 +349,8 @@ impl DongleEvent {
                 let die_temperature_c = remaining[0] as i8;
                 let battery = remaining[1];
                 let temp_hi = remaining[4] as i8;
-                let temp_lo = remaining[5];
+                // Hundredths, with the sign of the temperature: -5.25 is -5, -25
+                let temp_lo = remaining[5] as i8;
                 let humidity = remaining[6];
                 let event_sequence = u16::from_be_bytes([remaining[7], remaining[8]]);
                 // RSSI is the last byte, dongle-appended
@@ -497,5 +520,51 @@ mod tests {
         let event = DongleEvent::parse_scan(&payload).unwrap();
         assert_eq!(event.sensor_type, SensorType::ClimateV2);
         assert_eq!(event.data, TelemetryData::Scanned { version: 0 });
+    }
+
+    /// The payload of a 0x5319: gateway clock, event type, MAC, sensor type, data.
+    fn alarm1(clock_ms: u64, event_type: u8, sensor_type: u8, data: &[u8]) -> Vec<u8> {
+        let mut p = clock_ms.to_be_bytes().to_vec();
+        p.push(event_type);
+        p.extend(b"77C68193");
+        p.push(sensor_type);
+        p.extend(data);
+        p
+    }
+
+    #[test]
+    fn climate_temperatures_keep_their_sign() {
+        for centi in [-1000i16, -525, -199, -50, -1, 0, 50, 2235, 9999] {
+            let (hi, lo) = ((centi / 100) as i8, (centi % 100) as i8);
+            let p = alarm1(0, 0xE8, 0x07, &[20, 90, 0, 3, hi as u8, lo as u8, 45, 0, 7, 50]);
+            match DongleEvent::parse_alarm1(&p).unwrap().data {
+                TelemetryData::Climate { temperature, humidity, .. } => {
+                    assert!((temperature - centi as f32 / 100.0).abs() < 0.001, "{} read as {}", centi, temperature);
+                    assert_eq!(humidity, 45);
+                }
+                other => panic!("{:?}", other),
+            }
+        }
+    }
+
+    #[test]
+    fn heartbeats_carry_the_state_byte() {
+        let p = alarm1(0, 0xA1, 0x0E, &[20, 90, 0, 1, 1, 0, 7, 50]);
+        assert!(matches!(
+            DongleEvent::parse_alarm1(&p).unwrap().data,
+            TelemetryData::Heartbeat { state: 1, event_sequence: 7, .. }
+        ));
+    }
+
+    #[test]
+    fn a_gateway_clock_that_is_not_set_or_runs_ahead_is_not_used() {
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        let ms = 1_800_000_000_000u64;
+        assert_eq!(report_time(0, now), now);
+        assert_eq!(report_time(3_600_000, now), now, "an hour after 1970: the gateway just started");
+        assert_eq!(report_time(ms + 86_400_000, now), now, "a day ahead");
+        assert_eq!(report_time(u64::MAX, now), now);
+        assert_eq!(report_time(ms + 2_000, now), now, "a little ahead: never later than now");
+        assert_eq!(report_time(ms - 7_200_000, now), now - Duration::from_secs(7200), "sent on from a buffer");
     }
 }
