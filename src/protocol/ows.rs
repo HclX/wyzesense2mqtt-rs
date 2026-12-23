@@ -259,11 +259,7 @@ pub fn parse_get_sensor(p: &[u8]) -> Result<(u8, u8, Option<NvSensor>), String> 
         return Err(format!("short get-sensor reply: {:02x?}", p));
     }
     let mac = String::from_utf8(p[7..15].to_vec()).map_err(|_| "non-ASCII MAC in sensor table".to_string())?;
-    Ok((
-        count,
-        index,
-        Some(NvSensor { mac, short: u16::from_le_bytes([p[15], p[16]]), sensor_type: p[17] }),
-    ))
+    Ok((count, index, Some(NvSensor { mac, short: u16::from_le_bytes([p[15], p[16]]), sensor_type: p[17] })))
 }
 
 /// Request payload for `OWS_NV_ADD_SENSOR`: `[0x06, 0x03, mac8, short_le16, type]`.
@@ -377,12 +373,7 @@ pub struct OwsVersion(pub u32);
 
 impl OwsVersion {
     pub const fn new(major: u8, minor: u8, patch: u8, commits: u8) -> Self {
-        Self(
-            ((major as u32) << 24)
-                | ((minor as u32) << 16)
-                | ((patch as u32) << 8)
-                | (commits as u32),
-        )
+        Self(((major as u32) << 24) | ((minor as u32) << 16) | ((patch as u32) << 8) | (commits as u32))
     }
 
     pub const fn major(self) -> u8 {
@@ -497,18 +488,8 @@ pub const KNOWN_BOARDS: &[BoardSpec] = &[
         short_name: Some("launchpad"),
         product: "sensor-launchpad",
     },
-    BoardSpec {
-        firmware_name: "Wyze Sense dongle",
-        slug: "wyze_dongle",
-        short_name: None,
-        product: "gateway-dongle",
-    },
-    BoardSpec {
-        firmware_name: "host",
-        slug: "host",
-        short_name: None,
-        product: "host",
-    },
+    BoardSpec { firmware_name: "Wyze Sense dongle", slug: "wyze_dongle", short_name: None, product: "gateway-dongle" },
+    BoardSpec { firmware_name: "host", slug: "host", short_name: None, product: "host" },
 ];
 
 /// Raw IEEE CRC-32 used by OpenWyzeSense (`boot_board_id(BOARD_NAME)`).
@@ -527,18 +508,13 @@ pub fn crc32_ieee(bytes: &[u8]) -> u32 {
 /// Looks up a known board by its `firmware_name`, `slug`, `short_name`, or `product`.
 pub fn board_spec_by_name(name: &str) -> Option<&'static BoardSpec> {
     KNOWN_BOARDS.iter().find(|spec| {
-        spec.firmware_name == name
-            || spec.slug == name
-            || spec.product == name
-            || spec.short_name == Some(name)
+        spec.firmware_name == name || spec.slug == name || spec.product == name || spec.short_name == Some(name)
     })
 }
 
 /// Looks up a known board by its 4-byte `board_id` (`CRC-32(BOARD_NAME)`).
 pub fn board_spec_of(board_id: u32) -> Option<&'static BoardSpec> {
-    KNOWN_BOARDS
-        .iter()
-        .find(|spec| crc32_ieee(spec.firmware_name.as_bytes()) == board_id)
+    KNOWN_BOARDS.iter().find(|spec| crc32_ieee(spec.firmware_name.as_bytes()) == board_id)
 }
 
 /// Computes the OpenWyzeSense `board_id` (`CRC-32(BOARD_NAME)`).
@@ -642,8 +618,7 @@ pub fn parse_sensor_info(p: &[u8]) -> Result<SensorInfo, String> {
     if pt[0] != 0xC4 {
         return Err(format!("unexpected sensor-info opcode 0x{:02X}", pt[0]));
     }
-    let mac = String::from_utf8(pt[1..9].to_vec())
-        .map_err(|_| "non-ASCII MAC in sensor-info".to_string())?;
+    let mac = String::from_utf8(pt[1..9].to_vec()).map_err(|_| "non-ASCII MAC in sensor-info".to_string())?;
     let schema = pt[9];
     let flags = pt[10];
     let slot = match flags & 0x03 {
@@ -659,9 +634,7 @@ pub fn parse_sensor_info(p: &[u8]) -> Result<SensorInfo, String> {
     let version_u32 = u32::from_be_bytes([pt[12], pt[13], pt[14], pt[15]]);
     let board_id = u32::from_be_bytes([pt[16], pt[17], pt[18], pt[19]]);
     let rssi = p[31] as i8;
-    let reported_at = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
+    let reported_at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
     Ok(SensorInfo {
         mac,
         schema,
@@ -742,14 +715,8 @@ pub fn parse_sensor_debug(p: &[u8]) -> Result<SensorDebug, String> {
         return Err(format!("bad sensor-debug length {} in {} bytes", len, p.len()));
     }
     let timestamp_ms = u64::from_be_bytes(p[1..9].try_into().unwrap());
-    let mac = String::from_utf8(p[9..17].to_vec())
-        .map_err(|_| "non-ASCII MAC in sensor-debug".to_string())?;
-    Ok(SensorDebug {
-        timestamp_ms,
-        mac,
-        data: p[18..18 + len].to_vec(),
-        rssi: p[18 + len] as i8,
-    })
+    let mac = String::from_utf8(p[9..17].to_vec()).map_err(|_| "non-ASCII MAC in sensor-debug".to_string())?;
+    Ok(SensorDebug { timestamp_ms, mac, data: p[18..18 + len].to_vec(), rssi: p[18 + len] as i8 })
 }
 
 /// Parses `OWS_SUB_GW_BOOT`: `[0x27, reset_source(1), radio_ok(1)]`.
@@ -828,8 +795,7 @@ pub fn parse_sensor_cmd_rsp(p: &[u8]) -> Result<SensorCmdRsp, String> {
         return Err(format!("bad sensor-cmd-rsp length {} in {} bytes", len, p.len()));
     }
     let timestamp_ms = u64::from_be_bytes(p[1..9].try_into().unwrap());
-    let mac = String::from_utf8(p[9..17].to_vec())
-        .map_err(|_| "non-ASCII MAC in sensor-cmd-rsp".to_string())?;
+    let mac = String::from_utf8(p[9..17].to_vec()).map_err(|_| "non-ASCII MAC in sensor-cmd-rsp".to_string())?;
     Ok(SensorCmdRsp {
         timestamp_ms,
         mac,
@@ -1078,7 +1044,10 @@ mod tests {
         p2.extend_from_slice(&rest);
         let info = parse_build_info(&p0, &p1, Some(&p2)).unwrap();
         assert_eq!(info.version, "0.0.0.47 V1.8 Gateway GW3U");
-        assert_eq!((info.product.as_str(), info.app.as_str(), info.board.as_str()), ("OpenWyzeSense", "gateway", "host"));
+        assert_eq!(
+            (info.product.as_str(), info.app.as_str(), info.board.as_str()),
+            ("OpenWyzeSense", "gateway", "host")
+        );
         assert_eq!(info.id, "0102030405060708");
         assert_eq!(parse_build_info(&p0, &p1, None).unwrap().version, "0.0.0.47 V1.8 Gateway ");
         p1[1] = 9;

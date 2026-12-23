@@ -1,8 +1,8 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::path::Path;
 use std::fs::{self, File};
-use std::io::{Write, Read};
+use std::io::{Read, Write};
+use std::path::Path;
 
 use crate::protocol::sensor::SensorState;
 
@@ -15,13 +15,13 @@ pub struct PersistedSensorState {
     pub battery: Option<u8>, // 0..100, None for mains-powered devices (e.g., Chime)
     #[serde(default)]
     pub battery_raw: Option<u8>,
-    pub signal: i8,          // RSSI dBm
+    pub signal: i8, // RSSI dBm
     #[serde(default)]
     pub die_temperature_c: Option<i8>,
     #[serde(default)]
     pub event_sequence: Option<u16>,
     #[serde(default)]
-    pub state: SensorState,  // Type-specific state (persisted)
+    pub state: SensorState, // Type-specific state (persisted)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dongle_mac: Option<String>, // Which dongle owns this sensor (None = unassociated)
     /// How strongly each gateway heard it last, and when (epoch seconds).
@@ -67,6 +67,23 @@ pub struct SystemState {
 }
 
 impl SystemState {
+    /// Loads the state; a file that cannot be read is moved aside and an empty
+    /// state is returned. An error means that it could not be moved either.
+    pub fn load_or_set_aside<P: AsRef<Path>>(path: P) -> Result<Self, Box<dyn std::error::Error>> {
+        let path = path.as_ref();
+        Self::load_from_yaml(path).or_else(|e| {
+            let kept = super::set_aside(path)
+                .map_err(|m| format!("{}: {} (and moving it aside failed: {})", path.display(), e, m))?;
+            tracing::error!(
+                "Could not read {}: {}. Starting without the saved sensor states; the file is kept as {}.",
+                path.display(),
+                e,
+                kept.display()
+            );
+            Ok(Self::default())
+        })
+    }
+
     pub fn load_from_yaml<P: AsRef<Path>>(path: P) -> Result<Self, Box<dyn std::error::Error>> {
         if !path.as_ref().exists() {
             return Ok(SystemState::default());
@@ -80,7 +97,7 @@ impl SystemState {
 
     pub fn save_to_yaml_atomic<P: AsRef<Path>>(&self, path: P) -> Result<(), Box<dyn std::error::Error>> {
         let path = path.as_ref();
-        
+
         // Automatically create parent directory if missing
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;

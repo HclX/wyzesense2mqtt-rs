@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use ows_host::sim::{self, SimDongle};
 use ows_host::HidTransport;
+use ows_host::sim::{self, SimDongle};
 use tokio::sync::mpsc;
 use wyzesense2mqtt_rs::engine::EnginesMap;
 use wyzesense2mqtt_rs::firmware::{Firmware, Job, JobKind, Opener, Step};
@@ -88,7 +88,8 @@ async fn ctx(tag: &str, chip: SimDongle, tamper: bool) -> Ctx {
     let source = release_dir(&dir, &sim::gateway_image("v0.2.4"), tamper);
     let chip = Arc::new(Mutex::new(chip));
     let shared = Arc::clone(&chip);
-    let opener: Opener = Arc::new(move |_p: &Path| Ok(Box::new(Shared(Arc::clone(&shared))) as Box<dyn HidTransport + Send>));
+    let opener: Opener =
+        Arc::new(move |_p: &Path| Ok(Box::new(Shared(Arc::clone(&shared))) as Box<dyn HidTransport + Send>));
     let firmware = Firmware::new(
         local.clone(),
         Arc::clone(&engines),
@@ -126,11 +127,7 @@ async fn wait_step(f: &Firmware, want: &[Step]) -> Job {
             if want.contains(&j.step) {
                 return j;
             }
-            assert!(
-                !(j.step == Step::Failed && !want.contains(&Step::Failed)),
-                "job failed: {:?}",
-                j.message
-            );
+            assert!(!(j.step == Step::Failed && !want.contains(&Step::Failed)), "job failed: {:?}", j.message);
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }

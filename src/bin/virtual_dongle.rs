@@ -17,17 +17,17 @@
 
 use std::collections::HashMap;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
-use tokio::sync::{mpsc, Mutex, Notify};
+use tokio::sync::{Mutex, Notify, mpsc};
 use tokio_tungstenite::{connect_async, tungstenite::protocol::Message};
-use tracing::{debug, error, info, warn, Level};
+use tracing::{Level, debug, error, info, warn};
 use tracing_subscriber::FmtSubscriber;
 
-use wyzesense2mqtt_rs::protocol::packet::{commands, Packet};
+use wyzesense2mqtt_rs::protocol::packet::{Packet, commands};
 use wyzesense2mqtt_rs::protocol::telemetry::{DongleEvent, SensorType};
 
 // ---------------------------------------------------------------------------
@@ -35,7 +35,7 @@ use wyzesense2mqtt_rs::protocol::telemetry::{DongleEvent, SensorType};
 // ---------------------------------------------------------------------------
 
 /// Top-level config file structure.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct VirtualDongleConfig {
     /// Dongle identity settings.
     #[serde(default)]
@@ -110,7 +110,6 @@ pub struct SensorConfig {
     pub rssi: u8,
 
     // --- Type-specific simulation state ---
-
     /// For contact/motion sensors: current state (open/closed or active/inactive).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state: Option<String>,
@@ -128,7 +127,6 @@ pub struct SensorConfig {
     pub leak_state: Option<String>,
 
     // --- Automation ---
-
     /// Auto-emit events at this interval (in seconds). Null = manual only.
     /// For motion sensors, auto-triggers motion→clear cycles.
     /// For contact sensors, auto-toggles open↔close.
@@ -138,15 +136,33 @@ pub struct SensorConfig {
 }
 
 // --- Serde defaults ---
-fn default_dongle_mac() -> String { "VIRTUAL1".into() }
-fn default_dongle_version() -> String { "V2.3.9".into() }
-fn default_gateway_url() -> String { "ws://127.0.0.1:8080/ws/bridge".into() }
-fn default_true() -> bool { true }
-fn default_reconnect_delay() -> u64 { 5 }
-fn default_log_level() -> String { "info".into() }
-fn default_sensor_type() -> String { "contact".into() }
-fn default_battery() -> u8 { 90 }
-fn default_rssi() -> u8 { 60 }
+fn default_dongle_mac() -> String {
+    "VIRTUAL1".into()
+}
+fn default_dongle_version() -> String {
+    "V2.3.9".into()
+}
+fn default_gateway_url() -> String {
+    "ws://127.0.0.1:8080/ws/bridge".into()
+}
+fn default_true() -> bool {
+    true
+}
+fn default_reconnect_delay() -> u64 {
+    5
+}
+fn default_log_level() -> String {
+    "info".into()
+}
+fn default_sensor_type() -> String {
+    "contact".into()
+}
+fn default_battery() -> u8 {
+    90
+}
+fn default_rssi() -> u8 {
+    60
+}
 
 impl Default for DongleConfig {
     fn default() -> Self {
@@ -156,29 +172,13 @@ impl Default for DongleConfig {
 
 impl Default for GatewayConfig {
     fn default() -> Self {
-        Self {
-            url: default_gateway_url(),
-            auth_token: None,
-            auto_reconnect: true,
-            reconnect_delay_secs: 5,
-        }
+        Self { url: default_gateway_url(), auth_token: None, auto_reconnect: true, reconnect_delay_secs: 5 }
     }
 }
 
 impl Default for LoggingConfig {
     fn default() -> Self {
         Self { level: default_log_level() }
-    }
-}
-
-impl Default for VirtualDongleConfig {
-    fn default() -> Self {
-        Self {
-            dongle: DongleConfig::default(),
-            gateway: GatewayConfig::default(),
-            logging: LoggingConfig::default(),
-            sensors: Vec::new(),
-        }
     }
 }
 
@@ -201,19 +201,17 @@ impl SensorConfig {
 impl VirtualDongleConfig {
     fn load(path: &PathBuf) -> Self {
         match std::fs::read_to_string(path) {
-            Ok(contents) => {
-                match serde_yaml::from_str(&contents) {
-                    Ok(config) => {
-                        info!("Loaded config from {}", path.display());
-                        config
-                    }
-                    Err(e) => {
-                        eprintln!("⚠ Error parsing config file {}: {}", path.display(), e);
-                        eprintln!("  Using defaults.");
-                        Self::default()
-                    }
+            Ok(contents) => match serde_yaml::from_str(&contents) {
+                Ok(config) => {
+                    info!("Loaded config from {}", path.display());
+                    config
                 }
-            }
+                Err(e) => {
+                    eprintln!("⚠ Error parsing config file {}: {}", path.display(), e);
+                    eprintln!("  Using defaults.");
+                    Self::default()
+                }
+            },
             Err(_) => {
                 info!("No config file found at {}. Using defaults.", path.display());
                 Self::default()
@@ -381,8 +379,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     println!("║  MAC:      {:8}                               ║", config.dongle.mac);
     println!("║  Version:  {:8}                               ║", config.dongle.version);
     println!("║  Gateway:  {:<40} ║", config.gateway.url);
-    println!("║  Sensors:  {:<40} ║",
-        format!("{} paired", config.sensors.len()));
+    println!("║  Sensors:  {:<40} ║", format!("{} paired", config.sensors.len()));
     println!("║  Config:   {:<40} ║", config_path.display());
     println!("╚══════════════════════════════════════════════════════╝");
     println!();
@@ -390,8 +387,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     if !config.sensors.is_empty() {
         println!("  Loaded sensors:");
         for s in &config.sensors {
-            println!("    • {} ({}, battery={}%, rssi={})",
-                s.mac, s.sensor_type, s.battery, s.rssi);
+            println!("    • {} ({}, battery={}%, rssi={})", s.mac, s.sensor_type, s.battery, s.rssi);
         }
         println!();
     }
@@ -430,7 +426,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
 async fn run_session(
     config: &VirtualDongleConfig,
-    config_path: &PathBuf,
+    config_path: &Path,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // Build WebSocket URL
     let mut ws_url = format!("{}?device=virtual-dongle", config.gateway.url);
@@ -446,7 +442,7 @@ async fn run_session(
     let ws_writer = Arc::new(Mutex::new(ws_writer));
 
     // Shared dongle state
-    let state = Arc::new(Mutex::new(DongleState::new(config.clone(), config_path.clone())));
+    let state = Arc::new(Mutex::new(DongleState::new(config.clone(), config_path.to_path_buf())));
 
     // Notify when scan mode is enabled (wakes up the CLI prompt)
     let scan_notify = Arc::new(Notify::new());
@@ -477,21 +473,19 @@ async fn run_session(
                         match Packet::parse(&buffer) {
                             Ok((pkt, consumed)) => {
                                 buffer.drain(..consumed);
-                                handle_command(
-                                    pkt,
-                                    &ws_writer_cmd,
-                                    &state_cmd,
-                                    &scan_notify_cmd,
-                                    &inject_tx_scan,
-                                ).await;
+                                handle_command(pkt, &ws_writer_cmd, &state_cmd, &scan_notify_cmd, &inject_tx_scan)
+                                    .await;
                             }
                             Err(e) => {
                                 if e.contains("too short") {
                                     break; // need more data
                                 } else {
                                     warn!("Packet parse error: {}", e);
-                                    if buffer.len() >= 2 { buffer.drain(..2); }
-                                    else { buffer.clear(); }
+                                    if buffer.len() >= 2 {
+                                        buffer.drain(..2);
+                                    } else {
+                                        buffer.clear();
+                                    }
                                 }
                             }
                         }
@@ -537,7 +531,9 @@ async fn run_session(
         let mut handles = Vec::new();
         for sensor in sensors {
             if let Some(interval) = sensor.auto_event_interval_secs {
-                if interval == 0 { continue; }
+                if interval == 0 {
+                    continue;
+                }
                 let tx = inject_tx_auto.clone();
                 let mac = dongle_mac.clone();
                 let s = sensor.clone();
@@ -548,7 +544,9 @@ async fn run_session(
                         event_seq = event_seq.wrapping_add(1);
                         let pkt = build_auto_event_packet(&mac, &s, event_seq);
                         info!("⏱ Auto-event for {} ({})", s.mac, s.sensor_type);
-                        if tx.send(pkt).await.is_err() { break; }
+                        if tx.send(pkt).await.is_err() {
+                            break;
+                        }
                     }
                 });
                 handles.push(handle);
@@ -557,7 +555,9 @@ async fn run_session(
 
         if handles.is_empty() {
             // No auto-event sensors — sleep forever (cancelled when session ends)
-            loop { tokio::time::sleep(std::time::Duration::from_secs(86400)).await; }
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(86400)).await;
+            }
         }
 
         // Wait for all auto-emitters (they run forever until the session ends)
@@ -595,10 +595,8 @@ async fn run_session(
                     Ok(0) | Err(_) => break,
                     Ok(_) => {
                         let trimmed = line.trim().to_string();
-                        if !trimmed.is_empty() {
-                            if line_tx.blocking_send(trimmed).is_err() {
-                                break;
-                            }
+                        if !trimmed.is_empty() && line_tx.blocking_send(trimmed).is_err() {
+                            break;
                         }
                     }
                 }
@@ -888,10 +886,14 @@ fn find_magic(buf: &[u8]) -> Option<usize> {
 /// Handle an incoming command packet from the gateway's Engine.
 async fn handle_command(
     pkt: Packet,
-    ws_writer: &Arc<Mutex<futures_util::stream::SplitSink<
-        tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
-        Message,
-    >>>,
+    ws_writer: &Arc<
+        Mutex<
+            futures_util::stream::SplitSink<
+                tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
+                Message,
+            >,
+        >,
+    >,
     state: &Arc<Mutex<DongleState>>,
     scan_notify: &Arc<Notify>,
     _inject_tx: &mpsc::Sender<Vec<u8>>,
@@ -943,7 +945,9 @@ async fn handle_command(
                 let mac_bytes = sensor_mac.as_bytes();
                 let mut payload = Vec::new();
                 payload.extend_from_slice(&mac_bytes[..std::cmp::min(mac_bytes.len(), 8)]);
-                while payload.len() < 8 { payload.push(b'0'); }
+                while payload.len() < 8 {
+                    payload.push(b'0');
+                }
                 let item_pkt = Packet::new_async(0x31, payload);
                 combined.extend_from_slice(&item_pkt.to_bytes());
             }
@@ -977,13 +981,13 @@ async fn handle_command(
 
         // --- Delete sensor ---
         commands::CMD_DELETE_SENSOR => {
-            if let Some(payload) = pkt.payload_bytes() {
-                if let Ok(sensor_mac) = String::from_utf8(payload.to_vec()) {
-                    let trimmed = sensor_mac.trim_end_matches('\0').to_string();
-                    info!("  Deleting sensor: {}", trimmed);
-                    let mut st = state.lock().await;
-                    st.remove_sensor(&trimmed);
-                }
+            if let Some(payload) = pkt.payload_bytes()
+                && let Ok(sensor_mac) = String::from_utf8(payload.to_vec())
+            {
+                let trimmed = sensor_mac.trim_end_matches('\0').to_string();
+                info!("  Deleting sensor: {}", trimmed);
+                let mut st = state.lock().await;
+                st.remove_sensor(&trimmed);
             }
             Some(Packet::new_async(0x26, vec![0x01]).to_bytes())
         }
@@ -995,8 +999,12 @@ async fn handle_command(
                 let data = &payload[10..];
                 let meaning = match data {
                     [0x03, 0xFF, 0xFF, 0x00] => "no action".to_string(),
-                    [0x03, mode, phase, flag] => format!("status mode={:02x} phase={:02x}{}", mode, phase,
-                        if *flag == 0xFF { " (enter PIN)" } else { " (done)" }),
+                    [0x03, mode, phase, flag] => format!(
+                        "status mode={:02x} phase={:02x}{}",
+                        mode,
+                        phase,
+                        if *flag == 0xFF { " (enter PIN)" } else { " (done)" }
+                    ),
                     [0x07, mode] => format!("profile mode={:02x}", mode),
                     [0x09, _] => "PIN rejected".to_string(),
                     [0x0B, mode, phase] => format!("motion ack mode={:02x} phase={:02x}", mode, phase),
@@ -1037,10 +1045,7 @@ async fn handle_command(
 // ---------------------------------------------------------------------------
 
 fn now_timestamp_bytes() -> [u8; 8] {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
     now.to_be_bytes()
 }
 
@@ -1054,18 +1059,20 @@ fn build_alarm_packet(_dongle_mac: &str, sensor_mac: &str, state: u8, battery: u
 
     let mac_bytes = sensor_mac.as_bytes();
     payload.extend_from_slice(&mac_bytes[..std::cmp::min(mac_bytes.len(), 8)]);
-    while payload.len() < 17 { payload.push(b'0'); }
+    while payload.len() < 17 {
+        payload.push(b'0');
+    }
 
     payload.push(SensorType::ContactV2.to_u8());
 
-    payload.push(0x01);    // die temperature
+    payload.push(0x01); // die temperature
     payload.push(battery); // battery raw
     payload.push(0x00);
     payload.push(0x00);
-    payload.push(state);   // 0=closed, 1=open
+    payload.push(state); // 0=closed, 1=open
     payload.push(0x00);
-    payload.push(0x0A);    // event sequence
-    payload.push(rssi);    // RSSI
+    payload.push(0x0A); // event sequence
+    payload.push(rssi); // RSSI
 
     Packet::new_async(0x19, payload).to_bytes()
 }
@@ -1080,24 +1087,33 @@ fn build_heartbeat_packet(_dongle_mac: &str, sensor_mac: &str, battery: u8, rssi
 
     let mac_bytes = sensor_mac.as_bytes();
     payload.extend_from_slice(&mac_bytes[..std::cmp::min(mac_bytes.len(), 8)]);
-    while payload.len() < 17 { payload.push(b'0'); }
+    while payload.len() < 17 {
+        payload.push(b'0');
+    }
 
     payload.push(SensorType::ContactV2.to_u8());
 
-    payload.push(0x02);    // die temp
+    payload.push(0x02); // die temp
     payload.push(battery); // battery raw
     payload.push(0x00);
     payload.push(0x00);
-    payload.push(0x00);    // state (inactive)
+    payload.push(0x00); // state (inactive)
     payload.push(0x00);
-    payload.push(0x0B);    // event sequence
-    payload.push(rssi);    // RSSI
+    payload.push(0x0B); // event sequence
+    payload.push(rssi); // RSSI
 
     Packet::new_async(0x19, payload).to_bytes()
 }
 
 /// Build a climate event packet.
-fn build_climate_packet(_dongle_mac: &str, sensor_mac: &str, temp: f32, humidity: u8, battery: u8, rssi: u8) -> Vec<u8> {
+fn build_climate_packet(
+    _dongle_mac: &str,
+    sensor_mac: &str,
+    temp: f32,
+    humidity: u8,
+    battery: u8,
+    rssi: u8,
+) -> Vec<u8> {
     let event_type = DongleEvent::EVENT_TYPE_CLIMATE;
     let mut payload = Vec::new();
 
@@ -1106,23 +1122,25 @@ fn build_climate_packet(_dongle_mac: &str, sensor_mac: &str, temp: f32, humidity
 
     let mac_bytes = sensor_mac.as_bytes();
     payload.extend_from_slice(&mac_bytes[..std::cmp::min(mac_bytes.len(), 8)]);
-    while payload.len() < 17 { payload.push(b'0'); }
+    while payload.len() < 17 {
+        payload.push(b'0');
+    }
 
     payload.push(SensorType::ClimateV2.to_u8());
 
     let temp_hi = temp.trunc() as i8;
     let temp_lo = ((temp.fract()) * 100.0) as u8;
 
-    payload.push(0x01);           // die temperature
-    payload.push(battery);        // battery
-    payload.push(0x00);           // marker
-    payload.push(0x03);           // marker for climate
-    payload.push(temp_hi as u8);  // temperature integer part
-    payload.push(temp_lo);        // temperature fractional part
-    payload.push(humidity);       // humidity
+    payload.push(0x01); // die temperature
+    payload.push(battery); // battery
+    payload.push(0x00); // marker
+    payload.push(0x03); // marker for climate
+    payload.push(temp_hi as u8); // temperature integer part
+    payload.push(temp_lo); // temperature fractional part
+    payload.push(humidity); // humidity
     payload.push(0x00);
-    payload.push(0x0C);           // event sequence
-    payload.push(rssi);           // RSSI
+    payload.push(0x0C); // event sequence
+    payload.push(rssi); // RSSI
 
     Packet::new_async(0x19, payload).to_bytes()
 }
@@ -1136,21 +1154,23 @@ fn build_leak_packet(_dongle_mac: &str, sensor_mac: &str, state: u8, battery: u8
 
     let mac_bytes = sensor_mac.as_bytes();
     payload.extend_from_slice(&mac_bytes[..std::cmp::min(mac_bytes.len(), 8)]);
-    while payload.len() < 9 { payload.push(b'0'); }
+    while payload.len() < 9 {
+        payload.push(b'0');
+    }
 
     payload.push(SensorType::LeakV2.to_u8());
 
-    payload.push(0x00);    // unk
-    payload.push(0x00);    // unk
+    payload.push(0x00); // unk
+    payload.push(0x00); // unk
     payload.push(battery); // battery [2]
-    payload.push(0x00);    // unk [3]
-    payload.push(0x00);    // unk [4]
-    payload.push(state);   // main leak state [5]
-    payload.push(0x00);    // probe state [6]
-    payload.push(0x00);    // probe available (0 = no probe) [7]
-    payload.push(0x00);    // unk [8]
-    payload.push(0x00);    // unk [9]
-    payload.push(rssi);    // RSSI [10]
+    payload.push(0x00); // unk [3]
+    payload.push(0x00); // unk [4]
+    payload.push(state); // main leak state [5]
+    payload.push(0x00); // probe state [6]
+    payload.push(0x00); // probe available (0 = no probe) [7]
+    payload.push(0x00); // unk [8]
+    payload.push(0x00); // unk [9]
+    payload.push(rssi); // RSSI [10]
 
     Packet::new_async(0x55, payload).to_bytes()
 }
@@ -1162,7 +1182,9 @@ fn build_keypad_packet(sensor_mac: &str, subtype: u8, data: &[u8], seq: u8, rssi
     let mut payload = vec![0xEA];
     let mac_bytes = sensor_mac.as_bytes();
     payload.extend_from_slice(&mac_bytes[..std::cmp::min(mac_bytes.len(), 8)]);
-    while payload.len() < 9 { payload.push(b'0'); }
+    while payload.len() < 9 {
+        payload.push(b'0');
+    }
     payload.push(SensorType::Keypad.to_u8());
     payload.push((data.len() + 6) as u8); // header(3) + subtype + data + constant + sequence
     payload.extend_from_slice(&[0x17, 0x87, 0x00]);
@@ -1176,9 +1198,7 @@ fn build_keypad_packet(sensor_mac: &str, subtype: u8, data: &[u8], seq: u8, rssi
 
 fn build_auto_event_packet(dongle_mac: &str, sensor: &SensorConfig, _seq: u8) -> Vec<u8> {
     match sensor.sensor_type.as_str() {
-        "motion" | "motionv2" => {
-            build_alarm_packet(dongle_mac, &sensor.mac, 1, sensor.battery, sensor.rssi)
-        }
+        "motion" | "motionv2" => build_alarm_packet(dongle_mac, &sensor.mac, 1, sensor.battery, sensor.rssi),
         "climate" => {
             // Add slight jitter to temperature for realism
             let temp = sensor.temperature.unwrap_or(22.0);

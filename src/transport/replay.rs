@@ -1,9 +1,9 @@
 use super::AsyncTransport;
-use async_trait::async_trait;
-use std::io::Result;
-use std::collections::{VecDeque, HashMap};
-use std::sync::{Arc, Mutex};
 use crate::protocol::packet::Packet;
+use async_trait::async_trait;
+use std::collections::{HashMap, VecDeque};
+use std::io::Result;
+use std::sync::{Arc, Mutex};
 use tokio::sync::Notify;
 
 #[derive(Clone)]
@@ -30,6 +30,12 @@ pub struct ReplayTransport {
 /// Answers a packet the host wrote with bytes to read back, or `None` to fall
 /// back to the registered responses.
 pub type Handler = Box<dyn FnMut(&Packet) -> Option<Vec<u8>> + Send>;
+
+impl Default for ReplayTransport {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl ReplayTransport {
     pub fn new() -> Self {
@@ -120,11 +126,12 @@ impl AsyncTransport for ReplayTransport {
                 let mut queue = self.read_queue.lock().unwrap();
                 if !queue.is_empty() {
                     let to_read = std::cmp::min(buf.len(), queue.len());
-                    for i in 0..to_read {
-                        buf[i] = queue.pop_front().unwrap();
+                    for (dst, byte) in buf.iter_mut().zip(queue.drain(..to_read)) {
+                        *dst = byte;
                     }
                     if to_read > 0 && tracing::enabled!(tracing::Level::TRACE) {
-                        let hex_str = buf[..to_read].iter().map(|b| format!("{:02X}", b)).collect::<Vec<String>>().join(",");
+                        let hex_str =
+                            buf[..to_read].iter().map(|b| format!("{:02X}", b)).collect::<Vec<String>>().join(",");
                         tracing::trace!("WIRE READ (MOCK) ({} bytes): [{}]", to_read, hex_str);
                     }
                     return Ok(to_read);
@@ -152,12 +159,11 @@ impl AsyncTransport for ReplayTransport {
                 return Ok(());
             }
             let mut resp_to_enqueue = self.handler.lock().unwrap().as_mut().and_then(|h| h(&pkt));
-            if resp_to_enqueue.is_none() {
-                if let Ok(mut resps) = self.responses.lock() {
-                    if let Some(queue) = resps.get_mut(&cmd) {
-                        resp_to_enqueue = queue.pop_front();
-                    }
-                }
+            if resp_to_enqueue.is_none()
+                && let Ok(mut resps) = self.responses.lock()
+                && let Some(queue) = resps.get_mut(&cmd)
+            {
+                resp_to_enqueue = queue.pop_front();
             }
             if resp_to_enqueue.is_none() {
                 resp_to_enqueue = self.persistent.lock().unwrap().get(&cmd).cloned();

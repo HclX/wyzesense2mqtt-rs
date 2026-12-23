@@ -8,7 +8,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
-use super::{unix_now, Firmware};
+use super::{Firmware, unix_now};
 use crate::protocol::ows::{self, SensorCmdRsp, TlvValue};
 
 /// Maximum sensors with an active pending config command per gateway at once,
@@ -31,10 +31,7 @@ pub struct PendingEnroll {
 }
 
 pub fn load_pending_enrollments(path: &Path) -> BTreeMap<String, PendingEnroll> {
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|s| serde_yaml::from_str(&s).ok())
-        .unwrap_or_default()
+    std::fs::read_to_string(path).ok().and_then(|s| serde_yaml::from_str(&s).ok()).unwrap_or_default()
 }
 
 pub fn save_pending_enrollments(path: &Path, map: &BTreeMap<String, PendingEnroll>) {
@@ -42,10 +39,10 @@ pub fn save_pending_enrollments(path: &Path, map: &BTreeMap<String, PendingEnrol
         let _ = std::fs::create_dir_all(parent);
     }
     let tmp = path.with_extension("tmp");
-    if let Ok(yaml) = serde_yaml::to_string(map) {
-        if std::fs::write(&tmp, yaml).is_ok() {
-            let _ = std::fs::rename(&tmp, path);
-        }
+    if let Ok(yaml) = serde_yaml::to_string(map)
+        && std::fs::write(&tmp, yaml).is_ok()
+    {
+        let _ = std::fs::rename(&tmp, path);
     }
 }
 
@@ -67,10 +64,7 @@ pub struct PendingMigration {
 }
 
 pub fn load_pending_migrations(path: &Path) -> BTreeMap<String, PendingMigration> {
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|s| serde_yaml::from_str(&s).ok())
-        .unwrap_or_default()
+    std::fs::read_to_string(path).ok().and_then(|s| serde_yaml::from_str(&s).ok()).unwrap_or_default()
 }
 
 pub fn save_pending_migrations(path: &Path, map: &BTreeMap<String, PendingMigration>) {
@@ -78,10 +72,10 @@ pub fn save_pending_migrations(path: &Path, map: &BTreeMap<String, PendingMigrat
         let _ = std::fs::create_dir_all(parent);
     }
     let tmp = path.with_extension("tmp");
-    if let Ok(yaml) = serde_yaml::to_string(map) {
-        if std::fs::write(&tmp, yaml).is_ok() {
-            let _ = std::fs::rename(&tmp, path);
-        }
+    if let Ok(yaml) = serde_yaml::to_string(map)
+        && std::fs::write(&tmp, yaml).is_ok()
+    {
+        let _ = std::fs::rename(&tmp, path);
     }
 }
 
@@ -183,10 +177,7 @@ pub struct SensorConfigView {
 }
 
 pub fn load_config_shadows(path: &Path) -> HashMap<String, SensorConfigShadow> {
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|t| serde_yaml::from_str(&t).ok())
-        .unwrap_or_default()
+    std::fs::read_to_string(path).ok().and_then(|t| serde_yaml::from_str(&t).ok()).unwrap_or_default()
 }
 
 pub fn save_config_shadows(path: &Path, map: &HashMap<String, SensorConfigShadow>) {
@@ -194,10 +185,10 @@ pub fn save_config_shadows(path: &Path, map: &HashMap<String, SensorConfigShadow
         let _ = std::fs::create_dir_all(parent);
     }
     let tmp = path.with_extension("tmp");
-    if let Ok(yaml) = serde_yaml::to_string(map) {
-        if std::fs::write(&tmp, yaml).is_ok() {
-            let _ = std::fs::rename(&tmp, path);
-        }
+    if let Ok(yaml) = serde_yaml::to_string(map)
+        && std::fs::write(&tmp, yaml).is_ok()
+    {
+        let _ = std::fs::rename(&tmp, path);
     }
 }
 
@@ -263,24 +254,14 @@ impl Firmware {
     }
 
     pub fn all_sensor_config_statuses(&self) -> HashMap<String, ConfigSyncStatus> {
-        self.sensor_configs
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|(k, v)| (k.clone(), v.status))
-            .collect()
+        self.sensor_configs.lock().unwrap().iter().map(|(k, v)| (k.clone(), v.status)).collect()
     }
 
     fn resolve_gateway_for_sensor(&self, mac: &str) -> Result<String, String> {
         let fallback_gw = {
             let mgr = self.local.sensor_manager.lock().unwrap();
-            let s = mgr
-                .get_sensors()
-                .get(mac)
-                .ok_or_else(|| format!("sensor {} is unknown", mac))?;
-            super::sensors::best_gateway(s)
-                .map(|(g, _)| g)
-                .or_else(|| s.dongle_mac.clone())
+            let s = mgr.get_sensors().get(mac).ok_or_else(|| format!("sensor {} is unknown", mac))?;
+            super::sensors::best_gateway(s).map(|(g, _)| g).or_else(|| s.dongle_mac.clone())
         };
         fallback_gw
             .as_deref()
@@ -337,9 +318,8 @@ impl Firmware {
             }
             entry.status = ConfigSyncStatus::PendingSync;
             entry.staged_gateway = Some(gw.clone());
-            entry.last_message = Some(
-                "Queued on gateway — applies on next event/heartbeat (or short-press button)".into(),
-            );
+            entry.last_message =
+                Some("Queued on gateway — applies on next event/heartbeat (or short-press button)".into());
             entry.updated_at = unix_now();
             let seqs: Vec<u8> = (0..frames.len()).map(|_| entry.alloc_seq()).collect();
             save_config_shadows(&self.sensor_configs_path, &map);
@@ -390,18 +370,11 @@ impl Firmware {
             save_config_shadows(&self.sensor_configs_path, &map);
             (s1, s2, s3)
         };
-        let mut engine = self
-            .engines
-            .lock()
-            .await
-            .get(&gw)
-            .cloned()
-            .ok_or_else(|| format!("gateway {} is not connected", gw))?;
+        let mut engine =
+            self.engines.lock().await.get(&gw).cloned().ok_or_else(|| format!("gateway {} is not connected", gw))?;
 
-        let ok1 = engine
-            .ows_send_sensor_cmd(&up, seq_list, ows::CMD_CFG_LIST, 0, &[])
-            .await
-            .map_err(|e| e.to_string())?;
+        let ok1 =
+            engine.ows_send_sensor_cmd(&up, seq_list, ows::CMD_CFG_LIST, 0, &[]).await.map_err(|e| e.to_string())?;
         // Split default query IDs into 2 compact GET requests so every response fits under 19 B.
         let mid = DEFAULT_QUERY_IDS.len() / 2;
         let ok2 = engine
@@ -420,12 +393,7 @@ impl Firmware {
         let up = mac.to_ascii_uppercase();
         // Guard disruptive REBOOT during active OTA or unconfirmed probation image (#78 / openwyzesense#119).
         if op == ows::CMD_REBOOT {
-            let ota_active = self
-                .pending_queue
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|q| q.mac == up && q.state.in_progress());
+            let ota_active = self.pending_queue.lock().unwrap().iter().any(|q| q.mac == up && q.state.in_progress());
             if ota_active {
                 return Err(format!("refusing REBOOT for {} while OTA is in progress", up));
             }
@@ -439,10 +407,7 @@ impl Firmware {
                 .and_then(|s| s.ows_info.as_ref())
                 .is_some_and(|i| !i.confirmed);
             if unconfirmed {
-                return Err(format!(
-                    "refusing REBOOT for {} while running an unconfirmed probation image",
-                    up
-                ));
+                return Err(format!("refusing REBOOT for {} while running an unconfirmed probation image", up));
             }
         }
         let gw = self.resolve_gateway_for_sensor(&up)?;
@@ -462,17 +427,9 @@ impl Firmware {
             save_config_shadows(&self.sensor_configs_path, &map);
             s
         };
-        let mut engine = self
-            .engines
-            .lock()
-            .await
-            .get(&gw)
-            .cloned()
-            .ok_or_else(|| format!("gateway {} is not connected", gw))?;
-        engine
-            .ows_send_sensor_cmd(&up, seq, op, 0, data)
-            .await
-            .map_err(|e| e.to_string())
+        let mut engine =
+            self.engines.lock().await.get(&gw).cloned().ok_or_else(|| format!("gateway {} is not connected", gw))?;
+        engine.ows_send_sensor_cmd(&up, seq, op, 0, data).await.map_err(|e| e.to_string())
     }
 
     /// Handles an asynchronous `OWS_SUB_SENSOR_CMD_RSP` (`0x29` / `APP_OWS_CMD_ACK` `0xC7`).
@@ -581,19 +538,16 @@ impl Firmware {
                             r
                         };
                         if let Some(m) = removed {
-                            if m.registered_on_target {
-                                if let Some(roaming) = self.roaming.clone() {
-                                    let target_gw = m.target_gateway.clone();
-                                    let mac = m.mac.clone();
-                                    tokio::spawn(async move {
-                                        if let Err(e) = roaming.remove_sensor_from_gateway(&target_gw, &mac).await {
-                                            warn!(
-                                                "Roaming migration cleanup failed for {} on {}: {}",
-                                                mac, target_gw, e
-                                            );
-                                        }
-                                    });
-                                }
+                            if m.registered_on_target
+                                && let Some(roaming) = self.roaming.clone()
+                            {
+                                let target_gw = m.target_gateway.clone();
+                                let mac = m.mac.clone();
+                                tokio::spawn(async move {
+                                    if let Err(e) = roaming.remove_sensor_from_gateway(&target_gw, &mac).await {
+                                        warn!("Roaming migration cleanup failed for {} on {}: {}", mac, target_gw, e);
+                                    }
+                                });
                             }
                             changed = true;
                         }
@@ -606,10 +560,7 @@ impl Firmware {
                         entry.updated_at = now;
                         changed = true;
                     }
-                    info!(
-                        "OWS sensor {} cmd op=0x{:02X} seq={} status={}",
-                        up, rsp.op, rsp.seq, rsp.status
-                    );
+                    info!("OWS sensor {} cmd op=0x{:02X} seq={} status={}", up, rsp.op, rsp.seq, rsp.status);
                 }
             }
             if changed {
@@ -638,10 +589,7 @@ impl Firmware {
             if prev_gw.as_deref() == Some(cur_gw.as_str()) {
                 continue;
             }
-            info!(
-                "Sensor {} roamed ({:?} -> {}); re-staging pending config",
-                mac, prev_gw, cur_gw
-            );
+            info!("Sensor {} roamed ({:?} -> {}); re-staging pending config", mac, prev_gw, cur_gw);
             if let Err(e) = self.set_sensor_config(&mac, desired, reset_all).await {
                 warn!("Failed to re-stage pending config for {} on {}: {}", mac, cur_gw, e);
             }
@@ -655,9 +603,7 @@ impl Firmware {
             let mut pruned = false;
             for (mac, entry) in map.iter_mut() {
                 let before = entry.pending_actions.len();
-                entry
-                    .pending_actions
-                    .retain(|a| now.saturating_sub(a.queued_at) < PENDING_ACTION_TTL_SECS);
+                entry.pending_actions.retain(|a| now.saturating_sub(a.queued_at) < PENDING_ACTION_TTL_SECS);
                 if entry.pending_actions.len() != before {
                     pruned = true;
                 }
@@ -689,11 +635,7 @@ impl Firmware {
             } else {
                 let mut map = self.sensor_configs.lock().unwrap();
                 if let Some(entry) = map.get_mut(&mac) {
-                    if let Some(a) = entry
-                        .pending_actions
-                        .iter_mut()
-                        .find(|a| a.op == act.op && a.seq == act.seq)
-                    {
+                    if let Some(a) = entry.pending_actions.iter_mut().find(|a| a.op == act.op && a.seq == act.seq) {
                         a.staged_gateway = cur_gw;
                     }
                     save_config_shadows(&self.sensor_configs_path, &map);
@@ -710,10 +652,7 @@ impl Firmware {
     /// Enqueue one (`Some(mac)`) or all unsecured OWS sensors (`None`) for zero-touch
     /// remote Secured Link provisioning (`OWS_SUB_PROVISION_KEY`, `0x2A`).
     pub async fn enroll_secured_sensors(&self, mac: Option<&str>) -> Result<serde_json::Value, String> {
-        let has_active_key = self
-            .roaming
-            .as_ref()
-            .is_some_and(|r| r.active_network_key().is_some());
+        let has_active_key = self.roaming.as_ref().is_some_and(|r| r.active_network_key().is_some());
         if !has_active_key {
             return Err("Secured Link network key is not active; configure a network key first".into());
         }
@@ -722,14 +661,9 @@ impl Firmware {
             let mgr = self.local.sensor_manager.lock().unwrap();
             if let Some(m) = mac {
                 let up = m.to_ascii_uppercase();
-                let sensor = mgr
-                    .get_sensors()
-                    .get(&up)
-                    .ok_or_else(|| format!("sensor {} not found", up))?;
-                let info = sensor
-                    .ows_info
-                    .as_ref()
-                    .ok_or_else(|| format!("sensor {} is not an OpenWyzeSense sensor", up))?;
+                let sensor = mgr.get_sensors().get(&up).ok_or_else(|| format!("sensor {} not found", up))?;
+                let info =
+                    sensor.ows_info.as_ref().ok_or_else(|| format!("sensor {} is not an OpenWyzeSense sensor", up))?;
                 if info.secured {
                     return Err(format!("sensor {} is already enrolled in Secured Link", up));
                 }
@@ -751,12 +685,7 @@ impl Firmware {
                 if !map.contains_key(m) {
                     map.insert(
                         m.clone(),
-                        PendingEnroll {
-                            mac: m.clone(),
-                            staged_gateway: None,
-                            queued_at: now,
-                            last_staged_at: 0,
-                        },
+                        PendingEnroll { mac: m.clone(), staged_gateway: None, queued_at: now, last_staged_at: 0 },
                     );
                     added += 1;
                 }
@@ -814,22 +743,18 @@ impl Firmware {
         // Count currently-staged enrollments per gateway (excluding ones due for refresh).
         let mut in_flight_per_gw: HashMap<String, usize> = HashMap::new();
         for e in &entries {
-            if let Some(gw) = &e.staged_gateway {
-                if now.saturating_sub(e.last_staged_at) < ENROLL_RESTAGE_INTERVAL_SECS {
-                    *in_flight_per_gw.entry(gw.clone()).or_insert(0) += 1;
-                }
+            if let Some(gw) = &e.staged_gateway
+                && now.saturating_sub(e.last_staged_at) < ENROLL_RESTAGE_INTERVAL_SECS
+            {
+                *in_flight_per_gw.entry(gw.clone()).or_insert(0) += 1;
             }
         }
 
         let mut staged_now = 0usize;
         for entry in entries {
             // Defer while OTA is in progress or sensor is on unconfirmed probation.
-            let ota_busy = self
-                .pending_queue
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|q| q.mac == entry.mac && q.state.in_progress());
+            let ota_busy =
+                self.pending_queue.lock().unwrap().iter().any(|q| q.mac == entry.mac && q.state.in_progress());
             if ota_busy {
                 continue;
             }
@@ -913,18 +838,15 @@ impl Firmware {
         gateway: Option<&str>,
         mac: Option<&str>,
     ) -> Result<serde_json::Value, String> {
-        let roaming = self
-            .roaming
-            .as_ref()
-            .ok_or_else(|| "Roaming is not enabled".to_string())?;
+        let roaming = self.roaming.as_ref().ok_or_else(|| "Roaming is not enabled".to_string())?;
         let primary_id = roaming
             .primary_network_identity()
             .ok_or_else(|| "No primary Roaming network established yet".to_string())?;
 
-        if let Some(gw) = gateway {
-            if roaming.is_on_primary_network(gw) {
-                return Err(format!("Gateway {} is already on the primary Roaming network", gw));
-            }
+        if let Some(gw) = gateway
+            && roaming.is_on_primary_network(gw)
+        {
+            return Err(format!("Gateway {} is already on the primary Roaming network", gw));
         }
 
         // Collect eligible (mac, source_gateway, sensor_type) candidates.
@@ -932,17 +854,11 @@ impl Firmware {
             let mgr = self.local.sensor_manager.lock().unwrap();
             if let Some(m) = mac {
                 let up = m.to_ascii_uppercase();
-                let sensor = mgr
-                    .get_sensors()
-                    .get(&up)
-                    .ok_or_else(|| format!("sensor {} not found", up))?;
+                let sensor = mgr.get_sensors().get(&up).ok_or_else(|| format!("sensor {} not found", up))?;
                 if sensor.ows_info.is_none() {
                     return Err(format!("sensor {} is not an OpenWyzeSense sensor", up));
                 }
-                let src_gw = sensor
-                    .dongle_mac
-                    .clone()
-                    .ok_or_else(|| format!("sensor {} has no known gateway", up))?;
+                let src_gw = sensor.dongle_mac.clone().ok_or_else(|| format!("sensor {} has no known gateway", up))?;
                 if roaming.is_on_primary_network(&src_gw) {
                     return Err(format!("sensor {} is already on the primary Roaming network", up));
                 }
@@ -971,15 +887,13 @@ impl Firmware {
         let mut added = 0usize;
         {
             let mut migs = self.pending_migrations.lock().unwrap();
-            let mut reserved: std::collections::HashSet<u16> =
-                migs.values().map(|m| m.target_short).collect();
+            let mut reserved: std::collections::HashSet<u16> = migs.values().map(|m| m.target_short).collect();
             for (sensor_mac, src_gw, sensor_type) in &candidates {
                 if migs.contains_key(sensor_mac) {
                     continue;
                 }
-                let (target_gw, target_id, target_short) = roaming
-                    .pick_primary_migration_target(&reserved)
-                    .ok_or_else(|| {
+                let (target_gw, target_id, target_short) =
+                    roaming.pick_primary_migration_target(&reserved).ok_or_else(|| {
                         "No online gateway on the primary Roaming network (or address space exhausted)".to_string()
                     })?;
                 reserved.insert(target_short);
@@ -1043,12 +957,12 @@ impl Firmware {
             let mut pruned = false;
             migs.retain(|mac, m| match mgr.get_sensors().get(mac) {
                 Some(s) => {
-                    if let Some(cur_gw) = &s.dongle_mac {
-                        if roaming.is_on_primary_network(cur_gw) {
-                            completed.push((mac.clone(), m.source_gateway.clone()));
-                            pruned = true;
-                            return false;
-                        }
+                    if let Some(cur_gw) = &s.dongle_mac
+                        && roaming.is_on_primary_network(cur_gw)
+                    {
+                        completed.push((mac.clone(), m.source_gateway.clone()));
+                        pruned = true;
+                        return false;
                     }
                     true
                 }
@@ -1065,10 +979,7 @@ impl Firmware {
 
         if !completed.is_empty() {
             for (mac, src_gw) in &completed {
-                info!(
-                    "Remote Roaming migration completed for {}; removing from old gateway {}",
-                    mac, src_gw
-                );
+                info!("Remote Roaming migration completed for {}; removing from old gateway {}", mac, src_gw);
                 if let Err(e) = roaming.remove_sensor_from_gateway(src_gw, mac).await {
                     warn!(
                         "Could not remove migrated sensor {} from old gateway {} (will clear on Join Roaming): {}",
@@ -1093,12 +1004,7 @@ impl Firmware {
         let mut staged_now = 0usize;
         for mut m in entries {
             // Defer while OTA is in progress or sensor is on unconfirmed probation.
-            let ota_busy = self
-                .pending_queue
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|q| q.mac == m.mac && q.state.in_progress());
+            let ota_busy = self.pending_queue.lock().unwrap().iter().any(|q| q.mac == m.mac && q.state.in_progress());
             if ota_busy {
                 continue;
             }
@@ -1117,9 +1023,7 @@ impl Firmware {
 
             // Step 1: Pre-register sensor on the target primary-network gateway BEFORE telling the sensor to move.
             if !m.registered_on_target {
-                match roaming
-                    .register_migrating_sensor(&m.target_gateway, &m.mac, m.target_short, m.sensor_type)
-                    .await
+                match roaming.register_migrating_sensor(&m.target_gateway, &m.mac, m.target_short, m.sensor_type).await
                 {
                     Ok(()) => {
                         m.registered_on_target = true;
@@ -1140,8 +1044,8 @@ impl Firmware {
             }
 
             // Step 2: Stage OWS_CMD_SET_NETWORK (0x08) on the old source gateway.
-            let needs_stage = m.last_staged_at == 0
-                || now.saturating_sub(m.last_staged_at) >= ENROLL_RESTAGE_INTERVAL_SECS;
+            let needs_stage =
+                m.last_staged_at == 0 || now.saturating_sub(m.last_staged_at) >= ENROLL_RESTAGE_INTERVAL_SECS;
             if !needs_stage {
                 continue;
             }
@@ -1154,10 +1058,7 @@ impl Firmware {
                 continue;
             };
             let payload = ows::build_set_network_cmd(m.target_pan, m.target_coord, m.target_short);
-            match engine
-                .ows_send_sensor_cmd(&m.mac, m.seq, ows::CMD_SET_NETWORK, 0, &payload)
-                .await
-            {
+            match engine.ows_send_sensor_cmd(&m.mac, m.seq, ows::CMD_SET_NETWORK, 0, &payload).await {
                 Ok(true) => {
                     *count += 1;
                     staged_now += 1;
@@ -1178,10 +1079,7 @@ impl Firmware {
                     );
                 }
                 Err(e) => {
-                    warn!(
-                        "Failed to stage OWS_CMD_SET_NETWORK for {} on {}: {}",
-                        m.mac, m.source_gateway, e
-                    );
+                    warn!("Failed to stage OWS_CMD_SET_NETWORK for {} on {}: {}", m.mac, m.source_gateway, e);
                 }
             }
         }
@@ -1212,11 +1110,7 @@ impl Firmware {
                             .filter(|(k, v)| entry.reported.get(*k) != Some(*v))
                             .map(|(k, v)| format!("{}={}", cfg_param_label(*k), tlv_value_label(v)))
                             .collect();
-                        if parts.is_empty() {
-                            "Config sync".to_string()
-                        } else {
-                            parts.join(", ")
-                        }
+                        if parts.is_empty() { "Config sync".to_string() } else { parts.join(", ") }
                     };
                     items.push((
                         entry.updated_at,
@@ -1428,20 +1322,14 @@ mod tests {
     fn synced_clamped_or_truncated_cfg_not_pending() {
         // A synced shadow whose desired != reported (due to clamping or 18B ACK truncation, #115)
         // must NOT appear as a pending downlink; only PendingSync shadows should.
-        let mut synced = SensorConfigShadow {
-            status: ConfigSyncStatus::Synced,
-            ..Default::default()
-        };
+        let mut synced = SensorConfigShadow { status: ConfigSyncStatus::Synced, ..Default::default() };
         synced.desired.insert(ows::CFG_OTA_MIN_MV, TlvValue::U16(1900));
         synced.desired.insert(ows::CFG_BAT_DEBUG_SEC, TlvValue::U16(300));
         synced.reported.insert(ows::CFG_OTA_MIN_MV, TlvValue::U16(2000));
         assert!(!synced.is_synced());
         assert_ne!(synced.status, ConfigSyncStatus::PendingSync);
 
-        let mut pending = SensorConfigShadow {
-            status: ConfigSyncStatus::PendingSync,
-            ..Default::default()
-        };
+        let mut pending = SensorConfigShadow { status: ConfigSyncStatus::PendingSync, ..Default::default() };
         pending.desired.insert(ows::CFG_BAT_DEBUG_SEC, TlvValue::U16(300));
         assert_eq!(pending.status, ConfigSyncStatus::PendingSync);
     }

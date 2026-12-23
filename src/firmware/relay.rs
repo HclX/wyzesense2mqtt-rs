@@ -5,7 +5,7 @@
 //! operator override / local artifact. The relay's web server is at the
 //! address its WebSocket connects from.
 
-use super::{unix_now, ArtifactSource, DeviceKind, Firmware, Job, JobKind, OtaHistoryEntry, Step};
+use super::{ArtifactSource, DeviceKind, Firmware, Job, JobKind, OtaHistoryEntry, Step, unix_now};
 use serde::Serialize;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -15,6 +15,8 @@ use tracing::{info, warn};
 const STATUS_TTL: Duration = Duration::from_secs(10);
 /// How long a restarting relay is waited for.
 const RESTART_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+/// How long a flashed contact board has to come back and report its version.
+const CONTACT_VERIFY_TIMEOUT: Duration = Duration::from_secs(45);
 
 /// What a relay says about itself.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -58,10 +60,7 @@ pub fn relay_product(chip: &str) -> Option<&'static str> {
 pub fn relay_image_version(image: &[u8]) -> Option<String> {
     const MARK: &[u8] = b"OWS-RELAY-VERSION:";
     let at = image.windows(MARK.len()).position(|w| w == MARK)? + MARK.len();
-    let end = image[at..]
-        .iter()
-        .position(|&b| b == 0 || b.is_ascii_whitespace())
-        .map_or(image.len(), |n| at + n);
+    let end = image[at..].iter().position(|&b| b == 0 || b.is_ascii_whitespace()).map_or(image.len(), |n| at + n);
     Some(String::from_utf8_lossy(&image[at..end.min(at + 64)]).to_string())
 }
 
@@ -77,26 +76,19 @@ impl Firmware {
     fn relay_url(&self, addr: &str) -> String {
         let host = host_of(addr);
         let host = if host.contains(':') { format!("[{}]", host) } else { host.to_string() };
-        if self.relay_port == 80 {
-            format!("http://{}", host)
-        } else {
-            format!("http://{}:{}", host, self.relay_port)
-        }
+        if self.relay_port == 80 { format!("http://{}", host) } else { format!("http://{}:{}", host, self.relay_port) }
     }
 
     /// The relay behind a bridge connection from `addr`, if it is one of ours.
     pub(super) async fn relay_info(&self, addr: Option<&str>) -> Option<RelayInfo> {
         let addr = addr?;
-        if let Some((at, info)) = self.relay_cache.lock().unwrap().get(addr) {
-            if at.elapsed() < STATUS_TTL {
-                return info.clone();
-            }
+        if let Some((at, info)) = self.relay_cache.lock().unwrap().get(addr)
+            && at.elapsed() < STATUS_TTL
+        {
+            return info.clone();
         }
         let info = self.fetch_relay_info(addr).await;
-        self.relay_cache
-            .lock()
-            .unwrap()
-            .insert(addr.to_string(), (Instant::now(), info.clone()));
+        self.relay_cache.lock().unwrap().insert(addr.to_string(), (Instant::now(), info.clone()));
         info
     }
 
@@ -145,20 +137,14 @@ impl Firmware {
             .fetch_relay_info(&addr)
             .await
             .ok_or("the gateway's address doesn't answer as an OpenWyzeSense relay")?;
-        let product = info
-            .product
-            .clone()
-            .ok_or_else(|| format!("no relay firmware for a {}", info.chip))?;
+        let product = info.product.clone().ok_or_else(|| format!("no relay firmware for a {}", info.chip))?;
         let plan = self.plan_for_relay(&mac).await?;
-        if let Some(want) = expected_plan_hash {
-            if plan.plan_hash != want {
-                return Err("the relay firmware plan changed since preview; review and confirm again".into());
-            }
+        if let Some(want) = expected_plan_hash
+            && plan.plan_hash != want
+        {
+            return Err("the relay firmware plan changed since preview; review and confirm again".into());
         }
-        let source = plan
-            .artifact_source
-            .clone()
-            .ok_or_else(|| plan.blockers.join("; "))?;
+        let source = plan.artifact_source.clone().ok_or_else(|| plan.blockers.join("; "))?;
         let secret = password.filter(|p| !p.is_empty()).or_else(|| self.bridge_token.clone());
         if info.auth && secret.is_none() {
             return Err("this relay has a password: enter its admin password".into());
@@ -309,10 +295,8 @@ impl Firmware {
             .fetch_relay_info(&job.device_path)
             .await
             .ok_or("the relay's address doesn't answer as an OpenWyzeSense relay")?;
-        let source = plan
-            .artifact_source
-            .as_ref()
-            .ok_or_else(|| format!("no firmware source resolved for {}", plan.product))?;
+        let source =
+            plan.artifact_source.as_ref().ok_or_else(|| format!("no firmware source resolved for {}", plan.product))?;
         let (version, file, image) = self.fetch_single_for_source(source, &plan.product).await?;
         info!(
             "Updating bridged CC1310 gateway {} via {} ({}) to {}: {}",
@@ -357,10 +341,7 @@ impl Firmware {
         if let Some(s) = &self.bridge_token {
             req = req.bearer_auth(s);
         }
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| format!("uploading CC1310 firmware to relay: {}", e))?;
+        let resp = req.send().await.map_err(|e| format!("uploading CC1310 firmware to relay: {}", e))?;
         let status = resp.status();
         let body = resp.text().await.unwrap_or_default();
         if status == reqwest::StatusCode::UNAUTHORIZED {
@@ -376,46 +357,82 @@ impl Firmware {
             j.phase = None;
             j.message = Some("CC1310 flashed (keep=1); waiting for relay to reconnect…".into());
         });
-        let deadline = Instant::now() + Duration::from_secs(45);
-        let mut verified_ver = None;
-        while Instant::now() < deadline {
-            tokio::time::sleep(Duration::from_secs(2)).await;
+        self.finish_bridged_contact_update(job, plan, &version, body.trim(), CONTACT_VERIFY_TIMEOUT).await;
+        Ok(())
+    }
+
+    /// Waits for the flashed gateway to report the new version, and records how the update ended.
+    pub(super) async fn finish_bridged_contact_update(
+        &self,
+        job: &Job,
+        plan: &super::UpgradePlan,
+        version: &str,
+        relay_said: &str,
+        timeout: Duration,
+    ) {
+        let deadline = Instant::now() + timeout;
+        let mut reported = None;
+        let mut verified = false;
+        while !verified && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_secs(2).min(timeout)).await;
             if let Some(gw) = self.roaming.as_ref().and_then(|r| r.gateway_json(&job.dongle)) {
-                if let Some(v) = gw["version"].as_str() {
-                    if v == version || v.starts_with(&version) {
-                        verified_ver = Some(v.to_string());
-                        break;
-                    }
-                }
+                reported = gw["version"].as_str().map(str::to_string);
+                verified = reported.as_deref().is_some_and(|v| is_version(v, version));
             }
         }
-        let msg = match &verified_ver {
-            Some(v) => format!("Updated bridged CC1310 to {} (startup auto-sync paused).", v),
-            None => format!("Flashed bridged CC1310 to {} ({}).", version, body.trim()),
+        let target = reported.clone().filter(|_| verified).unwrap_or_else(|| version.to_string());
+        let msg = if verified {
+            format!("Updated bridged CC1310 to {} (startup auto-sync paused).", target)
+        } else {
+            let seen = reported.map_or("it has not reported a version".to_string(), |v| format!("it reports {}", v));
+            warn!("Relay {} was flashed with {}, but {}", job.dongle, version, seen);
+            format!(
+                "The relay wrote {} ({}), but the gateway did not confirm it within {} s: {}. \
+                 Check that it is online before updating others; if it stays offline, update it again.",
+                version,
+                relay_said,
+                timeout.as_secs(),
+                seen
+            )
         };
         self.update(|j| {
-            j.step = Step::Done;
+            j.step = if verified { Step::Done } else { Step::Failed };
             j.phase = None;
             j.message = Some(msg.clone());
         });
-        self.record_history(super::OtaHistoryEntry {
-            time: super::unix_now(),
-            kind: super::DeviceKind::Dongle,
+        self.record_history(OtaHistoryEntry {
+            time: unix_now(),
+            kind: DeviceKind::Dongle,
             mac: job.dongle.clone(),
             product: plan.product.clone(),
             from_version: plan.current_version.clone(),
-            target_version: Some(verified_ver.unwrap_or(version)),
+            target_version: Some(target),
             rule_source: plan.rule_source.clone(),
-            outcome: "done".into(),
+            outcome: if verified { "verified" } else { "unverified" }.into(),
             message: Some(msg),
         });
-        Ok(())
     }
+}
+
+/// Whether a gateway that reports `reported` runs `wanted` ("v0.2.2" is not "v0.2.24").
+fn is_version(reported: &str, wanted: &str) -> bool {
+    reported
+        .strip_prefix(wanted)
+        .is_some_and(|rest| !wanted.is_empty() && !rest.starts_with(|c: char| c.is_ascii_digit() || c == '.'))
 }
 
 #[cfg(test)]
 mod slot_tests {
     use super::*;
+
+    #[test]
+    fn a_version_is_not_its_prefix() {
+        assert!(is_version("v0.2.24", "v0.2.24"));
+        assert!(is_version("v0.2.24-3-gabc", "v0.2.24"));
+        assert!(!is_version("v0.2.24", "v0.2.2"));
+        assert!(!is_version("v0.2.24", "v0.2"));
+        assert!(!is_version("v0.2.24", ""));
+    }
 
     fn info(build: &str) -> RelayInfo {
         RelayInfo {

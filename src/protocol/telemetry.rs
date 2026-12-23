@@ -1,4 +1,4 @@
-use std::time::{SystemTime, Duration};
+use std::time::{Duration, SystemTime};
 
 use crate::protocol::keypad::KeypadEvent;
 
@@ -155,10 +155,14 @@ pub enum TelemetryData {
         sequence: u8,
     },
     UnknownEvent(Vec<u8>),
-    Scanned { version: u8 },
+    Scanned {
+        version: u8,
+    },
     /// Synthetic event emitted by the engine after a sensor has been successfully
     /// paired and committed to NVRAM. Triggers auto-discovery in SensorManager.
-    Paired { version: u8 },
+    Paired {
+        version: u8,
+    },
     /// OpenWyzeSense sensor identity/version report (`0x53F1` sub `0x24`).
     OwsInfo(crate::protocol::ows::SensorInfo),
     /// OpenWyzeSense sensor debug uplink (`0x53F1` sub `0x26`, e.g. `OWS_BAT_DEBUG=1`).
@@ -166,7 +170,10 @@ pub enum TelemetryData {
     /// OpenWyzeSense generic sensor command response (`0x53F1` sub `0x29`, `APP_OWS_CMD_ACK` `0xC7`).
     OwsCmdRsp(crate::protocol::ows::SensorCmdRsp),
     /// OpenWyzeSense gateway boot/reset notification (`0x53F1` sub `0x27`).
-    GwBoot { reset_source: u8, radio_ok: bool },
+    GwBoot {
+        reset_source: u8,
+        radio_ok: bool,
+    },
     /// Overheard secured OpenWyzeSense sensor frame (`0x53F1` sub `0x21`).
     ///
     /// Explicit exception to the MAC-only host-protocol rule: the sensor's MAC is
@@ -242,8 +249,7 @@ impl DongleEvent {
         let sensor_type_val = payload[9];
         let version = payload[10];
 
-        let mac = String::from_utf8(mac_bytes.to_vec())
-            .map_err(|_| "Invalid MAC characters (non-UTF8)")?;
+        let mac = String::from_utf8(mac_bytes.to_vec()).map_err(|_| "Invalid MAC characters (non-UTF8)")?;
         let sensor_type = SensorType::from(sensor_type_val);
 
         Ok(DongleEvent {
@@ -252,7 +258,8 @@ impl DongleEvent {
             sensor_type,
             event_type,
             data: TelemetryData::Scanned { version },
-            dongle_mac: None, overheard_short: None,
+            dongle_mac: None,
+            overheard_short: None,
         })
     }
 
@@ -267,8 +274,7 @@ impl DongleEvent {
         let mac_bytes = &payload[9..17];
         let sensor_type_val = payload[17];
 
-        let mac = String::from_utf8(mac_bytes.to_vec())
-            .map_err(|_| "Invalid MAC characters (non-UTF8)")?;
+        let mac = String::from_utf8(mac_bytes.to_vec()).map_err(|_| "Invalid MAC characters (non-UTF8)")?;
         let sensor_type = SensorType::from(sensor_type_val);
         let timestamp = report_time(timestamp_ms, SystemTime::now());
         let remaining = &payload[18..];
@@ -334,11 +340,8 @@ impl DongleEvent {
                 }
                 let mut ring_buffer = [0u8; 12];
                 ring_buffer.copy_from_slice(&remaining[0..12]);
-                let rssi = if remaining.len() > 12 {
-                    (remaining[remaining.len() - 1] as i8).saturating_neg()
-                } else {
-                    0
-                };
+                let rssi =
+                    if remaining.len() > 12 { (remaining[remaining.len() - 1] as i8).saturating_neg() } else { 0 };
                 TelemetryData::AlarmData { rssi, ring_buffer }
             }
             Self::EVENT_TYPE_CLIMATE => {
@@ -356,36 +359,23 @@ impl DongleEvent {
                 // RSSI is the last byte, dongle-appended
                 let rssi = (remaining[9] as i8).saturating_neg();
                 let temperature = (temp_hi as f32) + ((temp_lo as f32) / 100.0);
-                TelemetryData::Climate {
-                    battery,
-                    rssi,
-                    temperature,
-                    humidity,
-                    die_temperature_c,
-                    event_sequence,
-                }
+                TelemetryData::Climate { battery, rssi, temperature, humidity, die_temperature_c, event_sequence }
             }
-            Self::EVENT_TYPE_EXTENDED_DATA | Self::EVENT_TYPE_EXTENDED_EVENT
-            | Self::EVENT_TYPE_EXTENDED_STATUS => {
+            Self::EVENT_TYPE_EXTENDED_DATA | Self::EVENT_TYPE_EXTENDED_EVENT | Self::EVENT_TYPE_EXTENDED_STATUS => {
                 // Documented in firmware RE (§5.10) but rare/unobserved in live captures.
                 // Log at debug level and treat as unknown for now.
                 tracing::debug!(
                     "Received known-but-unimplemented event type 0x{:02X} from {} ({} bytes)",
-                    event_type, mac, remaining.len()
+                    event_type,
+                    mac,
+                    remaining.len()
                 );
                 TelemetryData::UnknownEvent(remaining.to_vec())
             }
             _ => TelemetryData::UnknownEvent(remaining.to_vec()),
         };
 
-        Ok(DongleEvent {
-            mac,
-            timestamp,
-            sensor_type,
-            event_type,
-            data,
-            dongle_mac: None, overheard_short: None,
-        })
+        Ok(DongleEvent { mac, timestamp, sensor_type, event_type, data, dongle_mac: None, overheard_short: None })
     }
 
     /// Parses a telemetry event from the payload of a NOTIFY_SENSOR_ALARM2 (0x5355) packet.
@@ -398,8 +388,7 @@ impl DongleEvent {
         let mac_bytes = &payload[1..9];
         let sensor_type_val = payload[9];
 
-        let mac = String::from_utf8(mac_bytes.to_vec())
-            .map_err(|_| "Invalid MAC characters (non-UTF8)")?;
+        let mac = String::from_utf8(mac_bytes.to_vec()).map_err(|_| "Invalid MAC characters (non-UTF8)")?;
         let sensor_type = SensorType::from(sensor_type_val);
         let timestamp = SystemTime::now();
         let remaining = &payload[10..];
@@ -440,25 +429,12 @@ impl DongleEvent {
                 let probe_state = remaining[6];
                 let probe_available = remaining[7] == 1;
                 let rssi = (remaining[10] as i8).saturating_neg();
-                TelemetryData::Leak {
-                    battery,
-                    rssi,
-                    state,
-                    probe_state,
-                    probe_available,
-                }
+                TelemetryData::Leak { battery, rssi, state, probe_state, probe_available }
             }
             _ => TelemetryData::UnknownEvent(remaining.to_vec()),
         };
 
-        Ok(DongleEvent {
-            mac,
-            timestamp,
-            sensor_type,
-            event_type,
-            data,
-            dongle_mac: None, overheard_short: None,
-        })
+        Ok(DongleEvent { mac, timestamp, sensor_type, event_type, data, dongle_mac: None, overheard_short: None })
     }
 }
 
@@ -470,10 +446,10 @@ mod tests {
     fn test_parse_scan_extracts_version() {
         // Payload: event_type=0xA3, MAC="ABCD1234", type=ContactV1(0x01), version=23
         let payload = vec![
-            0xA3,                               // event_type
+            0xA3, // event_type
             b'A', b'B', b'C', b'D', b'1', b'2', b'3', b'4', // MAC
-            0x01,                               // ContactV1
-            0x17,                               // version = 23
+            0x01, // ContactV1
+            0x17, // version = 23
         ];
         let event = DongleEvent::parse_scan(&payload).unwrap();
         assert_eq!(event.mac, "ABCD1234");
@@ -485,10 +461,8 @@ mod tests {
     #[test]
     fn test_parse_scan_motion_v2_version() {
         let payload = vec![
-            0xA3,
-            b'M', b'O', b'T', b'I', b'O', b'N', b'0', b'1',
-            0x0F,  // MotionV2
-            0x19,  // version = 25
+            0xA3, b'M', b'O', b'T', b'I', b'O', b'N', b'0', b'1', 0x0F, // MotionV2
+            0x19, // version = 25
         ];
         let event = DongleEvent::parse_scan(&payload).unwrap();
         assert_eq!(event.mac, "MOTION01");
@@ -499,11 +473,7 @@ mod tests {
     #[test]
     fn test_parse_scan_rejects_short_payload() {
         // Only 10 bytes — missing the version byte
-        let payload = vec![
-            0xA3,
-            b'A', b'B', b'C', b'D', b'1', b'2', b'3', b'4',
-            0x01,
-        ];
+        let payload = vec![0xA3, b'A', b'B', b'C', b'D', b'1', b'2', b'3', b'4', 0x01];
         let result = DongleEvent::parse_scan(&payload);
         assert!(result.is_err());
         assert!(result.unwrap_err().contains("too short"));
@@ -512,10 +482,8 @@ mod tests {
     #[test]
     fn test_parse_scan_version_zero() {
         let payload = vec![
-            0xA3,
-            b'Z', b'E', b'R', b'O', b'V', b'E', b'R', b'S',
-            0x07,  // ClimateV2
-            0x00,  // version = 0
+            0xA3, b'Z', b'E', b'R', b'O', b'V', b'E', b'R', b'S', 0x07, // ClimateV2
+            0x00, // version = 0
         ];
         let event = DongleEvent::parse_scan(&payload).unwrap();
         assert_eq!(event.sensor_type, SensorType::ClimateV2);

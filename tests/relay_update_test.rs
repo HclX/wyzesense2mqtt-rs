@@ -123,18 +123,25 @@ async fn ctx(tag: &str, password: Option<&str>, token: Option<&str>, next_build:
         dir.join("state.yaml").to_string_lossy().to_string(),
     )));
     let local = LocalDongles::new(Arc::clone(&engines), sm, event_tx, status_tx, broadcast_tx.clone());
-    let firmware = Firmware::new(local, engines, None, broadcast_tx, &dir.join("state"), Some(source.to_string_lossy().to_string()))
-        .with_bridge_token(token.map(str::to_string))
-        .with_relay_port(port);
+    let firmware = Firmware::new(
+        local,
+        engines,
+        None,
+        broadcast_tx,
+        &dir.join("state"),
+        Some(source.to_string_lossy().to_string()),
+    )
+    .with_bridge_token(token.map(str::to_string))
+    .with_relay_port(port);
     Ctx { firmware, relay, dir, image }
 }
 
 async fn wait_end(f: &Firmware) -> Job {
     for _ in 0..400 {
-        if let Some(j) = f.job() {
-            if matches!(j.step, Step::Done | Step::Failed) {
-                return j;
-            }
+        if let Some(j) = f.job()
+            && matches!(j.step, Step::Done | Step::Failed)
+        {
+            return j;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }

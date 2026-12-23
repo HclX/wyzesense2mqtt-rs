@@ -1,5 +1,5 @@
-pub mod replay;
 pub mod hidraw;
+pub mod replay;
 pub mod virtual_dongle;
 
 use async_trait::async_trait;
@@ -8,9 +8,9 @@ use std::io::Result;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use tokio::sync::Mutex as TokioMutex;
-use futures_util::{SinkExt, StreamExt};
 use axum::extract::ws::Message;
+use futures_util::{SinkExt, StreamExt};
+use tokio::sync::Mutex as TokioMutex;
 
 #[async_trait]
 pub trait AsyncTransport: Send + Sync {
@@ -87,10 +87,7 @@ impl AsyncTransport for GatewayTransport {
                             return Ok(len);
                         }
                         Some(Ok(Message::Close(_))) | None => {
-                            return Err(std::io::Error::new(
-                                std::io::ErrorKind::BrokenPipe,
-                                "WebSocket stream ended",
-                            ));
+                            return Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "WebSocket stream ended"));
                         }
                         Some(Ok(Message::Pong(_))) => {
                             pongs.fetch_add(1, Ordering::SeqCst);
@@ -117,20 +114,11 @@ impl AsyncTransport for GatewayTransport {
             GatewayTransport::Hidraw(t) => t.write(buf).await,
             GatewayTransport::WebSocket { writer, .. } => {
                 let mut writer = writer.lock().await;
-                writer
-                    .send(Message::Binary(buf.to_vec()))
-                    .await
-                    .map_err(|e| {
-                        std::io::Error::new(
-                            std::io::ErrorKind::BrokenPipe,
-                            format!("WebSocket write error: {}", e),
-                        )
-                    })?;
+                writer.send(Message::Binary(buf.to_vec())).await.map_err(|e| {
+                    std::io::Error::new(std::io::ErrorKind::BrokenPipe, format!("WebSocket write error: {}", e))
+                })?;
                 writer.flush().await.map_err(|e| {
-                    std::io::Error::new(
-                        std::io::ErrorKind::BrokenPipe,
-                        format!("WebSocket flush error: {}", e),
-                    )
+                    std::io::Error::new(std::io::ErrorKind::BrokenPipe, format!("WebSocket flush error: {}", e))
                 })?;
                 Ok(())
             }
@@ -146,12 +134,8 @@ mod tests {
     #[tokio::test]
     async fn websocket_transport_buffers_frames_larger_than_read_buf() {
         let payload: Vec<u8> = (0u8..20).collect();
-        let stream: WsStream = Box::new(futures_util::stream::iter(vec![
-            Ok(Message::Binary(payload.clone())),
-        ]));
-        let sink: WsSink = Box::new(
-            futures_util::sink::drain().sink_map_err(|e: std::convert::Infallible| match e {}),
-        );
+        let stream: WsStream = Box::new(futures_util::stream::iter(vec![Ok(Message::Binary(payload.clone()))]));
+        let sink: WsSink = Box::new(futures_util::sink::drain().sink_map_err(|e: std::convert::Infallible| match e {}));
         let mut transport = GatewayTransport::WebSocket {
             reader: Arc::new(TokioMutex::new(stream)),
             writer: Arc::new(TokioMutex::new(sink)),
@@ -173,4 +157,3 @@ mod tests {
         );
     }
 }
-

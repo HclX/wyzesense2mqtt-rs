@@ -12,7 +12,7 @@ use std::path::Path;
 use ows_host::manifest::sha256_hex;
 use serde::{Deserialize, Serialize};
 
-use super::catalog::{repo_for_product, ArtifactSource, Catalog, CatalogRule, LocalArtifact, ReleaseEntry};
+use super::catalog::{ArtifactSource, Catalog, CatalogRule, LocalArtifact, ReleaseEntry, repo_for_product};
 use crate::protocol::ows::OwsVersion;
 
 /// Default minimum sensor battery voltage for safe flash erase/write (matches `sensor_app.c` `OTA_MIN_MV`).
@@ -25,8 +25,8 @@ pub const WARN_RSSI_DBM: i8 = -85;
 /// Per-product minimum raw battery voltage (mV) matching firmware `BOARD_OTA_MIN_MV`.
 pub fn default_min_battery_mv(product: &str) -> u32 {
     match product {
-        "sensor-contact-v2" => 900,  // single 1.5 V AAA (boosted)
-        "sensor-motion-v2" => 1800,  // 2xAAA (boosted)
+        "sensor-contact-v2" => 900, // single 1.5 V AAA (boosted)
+        "sensor-motion-v2" => 1800, // 2xAAA (boosted)
         _ => DEFAULT_MIN_BATTERY_MV,
     }
 }
@@ -77,11 +77,7 @@ impl OtaOverrides {
         let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {}", path.display(), e))?;
         let mut parsed: Self = serde_yaml::from_str(&text).map_err(|e| format!("{}: {}", path.display(), e))?;
         // Normalize device MAC keys to uppercase
-        parsed.devices = parsed
-            .devices
-            .into_iter()
-            .map(|(k, v)| (k.to_ascii_uppercase(), v))
-            .collect();
+        parsed.devices = parsed.devices.into_iter().map(|(k, v)| (k.to_ascii_uppercase(), v)).collect();
         Ok(parsed)
     }
 
@@ -248,10 +244,10 @@ fn rule_matches(rule: &CatalogRule, dev: &DeviceSnapshot) -> bool {
             return false;
         }
     }
-    if let Some(constraint) = &rule.from_version {
-        if !version_matches(constraint, dev.current_version_u32) {
-            return false;
-        }
+    if let Some(constraint) = &rule.from_version
+        && !version_matches(constraint, dev.current_version_u32)
+    {
+        return false;
     }
     true
 }
@@ -267,19 +263,12 @@ fn compute_plan_hash(
         mac,
         product,
         target_version.unwrap_or(""),
-        source
-            .map(|s| serde_json::to_string(s).unwrap_or_default())
-            .unwrap_or_default()
+        source.map(|s| serde_json::to_string(s).unwrap_or_default()).unwrap_or_default()
     );
     sha256_hex(raw.as_bytes())[..16].to_string()
 }
 
-fn pick_latest_release<'a>(
-    catalog: &'a Catalog,
-    repo: &str,
-    product: &str,
-    channel: &str,
-) -> Option<&'a ReleaseEntry> {
+fn pick_latest_release<'a>(catalog: &'a Catalog, repo: &str, product: &str, channel: &str) -> Option<&'a ReleaseEntry> {
     catalog
         .releases
         .get(repo)?
@@ -289,11 +278,7 @@ fn pick_latest_release<'a>(
 }
 
 fn find_release<'a>(catalog: &'a Catalog, repo: &str, version: &str, product: &str) -> Option<&'a ReleaseEntry> {
-    catalog
-        .releases
-        .get(repo)?
-        .iter()
-        .find(|r| r.version == version && r.has_product(product))
+    catalog.releases.get(repo)?.iter().find(|r| r.version == version && r.has_product(product))
 }
 
 /// Resolves the deterministic [`UpgradePlan`] for one device.
@@ -338,39 +323,39 @@ pub fn resolve_plan(
             if let Some(mv) = rule.min_battery_mv {
                 min_battery_mv = min_battery_mv.max(mv);
             }
-            if let Some(r) = &rule.reason {
-                if rule_reason.is_none() {
-                    rule_reason = Some(r.clone());
-                }
+            if let Some(r) = &rule.reason
+                && rule_reason.is_none()
+            {
+                rule_reason = Some(r.clone());
             }
         }
     }
 
     // Step 2: Resolve target through the 4-tier precedence chain
     let device_ovr = overrides.devices.get(&mac);
-    if let Some(ovr) = device_ovr {
-        if ovr.hold {
-            let reason = ovr.note.clone().or_else(|| Some("Held by local device override".into()));
-            return UpgradePlan {
-                mac: mac.clone(),
-                kind: dev.kind,
-                product: dev.product.clone(),
-                status: PlanStatus::Held,
-                current_version: dev.current_version.clone(),
-                target_version: None,
-                target_version_u32: None,
-                artifact_source: None,
-                rule_source: format!("Device override (hold) for {}", mac),
-                reason,
-                release_url: None,
-                summary: None,
-                legacy_button_hint: false,
-                link_security,
-                blockers: vec!["Updates are held for this device by a manual override".into()],
-                warnings: vec![],
-                plan_hash: compute_plan_hash(&mac, &dev.product, None, None),
-            };
-        }
+    if let Some(ovr) = device_ovr
+        && ovr.hold
+    {
+        let reason = ovr.note.clone().or_else(|| Some("Held by local device override".into()));
+        return UpgradePlan {
+            mac: mac.clone(),
+            kind: dev.kind,
+            product: dev.product.clone(),
+            status: PlanStatus::Held,
+            current_version: dev.current_version.clone(),
+            target_version: None,
+            target_version_u32: None,
+            artifact_source: None,
+            rule_source: format!("Device override (hold) for {}", mac),
+            reason,
+            release_url: None,
+            summary: None,
+            legacy_button_hint: false,
+            link_security,
+            blockers: vec!["Updates are held for this device by a manual override".into()],
+            warnings: vec![],
+            plan_hash: compute_plan_hash(&mac, &dev.product, None, None),
+        };
     }
 
     struct ChosenTarget {
@@ -514,7 +499,10 @@ pub fn resolve_plan(
                                 version: rel.version.clone(),
                                 version_u32: rel.effective_version_u32(),
                                 board_id: None,
-                                source: ArtifactSource::CatalogRelease { repo: repo.into(), version: rel.version.clone() },
+                                source: ArtifactSource::CatalogRelease {
+                                    repo: repo.into(),
+                                    version: rel.version.clone(),
+                                },
                                 rule_source: format!("{}: {}", tier_label, rule.id),
                                 release_url: (!rel.release_url.is_empty()).then(|| rel.release_url.clone()),
                                 summary: (!rel.summary.is_empty()).then(|| rel.summary.clone()),
@@ -535,19 +523,20 @@ pub fn resolve_plan(
     }
 
     // Tier 4: Automatic channel policy (latest release containing this product)
-    if chosen.is_none() && blocked_by.is_none() {
-        if let Some(rel) = pick_latest_release(catalog, repo, &dev.product, &effective_channel) {
-            chosen = Some(ChosenTarget {
-                version: rel.version.clone(),
-                version_u32: rel.effective_version_u32(),
-                board_id: None,
-                source: ArtifactSource::CatalogRelease { repo: repo.into(), version: rel.version.clone() },
-                rule_source: format!("Auto (latest {})", effective_channel),
-                release_url: (!rel.release_url.is_empty()).then(|| rel.release_url.clone()),
-                summary: (!rel.summary.is_empty()).then(|| rel.summary.clone()),
-                explicit_override: false,
-            });
-        }
+    if chosen.is_none()
+        && blocked_by.is_none()
+        && let Some(rel) = pick_latest_release(catalog, repo, &dev.product, &effective_channel)
+    {
+        chosen = Some(ChosenTarget {
+            version: rel.version.clone(),
+            version_u32: rel.effective_version_u32(),
+            board_id: None,
+            source: ArtifactSource::CatalogRelease { repo: repo.into(), version: rel.version.clone() },
+            rule_source: format!("Auto (latest {})", effective_channel),
+            release_url: (!rel.release_url.is_empty()).then(|| rel.release_url.clone()),
+            summary: (!rel.summary.is_empty()).then(|| rel.summary.clone()),
+            explicit_override: false,
+        });
     }
 
     if let Some((rule_source, why)) = blocked_by {
@@ -601,13 +590,12 @@ pub fn resolve_plan(
             if !dev.confirmed_ows {
                 // Unknown v1 sensor: could be stock or pre-v0.2.8 OWS.
                 // Never show automatic "update available" spam; expose manual legacy option.
-                if target.explicit_override {
-                    PlanStatus::UpdateAvailable
-                } else {
-                    PlanStatus::LegacyManual
-                }
+                if target.explicit_override { PlanStatus::UpdateAvailable } else { PlanStatus::LegacyManual }
             } else if dev.slot.is_none() {
-                blockers.push("This sensor runs a single-image build without dual OTA slots and cannot update over the air".into());
+                blockers.push(
+                    "This sensor runs a single-image build without dual OTA slots and cannot update over the air"
+                        .into(),
+                );
                 PlanStatus::Blocked
             } else {
                 match (dev.current_version_u32, target.version_u32) {
@@ -664,23 +652,20 @@ pub fn resolve_plan(
         if let Some(min_gw) = &min_gateway_version {
             let min_u32 = OwsVersion::parse(min_gw).map(|v| v.0);
             let gw_u32 = dev.gateway_version.as_deref().and_then(OwsVersion::parse).map(|v| v.0);
-            if let Some(need) = min_u32 {
-                if gw_u32.is_none_or(|cur| cur < need) {
-                    blockers.push(format!(
-                        "Requires gateway firmware {} or newer (current: {}) — update the gateway first",
-                        min_gw,
-                        dev.gateway_version.as_deref().unwrap_or("unknown")
-                    ));
-                }
-            }
-        }
-        if let (Some(dev_brd), Some(art_brd)) = (dev.board_id, target.board_id) {
-            if dev_brd != art_brd {
+            if let Some(need) = min_u32
+                && gw_u32.is_none_or(|cur| cur < need)
+            {
                 blockers.push(format!(
-                    "Board ID mismatch: sensor is {:08X}, custom firmware is {:08X}",
-                    dev_brd, art_brd
+                    "Requires gateway firmware {} or newer (current: {}) — update the gateway first",
+                    min_gw,
+                    dev.gateway_version.as_deref().unwrap_or("unknown")
                 ));
             }
+        }
+        if let (Some(dev_brd), Some(art_brd)) = (dev.board_id, target.board_id)
+            && dev_brd != art_brd
+        {
+            blockers.push(format!("Board ID mismatch: sensor is {:08X}, custom firmware is {:08X}", dev_brd, art_brd));
         }
         if let Some(mv) = dev.battery_mv {
             if mv < min_battery_mv {
@@ -696,24 +681,23 @@ pub fn resolve_plan(
                 ));
             }
         }
-        if let Some(rssi) = dev.rssi {
-            if rssi < WARN_RSSI_DBM {
-                warnings.push(format!("Weak signal ({} dBm); OTA may take longer or retry blocks", rssi));
-            }
+        if let Some(rssi) = dev.rssi
+            && rssi < WARN_RSSI_DBM
+        {
+            warnings.push(format!("Weak signal ({} dBm); OTA may take longer or retry blocks", rssi));
         }
         if dev.probation {
-            warnings.push("Sensor is still on boot probation (wait ~60 s for it to confirm its current firmware)".into());
+            warnings
+                .push("Sensor is still on boot probation (wait ~60 s for it to confirm its current firmware)".into());
         }
         if !dev.link_authenticated {
             if dev.gateway_has_key {
                 warnings.push(
-                    "Sensor not yet enrolled in secured link (re-pair once to enable AES-CCM authentication)"
-                        .into(),
+                    "Sensor not yet enrolled in secured link (re-pair once to enable AES-CCM authentication)".into(),
                 );
             } else {
                 warnings.push(
-                    "Plaintext link (no network key configured): OTA runs without link-layer authentication"
-                        .into(),
+                    "Plaintext link (no network key configured): OTA runs without link-layer authentication".into(),
                 );
             }
         }
@@ -847,10 +831,7 @@ mod tests {
         let mut cat = Catalog::default();
         cat.releases.insert(
             REPO_OWS.into(),
-            vec![
-                dummy_sensor_release("v0.3.0", "stable"),
-                dummy_sensor_release("v0.2.8", "stable"),
-            ],
+            vec![dummy_sensor_release("v0.3.0", "stable"), dummy_sensor_release("v0.2.8", "stable")],
         );
         cat.rules.push(CatalogRule {
             id: "step-to-028".into(),
@@ -874,10 +855,8 @@ mod tests {
 
         // MAC override beats catalog rule -> pin to v0.3.0
         let mut ovr = OtaOverrides::default();
-        ovr.devices.insert(
-            "777B42DF".into(),
-            DeviceOverride { target_version: Some("v0.3.0".into()), ..Default::default() },
-        );
+        ovr.devices
+            .insert("777B42DF".into(), DeviceOverride { target_version: Some("v0.3.0".into()), ..Default::default() });
         let p2 = resolve_plan(&base_sensor("v0.2.6"), &cat, &HashMap::new(), &ovr, "stable");
         assert_eq!(p2.status, PlanStatus::UpdateAvailable);
         assert_eq!(p2.target_version.as_deref(), Some("v0.3.0"));
@@ -896,10 +875,8 @@ mod tests {
         let mut cat = Catalog::default();
         cat.releases.insert(REPO_OWS.into(), vec![dummy_sensor_release("v0.2.7", "stable")]);
         let mut ovr = OtaOverrides::default();
-        ovr.devices.insert(
-            "777B42DF".into(),
-            DeviceOverride { target_version: Some("v0.2.7".into()), ..Default::default() },
-        );
+        ovr.devices
+            .insert("777B42DF".into(), DeviceOverride { target_version: Some("v0.2.7".into()), ..Default::default() });
         let p_down = resolve_plan(&base_sensor("v0.2.8"), &cat, &HashMap::new(), &ovr, "stable");
         assert_eq!(p_down.status, PlanStatus::Blocked);
         assert!(p_down.blockers.iter().any(|b| b.contains("rejects downgrades")));
@@ -965,10 +942,7 @@ mod tests {
         let mut cat = Catalog::default();
         cat.releases.insert(
             REPO_OWS.into(),
-            vec![
-                dummy_sensor_release("v0.2.9", "stable"),
-                dummy_sensor_release("v0.2.8", "stable"),
-            ],
+            vec![dummy_sensor_release("v0.2.9", "stable"), dummy_sensor_release("v0.2.8", "stable")],
         );
 
         // Sensor running dev/hotfix v0.2.11 under Auto (latest stable) -> UpToDate, zero blockers
@@ -979,13 +953,8 @@ mod tests {
 
         // Explicit device override targeting older v0.2.8 -> still Blocked by bootloader rule
         let mut ov = OtaOverrides::default();
-        ov.devices.insert(
-            "777B42DF".into(),
-            DeviceOverride {
-                target_version: Some("v0.2.8".into()),
-                ..Default::default()
-            },
-        );
+        ov.devices
+            .insert("777B42DF".into(), DeviceOverride { target_version: Some("v0.2.8".into()), ..Default::default() });
         let p_downgrade = resolve_plan(&s_newer, &cat, &HashMap::new(), &ov, "stable");
         assert_eq!(p_downgrade.status, PlanStatus::Blocked);
         assert!(p_downgrade.blockers.iter().any(|b| b.contains("rejects downgrades")));
@@ -1127,24 +1096,43 @@ mod tests {
             gateway_has_key: true,
         };
         // Fresh 1xAAA contact-v2 (1.53 V): zero battery warnings!
-        let c_ok = resolve_plan(&mk("sensor-contact-v2", 1531), &cat, &HashMap::new(), &OtaOverrides::default(), "stable");
+        let c_ok =
+            resolve_plan(&mk("sensor-contact-v2", 1531), &cat, &HashMap::new(), &OtaOverrides::default(), "stable");
         assert_eq!(c_ok.status, PlanStatus::UpdateAvailable);
         assert!(c_ok.warnings.iter().all(|w| !w.contains("Battery")), "unexpected warning: {:?}", c_ok.warnings);
         // Low 1xAAA contact-v2 (1.05 V): low warning, not below 0.90 V minimum.
-        let c_low = resolve_plan(&mk("sensor-contact-v2", 1050), &cat, &HashMap::new(), &OtaOverrides::default(), "stable");
+        let c_low =
+            resolve_plan(&mk("sensor-contact-v2", 1050), &cat, &HashMap::new(), &OtaOverrides::default(), "stable");
         assert!(c_low.warnings.iter().any(|w| w.contains("low")));
         // Critical 1xAAA contact-v2 (0.85 V): minimum 0.90 V warning.
-        let c_crit = resolve_plan(&mk("sensor-contact-v2", 850), &cat, &HashMap::new(), &OtaOverrides::default(), "stable");
+        let c_crit =
+            resolve_plan(&mk("sensor-contact-v2", 850), &cat, &HashMap::new(), &OtaOverrides::default(), "stable");
         assert!(c_crit.warnings.iter().any(|w| w.contains("minimum 0.90 V")));
         // 2xAAA motion-v2 (2.20 V): no warning (above 2.063 V warn); 1.95 V warns low; 1.75 V warns minimum 1.80 V.
-        assert!(resolve_plan(&mk("sensor-motion-v2", 2200), &cat, &HashMap::new(), &OtaOverrides::default(), "stable")
-            .warnings.iter().all(|w| !w.contains("Battery")));
-        assert!(resolve_plan(&mk("sensor-motion-v2", 1950), &cat, &HashMap::new(), &OtaOverrides::default(), "stable")
-            .warnings.iter().any(|w| w.contains("low")));
-        assert!(resolve_plan(&mk("sensor-motion-v2", 1750), &cat, &HashMap::new(), &OtaOverrides::default(), "stable")
-            .warnings.iter().any(|w| w.contains("minimum 1.80 V")));
+        assert!(
+            resolve_plan(&mk("sensor-motion-v2", 2200), &cat, &HashMap::new(), &OtaOverrides::default(), "stable")
+                .warnings
+                .iter()
+                .all(|w| !w.contains("Battery"))
+        );
+        assert!(
+            resolve_plan(&mk("sensor-motion-v2", 1950), &cat, &HashMap::new(), &OtaOverrides::default(), "stable")
+                .warnings
+                .iter()
+                .any(|w| w.contains("low"))
+        );
+        assert!(
+            resolve_plan(&mk("sensor-motion-v2", 1750), &cat, &HashMap::new(), &OtaOverrides::default(), "stable")
+                .warnings
+                .iter()
+                .any(|w| w.contains("minimum 1.80 V"))
+        );
         // Standard 3 V contact-v1 (1.53 V) still warns minimum 1.80 V.
-        assert!(resolve_plan(&mk("sensor-contact-v1", 1531), &cat, &HashMap::new(), &OtaOverrides::default(), "stable")
-            .warnings.iter().any(|w| w.contains("minimum 1.80 V")));
+        assert!(
+            resolve_plan(&mk("sensor-contact-v1", 1531), &cat, &HashMap::new(), &OtaOverrides::default(), "stable")
+                .warnings
+                .iter()
+                .any(|w| w.contains("minimum 1.80 V"))
+        );
     }
 }

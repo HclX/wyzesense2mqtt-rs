@@ -58,8 +58,8 @@ impl TryFrom<u8> for CommandType {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PacketPayload {
-    Ack(u16),         // The acknowledged command ID (cmd_type << 8 | b2)
-    Bytes(Vec<u8>),   // Raw payload bytes
+    Ack(u16),       // The acknowledged command ID (cmd_type << 8 | b2)
+    Bytes(Vec<u8>), // Raw payload bytes
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -73,27 +73,15 @@ impl Packet {
     pub const ASYNC_ACK: u16 = commands::CMD_ASYNC_ACK;
 
     pub fn new_sync(command_id: u8, payload: Vec<u8>) -> Self {
-        Self {
-            cmd_type: CommandType::Sync,
-            command_id,
-            payload: PacketPayload::Bytes(payload),
-        }
+        Self { cmd_type: CommandType::Sync, command_id, payload: PacketPayload::Bytes(payload) }
     }
 
     pub fn new_async(command_id: u8, payload: Vec<u8>) -> Self {
-        Self {
-            cmd_type: CommandType::Async,
-            command_id,
-            payload: PacketPayload::Bytes(payload),
-        }
+        Self { cmd_type: CommandType::Async, command_id, payload: PacketPayload::Bytes(payload) }
     }
 
     pub fn new_ack(ack_cmd: u16) -> Self {
-        Self {
-            cmd_type: CommandType::Async,
-            command_id: 0xFF,
-            payload: PacketPayload::Ack(ack_cmd),
-        }
+        Self { cmd_type: CommandType::Async, command_id: 0xFF, payload: PacketPayload::Ack(ack_cmd) }
     }
 
     pub fn cmd(&self) -> u16 {
@@ -147,11 +135,7 @@ impl Packet {
             }
 
             let ack_cmd = ((cmd_type_val as u16) << 8) | (b2 as u16);
-            let pkt = Packet {
-                cmd_type,
-                command_id: cmd_id,
-                payload: PacketPayload::Ack(ack_cmd),
-            };
+            let pkt = Packet { cmd_type, command_id: cmd_id, payload: PacketPayload::Ack(ack_cmd) };
             return Ok((pkt, 7));
         }
 
@@ -170,11 +154,7 @@ impl Packet {
 
         // Extract payload: bytes from offset 5 to (expected_len - 2)
         let payload_bytes = s[5..expected_len - 2].to_vec();
-        let pkt = Packet {
-            cmd_type,
-            command_id: cmd_id,
-            payload: PacketPayload::Bytes(payload_bytes),
-        };
+        let pkt = Packet { cmd_type, command_id: cmd_id, payload: PacketPayload::Bytes(payload_bytes) };
 
         Ok((pkt, expected_len))
     }
@@ -219,12 +199,7 @@ impl Packet {
 impl fmt::Display for Packet {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.payload {
-            PacketPayload::Ack(ack_cmd) => write!(
-                f,
-                "Packet: Cmd={:04X}, Payload=ACK({:04X})",
-                self.cmd(),
-                ack_cmd
-            ),
+            PacketPayload::Ack(ack_cmd) => write!(f, "Packet: Cmd={:04X}, Payload=ACK({:04X})", self.cmd(), ack_cmd),
             PacketPayload::Bytes(bytes) => {
                 // Never print keypad PIN digits, even at debug level.
                 let pin = if self.cmd() == commands::CMD_ALARM2 {

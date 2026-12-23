@@ -218,6 +218,15 @@ sensors:
     dongle_mac: 77A85A36
 ```
 
+**Files that cannot be read** (a typing mistake, a damaged disk) are never overwritten:
+
+- `state.yaml` is moved to `state.yaml.corrupt-<unix time>` and the daemon starts without the saved states. If it
+  cannot be moved, the daemon does not start.
+- `sensors.yaml` and `dongles.yaml` stay where they are. Their names and timeouts are not used and nothing is saved to
+  them until they are corrected; sensors keep working.
+
+Each case is logged as an error.
+
 ### 3.2 Type Authority & Load Priority
 
 Sensor type is determined by the hardware protocol, not human choice. The load priority is:

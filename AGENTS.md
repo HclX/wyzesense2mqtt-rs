@@ -52,9 +52,9 @@ Several agents may work here at once, with the user (HclX) reviewing. Read this 
    density and idioms.
 4. Checks before you push:
    - `cargo build` and `cargo test`: all pass.
-   - `cargo clippy --all-targets`: no new warnings in what you touched.
-   - Formatting: the tree isn't rustfmt-clean yet (#14). Format only the code you change, and don't run `cargo fmt`
-     over whole files you otherwise leave alone.
+   - `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings`: clean. CI checks both, with the Rust version
+     pinned in `.github/workflows/docker-image.yml`. A lint that does not fit this code is allowed once, in
+     `Cargo.toml`, with its reason.
    - A behaviour change gets a test. A protocol or hardware behaviour gets a test against `VirtualDongle` or
      `SimDongle`.
 5. Dashboard changes: check the page at phone width (about 390 px) as well as desktop, in both light and dark mode.

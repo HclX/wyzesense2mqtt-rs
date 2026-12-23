@@ -1,9 +1,9 @@
 use super::AsyncTransport;
 use async_trait::async_trait;
-use std::io::{Result, Error, ErrorKind, Read, Write};
+use std::fs::File;
+use std::io::{Error, ErrorKind, Read, Result, Write};
 use std::path::Path;
 use std::sync::Arc;
-use std::fs::File;
 
 #[derive(Clone)]
 pub struct HidrawTransport {
@@ -21,15 +21,12 @@ impl HidrawTransport {
 
         // Open and clone file descriptor inside a blocking thread
         let (read_file, write_file) = tokio::task::spawn_blocking(move || {
-            let f = std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(path_buf)?;
+            let f = std::fs::OpenOptions::new().read(true).write(true).open(path_buf)?;
             let f_clone = f.try_clone()?;
             Ok::<(_, _), std::io::Error>((f, f_clone))
         })
         .await
-        .map_err(|_| Error::new(ErrorKind::Other, "Join error during file open"))??;
+        .map_err(|_| Error::other("Join error during file open"))??;
 
         Ok(Self {
             read_file: Arc::new(std::sync::Mutex::new(read_file)),
@@ -93,7 +90,7 @@ impl AsyncTransport for HidrawTransport {
             }
         })
         .await
-        .map_err(|_| Error::new(ErrorKind::Other, "Join error during blocking read"))?;
+        .map_err(|_| Error::other("Join error during blocking read"))?;
 
         match res {
             Ok((n, temp_buf)) if n > 0 => {
@@ -101,8 +98,15 @@ impl AsyncTransport for HidrawTransport {
 
                 if actual_len > 0 && tracing::enabled!(tracing::Level::TRACE) {
                     let raw_hex = temp_buf[..n].iter().map(|b| format!("{:02X}", b)).collect::<Vec<String>>().join(",");
-                    let proto_hex = buf[..actual_len].iter().map(|b| format!("{:02X}", b)).collect::<Vec<String>>().join(",");
-                    tracing::trace!("WIRE READ raw={} bytes:[{}] proto={} bytes:[{}]", n, raw_hex, actual_len, proto_hex);
+                    let proto_hex =
+                        buf[..actual_len].iter().map(|b| format!("{:02X}", b)).collect::<Vec<String>>().join(",");
+                    tracing::trace!(
+                        "WIRE READ raw={} bytes:[{}] proto={} bytes:[{}]",
+                        n,
+                        raw_hex,
+                        actual_len,
+                        proto_hex
+                    );
                 }
                 Ok(actual_len)
             }
@@ -127,8 +131,51 @@ impl AsyncTransport for HidrawTransport {
             file.flush()
         })
         .await
-        .map_err(|_| Error::new(ErrorKind::Other, "Join error during blocking write"))?
+        .map_err(|_| Error::other("Join error during blocking write"))?
     }
+}
+
+/// Scans Linux sysfs hidraw directory to automatically discover ALL assigned device node paths
+/// for Wyze Sense USB Bridges (Vendor ID: 1a86, Product ID: e024).
+///
+/// Returns a `Vec<String>` of device paths (e.g., `["/dev/hidraw0", "/dev/hidraw2"]`).
+pub fn discover_all_dongle_devices() -> std::result::Result<Vec<String>, Box<dyn std::error::Error + Send + Sync>> {
+    let sys_path = "/sys/class/hidraw";
+    let dir = std::fs::read_dir(sys_path).map_err(|e| {
+        Error::new(ErrorKind::NotFound, format!("Failed to open Linux /sys/class/hidraw directory: {}", e))
+    })?;
+
+    let mut devices = Vec::new();
+    for entry in dir.flatten() {
+        let path = entry.path();
+        if let Ok(link) = std::fs::read_link(&path) {
+            let link_str = link.to_string_lossy().to_lowercase();
+            // Check for QinHeng Electronics Wyze Bridge signature (1a86:e024)
+            if (link_str.contains("1a86:e024") || (link_str.contains("1a86") && link_str.contains("e024")))
+                && let Some(name) = path.file_name().and_then(|n| n.to_str())
+            {
+                devices.push(format!("/dev/{}", name));
+            }
+        }
+    }
+
+    // Sort for deterministic ordering (hidraw0, hidraw1, ...)
+    devices.sort();
+    Ok(devices)
+}
+
+/// Scans Linux sysfs hidraw directory to automatically discover the assigned device node path
+/// for the Wyze Sense USB Bridge (Vendor ID: 1a86, Product ID: e024).
+///
+/// Returns the first discovered device. For multi-dongle support, use `discover_all_dongle_devices()`.
+pub fn discover_dongle_device() -> std::result::Result<String, Box<dyn std::error::Error + Send + Sync>> {
+    let devices = discover_all_dongle_devices()?;
+    devices.into_iter().next().ok_or_else(|| {
+        Box::new(Error::new(
+            ErrorKind::NotFound,
+            "Wyze Sense USB Dongle device node could not be discovered automatically. Please make sure it is plugged in.",
+        )) as Box<dyn std::error::Error + Send + Sync>
+    })
 }
 
 #[cfg(test)]
@@ -137,17 +184,13 @@ mod tests {
 
     #[test]
     fn test_hid_frame_short_packet_discards_stale_data() {
-        let mut raw = vec![
-            0x08, 
-            0x55, 0xAA, 0x43, 0x04, 0x28, 0x01, 0x01, 0x6F,
-        ];
-        raw.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF, 0x37, 0x37, 0x43, 0x36,
-                                 0x38, 0x31, 0x39, 0x33, 0x07, 0x15, 0x5F, 0x00,
-                                 0x03, 0x15, 0x2E, 0x30, 0x11, 0x36, 0x26, 0x08,
-                                 0x87, 0x55, 0xAA, 0x53, 0x1F, 0x19, 0x00, 0x00,
-                                 0x01, 0x9E, 0x6C, 0x1F, 0x8D, 0xFE, 0xE8, 0x37,
-                                 0x37, 0x43, 0x36, 0x38, 0x31, 0x39, 0x33, 0x07,
-                                 0x18, 0x5F, 0x00, 0x03, 0x18, 0x06, 0x30]);
+        let mut raw = vec![0x08, 0x55, 0xAA, 0x43, 0x04, 0x28, 0x01, 0x01, 0x6F];
+        raw.extend_from_slice(&[
+            0xDE, 0xAD, 0xBE, 0xEF, 0x37, 0x37, 0x43, 0x36, 0x38, 0x31, 0x39, 0x33, 0x07, 0x15, 0x5F, 0x00, 0x03, 0x15,
+            0x2E, 0x30, 0x11, 0x36, 0x26, 0x08, 0x87, 0x55, 0xAA, 0x53, 0x1F, 0x19, 0x00, 0x00, 0x01, 0x9E, 0x6C, 0x1F,
+            0x8D, 0xFE, 0xE8, 0x37, 0x37, 0x43, 0x36, 0x38, 0x31, 0x39, 0x33, 0x07, 0x18, 0x5F, 0x00, 0x03, 0x18, 0x06,
+            0x30,
+        ]);
 
         let mut output = [0u8; 128];
         let n = extract_hid_frame(&raw, &mut output);
@@ -158,14 +201,13 @@ mod tests {
 
     #[test]
     fn test_hid_frame_full_frame_multi_packet() {
-        let mut raw = vec![0x3E]; 
+        let mut raw = vec![0x3E];
         raw.extend_from_slice(&[0x55, 0xAA, 0x43, 0x04, 0x28, 0x01, 0x01, 0x6F]);
-        raw.extend_from_slice(&[0x55, 0xAA, 0x53, 0x1F, 0x19, 0x00, 0x00, 0x01,
-                                 0x9E, 0x68, 0xB1, 0x59, 0xEA, 0xE8, 0x37, 0x37,
-                                 0x43, 0x36, 0x38, 0x31, 0x39, 0x33, 0x07, 0x15,
-                                 0x5F, 0x00, 0x03, 0x15, 0x2E, 0x30, 0x11, 0x36,
-                                 0x26, 0x08, 0x87]);
-        while raw.len() < 63 { 
+        raw.extend_from_slice(&[
+            0x55, 0xAA, 0x53, 0x1F, 0x19, 0x00, 0x00, 0x01, 0x9E, 0x68, 0xB1, 0x59, 0xEA, 0xE8, 0x37, 0x37, 0x43, 0x36,
+            0x38, 0x31, 0x39, 0x33, 0x07, 0x15, 0x5F, 0x00, 0x03, 0x15, 0x2E, 0x30, 0x11, 0x36, 0x26, 0x08, 0x87,
+        ]);
+        while raw.len() < 63 {
             raw.push(0x00);
         }
 
@@ -180,12 +222,8 @@ mod tests {
     #[test]
     fn test_hid_frame_enr_response_length_0x17() {
         let raw = vec![
-            0x17,
-            0x55, 0xAA, 0x43, 0x13, 0x03,
-            0x55, 0xFF, 0xEB, 0x67, 0xD8, 0xC5, 0xF8, 0x70,
-            0xB9, 0x43, 0xB0, 0x21, 0xCC, 0x02, 0x3E, 0xEC,
-            0x0A, 0xC8,
-            0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x00, 0x00, 0x00,
+            0x17, 0x55, 0xAA, 0x43, 0x13, 0x03, 0x55, 0xFF, 0xEB, 0x67, 0xD8, 0xC5, 0xF8, 0x70, 0xB9, 0x43, 0xB0, 0x21,
+            0xCC, 0x02, 0x3E, 0xEC, 0x0A, 0xC8, 0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x00, 0x00, 0x00,
         ];
 
         let mut output = [0u8; 128];
@@ -199,11 +237,8 @@ mod tests {
     #[test]
     fn test_hid_frame_mac_response_length_0x0f() {
         let raw = vec![
-            0x0F,
-            0x55, 0xAA, 0x43, 0x0B, 0x05,
-            0x37, 0x37, 0x41, 0x38, 0x35, 0x41, 0x33, 0x36,
-            0x03, 0x18,
-            0xB0, 0x21, 0xCC, 0x02, 0x3E, 0xEC,
+            0x0F, 0x55, 0xAA, 0x43, 0x0B, 0x05, 0x37, 0x37, 0x41, 0x38, 0x35, 0x41, 0x33, 0x36, 0x03, 0x18, 0xB0, 0x21,
+            0xCC, 0x02, 0x3E, 0xEC,
         ];
 
         let mut output = [0u8; 128];
@@ -271,48 +306,4 @@ mod tests {
         assert_eq!(n, 5);
         assert_eq!(&output[..5], &[0x55, 0xAA, 0x43, 0x03, 0x27]);
     }
-}
-
-/// Scans Linux sysfs hidraw directory to automatically discover ALL assigned device node paths
-/// for Wyze Sense USB Bridges (Vendor ID: 1a86, Product ID: e024).
-///
-/// Returns a `Vec<String>` of device paths (e.g., `["/dev/hidraw0", "/dev/hidraw2"]`).
-pub fn discover_all_dongle_devices() -> std::result::Result<Vec<String>, Box<dyn std::error::Error + Send + Sync>> {
-    let sys_path = "/sys/class/hidraw";
-    let dir = std::fs::read_dir(sys_path)
-        .map_err(|e| Error::new(ErrorKind::NotFound, format!("Failed to open Linux /sys/class/hidraw directory: {}", e)))?;
-
-    let mut devices = Vec::new();
-    for entry in dir {
-        if let Ok(entry) = entry {
-            let path = entry.path();
-            if let Ok(link) = std::fs::read_link(&path) {
-                let link_str = link.to_string_lossy().to_lowercase();
-                // Check for QinHeng Electronics Wyze Bridge signature (1a86:e024)
-                if link_str.contains("1a86:e024") || (link_str.contains("1a86") && link_str.contains("e024")) {
-                    if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                        devices.push(format!("/dev/{}", name));
-                    }
-                }
-            }
-        }
-    }
-
-    // Sort for deterministic ordering (hidraw0, hidraw1, ...)
-    devices.sort();
-    Ok(devices)
-}
-
-/// Scans Linux sysfs hidraw directory to automatically discover the assigned device node path
-/// for the Wyze Sense USB Bridge (Vendor ID: 1a86, Product ID: e024).
-///
-/// Returns the first discovered device. For multi-dongle support, use `discover_all_dongle_devices()`.
-pub fn discover_dongle_device() -> std::result::Result<String, Box<dyn std::error::Error + Send + Sync>> {
-    let devices = discover_all_dongle_devices()?;
-    devices.into_iter().next().ok_or_else(|| {
-        Box::new(Error::new(
-            ErrorKind::NotFound,
-            "Wyze Sense USB Dongle device node could not be discovered automatically. Please make sure it is plugged in.",
-        )) as Box<dyn std::error::Error + Send + Sync>
-    })
 }

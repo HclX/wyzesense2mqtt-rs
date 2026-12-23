@@ -39,7 +39,8 @@ fn release_dir(root: &Path, a: &[u8], b: &[u8]) -> PathBuf {
     let dir = root.join("release");
     std::fs::create_dir_all(&dir).unwrap();
     let mut files = Vec::new();
-    for (name, img) in [("ows-sensor-contact-v1-slot-a-v0.2.4.img", a), ("ows-sensor-contact-v1-slot-b-v0.2.4.img", b)] {
+    for (name, img) in [("ows-sensor-contact-v1-slot-a-v0.2.4.img", a), ("ows-sensor-contact-v1-slot-b-v0.2.4.img", b)]
+    {
         std::fs::write(dir.join(name), img).unwrap();
         files.push(serde_json::json!({
             "file": name, "device": "Wyze v1 contact", "what": "sensor", "board": "wyze_contact_v1",
@@ -129,10 +130,10 @@ async fn ctx_ex(tag: &str, ours: bool, fast_stall: Option<Duration>) -> Ctx {
 
 async fn wait(f: &Firmware, what: &str, cond: impl Fn(&SensorJob) -> bool) -> SensorJob {
     for _ in 0..200 {
-        if let Some(j) = f.sensor_job() {
-            if cond(&j) {
-                return j;
-            }
+        if let Some(j) = f.sensor_job()
+            && cond(&j)
+        {
+            return j;
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
@@ -239,7 +240,7 @@ async fn a_sensor_heard_far_better_elsewhere_goes_through_that_gateway() {
 async fn per_sensor_local_artifact_override_and_plan_hash_confirmation() {
     use std::collections::HashMap;
     use wyzesense2mqtt_rs::firmware::{DeviceOverride, PlanStatus};
-    use wyzesense2mqtt_rs::protocol::ows::{board_id_of, OwsVersion, SensorInfo};
+    use wyzesense2mqtt_rs::protocol::ows::{OwsVersion, SensorInfo, board_id_of};
 
     let c = ctx("override", true).await;
     let board_id = board_id_of("wyze_contact_v1");
@@ -282,10 +283,7 @@ async fn per_sensor_local_artifact_override_and_plan_hash_confirmation() {
             "sensor-contact-v1",
             None,
             Some("Targeted hotfix for sensor S".into()),
-            vec![
-                ("hotfix-slot-a.img".into(), hotfix_a.clone()),
-                ("hotfix-slot-b.img".into(), hotfix_b.clone()),
-            ],
+            vec![("hotfix-slot-a.img".into(), hotfix_a.clone()), ("hotfix-slot-b.img".into(), hotfix_b.clone())],
         )
         .await
         .unwrap();
@@ -333,10 +331,7 @@ async fn per_sensor_local_artifact_override_and_plan_hash_confirmation() {
 
     // Matching plan_hash enqueues and serves the custom hotfix image
     let good_hash = HashMap::from([(S.to_string(), plan.plan_hash.clone())]);
-    let queued = c.firmware
-        .enqueue_sensor_updates(vec![S.into()], Some(GW), Some(&good_hash))
-        .await
-        .unwrap();
+    let queued = c.firmware.enqueue_sensor_updates(vec![S.into()], Some(GW), Some(&good_hash)).await.unwrap();
     assert_eq!(queued[0].from_version_u32, Some(v024));
     wait(&c.firmware, "custom hotfix offer", |j| j.sensors[0].state == SensorState::PendingCheckIn).await;
 
@@ -362,7 +357,7 @@ async fn per_sensor_local_artifact_override_and_plan_hash_confirmation() {
 #[tokio::test]
 async fn launchpad_sensor_identified_by_board_id_and_updated_via_local_artifact() {
     use wyzesense2mqtt_rs::firmware::{DeviceOverride, PlanStatus};
-    use wyzesense2mqtt_rs::protocol::ows::{board_id_of, OwsVersion, SensorInfo};
+    use wyzesense2mqtt_rs::protocol::ows::{OwsVersion, SensorInfo, board_id_of};
 
     let c = ctx("launchpad", true).await;
     let lp_brd = board_id_of("LAUNCHXL-CC1310");
@@ -411,10 +406,7 @@ async fn launchpad_sensor_identified_by_board_id_and_updated_via_local_artifact(
     c.firmware
         .set_device_override(
             S,
-            DeviceOverride {
-                local_artifact: Some("launchpad-v0.2.9".into()),
-                ..Default::default()
-            },
+            DeviceOverride { local_artifact: Some("launchpad-v0.2.9".into()), ..Default::default() },
         )
         .unwrap();
 
@@ -434,10 +426,10 @@ async fn wait_queue(
     cond: impl Fn(&wyzesense2mqtt_rs::firmware::PendingSensorOta) -> bool,
 ) -> wyzesense2mqtt_rs::firmware::PendingSensorOta {
     for _ in 0..200 {
-        if let Some(q) = f.pending_sensor_queue().into_iter().find(|i| i.mac == S) {
-            if cond(&q) {
-                return q;
-            }
+        if let Some(q) = f.pending_sensor_queue().into_iter().find(|i| i.mac == S)
+            && cond(&q)
+        {
+            return q;
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
@@ -521,8 +513,13 @@ async fn mid_transfer_stall_triggers_cooldown_and_clears_flag_ota() {
     let cd = wait_queue(&c.firmware, "stalled -> cooling down", |q| q.state == SensorState::CoolingDown).await;
     assert_eq!(cd.retry_count, 1);
     assert_eq!(cd.last_outcome.as_deref(), Some("stalled"));
-    tokio::time::sleep(Duration::from_millis(150)).await;
-    assert_eq!(c.gw.ows().flags & ows::FLAG_OTA, 0);
+    for _ in 0..200 {
+        if c.gw.ows().flags & ows::FLAG_OTA == 0 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("the gateway's OTA flag was not cleared after the stall");
 }
 
 #[tokio::test]
@@ -533,21 +530,12 @@ async fn multi_sensor_wave_stages_all_without_dropping_offer_acks() {
     c.firmware.start_sensor_update(GW, macs.clone(), "contact-v1").await.unwrap();
     for m in &macs {
         for _ in 0..200 {
-            if c.firmware
-                .pending_sensor_queue()
-                .iter()
-                .any(|q| &q.mac == m && q.state == SensorState::PendingCheckIn)
-            {
+            if c.firmware.pending_sensor_queue().iter().any(|q| &q.mac == m && q.state == SensorState::PendingCheckIn) {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
-        let item = c
-            .firmware
-            .pending_sensor_queue()
-            .into_iter()
-            .find(|q| &q.mac == m)
-            .expect("sensor in queue");
+        let item = c.firmware.pending_sensor_queue().into_iter().find(|q| &q.mac == m).expect("sensor in queue");
         assert_eq!(
             item.state,
             SensorState::PendingCheckIn,
@@ -641,8 +629,7 @@ async fn stale_queue_item_marked_already_up_to_date_before_staging() {
 
     c.firmware.start_sensor_update(GW, vec![S.into()], "contact-v1").await.unwrap();
     wait_queue(&c.firmware, "already up to date", |q| {
-        q.state == SensorState::Done
-            && q.message.as_deref().is_some_and(|m| m.contains("Already up to date"))
+        q.state == SensorState::Done && q.message.as_deref().is_some_and(|m| m.contains("Already up to date"))
     })
     .await;
 
@@ -848,10 +835,7 @@ async fn remote_roaming_migration_preregisters_stages_cmd_and_cleans_source() {
         dir.join("state.yaml").to_string_lossy().to_string(),
     )));
     let roaming = Roaming::new(
-        RoamingConfig {
-            probe_timeout: Duration::from_millis(300),
-            ..Default::default()
-        },
+        RoamingConfig { probe_timeout: Duration::from_millis(300), ..Default::default() },
         Arc::clone(&engines),
         Arc::clone(&sm),
         broadcast_tx.clone(),
@@ -932,10 +916,7 @@ async fn remote_roaming_migration_preregisters_stages_cmd_and_cleans_source() {
     }
     let _ = firmware.migrate_sensors_to_roaming(None, None).await.unwrap();
     assert!(firmware.migrating_sensors().is_empty());
-    assert!(
-        !gw_b.ows().table.iter().any(|e| e.mac == S_MIG),
-        "old gateway must have migrated sensor removed"
-    );
+    assert!(!gw_b.ows().table.iter().any(|e| e.mac == S_MIG), "old gateway must have migrated sensor removed");
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1034,14 +1015,8 @@ async fn ota_cap_delta_serves_local_base_patch_and_snaps_progress_to_100_on_done
         .await
         .unwrap();
 
-    firmware
-        .start_sensor_update(GW, vec![S.into(), "778B8C64".into()], "contact-v1")
-        .await
-        .unwrap();
-    wait(&firmware, "both staged", |j| {
-        j.sensors.iter().all(|r| r.state == SensorState::PendingCheckIn)
-    })
-    .await;
+    firmware.start_sensor_update(GW, vec![S.into(), "778B8C64".into()], "contact-v1").await.unwrap();
+    wait(&firmware, "both staged", |j| j.sensors.iter().all(|r| r.state == SensorState::PendingCheckIn)).await;
 
     // 1. Sensor S runs an unknown base (crc14 = 0x3ABC): pure sparse stream caps intermediate progress at 4096 B,
     //    and `OTA_DONE_OK` snaps `done` cleanly to `total_len` (100%).

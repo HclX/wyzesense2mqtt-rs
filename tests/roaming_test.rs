@@ -56,17 +56,22 @@ impl World {
         let id: String = id.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
         let config_path = format!("/tmp/roam_{}_config.yaml", id);
         let state_path = format!("/tmp/roam_{}_state.yaml", id);
-        let sensors = Arc::new(Mutex::new(SensorManager::new(
-            config_path.clone(),
-            state_path.clone(),
-        )));
+        let sensors = Arc::new(Mutex::new(SensorManager::new(config_path.clone(), state_path.clone())));
         let engines: EnginesMap = Arc::new(tokio::sync::Mutex::new(Default::default()));
         let (broadcast_tx, _) = tokio::sync::broadcast::channel(16);
         let roaming = Roaming::new(cfg, Arc::clone(&engines), Arc::clone(&sensors), broadcast_tx);
         let (raw_tx, raw_rx) = mpsc::channel(128);
         let (event_tx, events) = mpsc::channel(128);
         roaming.spawn(raw_rx, event_tx);
-        World { engines, sensors, roaming, raw_tx, events, exits: Vec::new(), temp_files: vec![config_path, state_path] }
+        World {
+            engines,
+            sensors,
+            roaming,
+            raw_tx,
+            events,
+            exits: Vec::new(),
+            temp_files: vec![config_path, state_path],
+        }
     }
 
     /// Connects a dongle the way the daemon does: handshake, sensor list,
@@ -756,10 +761,7 @@ async fn seclink_e2e_invalid_passphrase_mismatch_and_gw_boot_repush() {
         assert!(gw.ows().net_key.is_none(), "mismatched key must NOT be pushed automatically");
         assert_eq!(w.roaming.gateway_json("GWAAAAAA").unwrap()["net_key_loaded"], false);
 
-        w.roaming
-            .configure_network_key(NetworkKeyAction::ConfirmOverwrite)
-            .await
-            .unwrap();
+        w.roaming.configure_network_key(NetworkKeyAction::ConfirmOverwrite).await.unwrap();
         assert_eq!(w.roaming.status_json()["security"]["state"], "active");
         assert_eq!(gw.ows().net_key, Some(other_key));
         assert_eq!(w.roaming.gateway_json("GWAAAAAA").unwrap()["net_key_loaded"], true);
@@ -834,10 +836,7 @@ async fn overheard_sealed_hands_over_when_owner_cannot_hear_sensor() {
         b.inject_overheard_sealed(S_SHORT, 78, &sl_frame(ctr));
         tokio::time::sleep(Duration::from_millis(120)).await;
     }
-    wait_for("out-of-range secured sensor handed over to B", || {
-        b.ows().table.iter().any(|s| s.mac == S)
-    })
-    .await;
+    wait_for("out-of-range secured sensor handed over to B", || b.ows().table.iter().any(|s| s.mac == S)).await;
     assert!(a.ows().table.is_empty(), "dropped at unreachable owner A");
     assert_eq!(a.ows().log, vec![format!("delete {}", S)]);
     assert_eq!(b.ows().log, vec![format!("add {} {:04X}", S, S_SHORT)]);

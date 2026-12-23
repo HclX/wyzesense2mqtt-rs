@@ -48,41 +48,32 @@ impl TestHarness {
     ///
     /// Then starts the web server on a random port.
     pub async fn boot(dongles: Vec<VirtualDongle>) -> Self {
-        let _ = tracing_subscriber::fmt()
-            .with_max_level(tracing::Level::DEBUG)
-            .try_init();
+        let _ = tracing_subscriber::fmt().with_max_level(tracing::Level::DEBUG).try_init();
 
         let (event_tx, event_rx) = mpsc::channel::<DongleEvent>(128);
         let (broadcast_tx, _) = tokio::sync::broadcast::channel::<()>(16);
 
-        let engines: EnginesMap =
-            Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new()));
+        let engines: EnginesMap = Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new()));
 
         // Use temp files for state persistence in tests
-        let test_id = std::time::SystemTime::now()
-            .duration_since(std::time::SystemTime::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
+        let test_id =
+            std::time::SystemTime::now().duration_since(std::time::SystemTime::UNIX_EPOCH).unwrap().as_nanos();
         let config_path = format!("/tmp/test_harness_{}_config.yaml", test_id);
         let state_path = format!("/tmp/test_harness_{}_state.yaml", test_id);
 
-        let sensor_manager = Arc::new(Mutex::new(SensorManager::new(
-            config_path.clone(),
-            state_path.clone(),
-        )));
+        let sensor_manager = Arc::new(Mutex::new(SensorManager::new(config_path.clone(), state_path.clone())));
 
         let mut exit_handles = Vec::new();
 
         for dongle in &dongles {
-            let mut engine = Engine::new(
-                dongle.transport(),
-                event_tx.clone(),
-            );
+            let mut engine = Engine::new(dongle.transport(), event_tx.clone());
             engine.attach_peer_context(&engines, &sensor_manager);
             let exit_tx = engine.start();
 
             // Handshake
-            engine.initialize_handshake().await
+            engine
+                .initialize_handshake()
+                .await
                 .unwrap_or_else(|e| panic!("Handshake failed for dongle {}: {}", dongle.mac(), e));
 
             let mac = engine.dongle_mac().unwrap_or("unknown").to_string();
@@ -124,16 +115,24 @@ impl TestHarness {
         let sm_server = Arc::clone(&sensor_manager);
         let broadcast_server = broadcast_tx.clone();
         let event_tx_server = event_tx.clone();
-        let dongle_config_path = std::env::temp_dir()
-            .join(format!("wyze-dongles-{}.yaml", port))
-            .to_string_lossy()
-            .to_string();
+        let dongle_config_path =
+            std::env::temp_dir().join(format!("wyze-dongles-{}.yaml", port)).to_string_lossy().to_string();
         let temp_files = vec![config_path, state_path, dongle_config_path.clone()];
         tokio::spawn(async move {
             if let Err(e) = start_web_server(
-                engines_server, sm_server, broadcast_server, event_tx_server, port, None,
-                tokio::sync::mpsc::channel(1).0, None, None, dongle_config_path,
-            ).await {
+                engines_server,
+                sm_server,
+                broadcast_server,
+                event_tx_server,
+                port,
+                None,
+                tokio::sync::mpsc::channel(1).0,
+                None,
+                None,
+                dongle_config_path,
+            )
+            .await
+            {
                 panic!("Web server failed: {}", e);
             }
         });
@@ -158,9 +157,7 @@ impl TestHarness {
 
     /// GET /api/dongles — returns the full JSON response body.
     pub async fn get_dongles(&self) -> Value {
-        let resp = self.client
-            .get(&format!("{}/api/dongles", self.base_url))
-            .send().await.unwrap();
+        let resp = self.client.get(format!("{}/api/dongles", self.base_url)).send().await.unwrap();
         assert_eq!(resp.status(), 200, "GET /api/dongles failed");
         resp.json().await.unwrap()
     }
@@ -168,52 +165,52 @@ impl TestHarness {
     /// POST /api/scan — enable or disable scan on a dongle.
     pub async fn set_scan(&self, dongle_mac: &str, enable: bool) -> reqwest::Response {
         self.client
-            .post(&format!("{}/api/scan", self.base_url))
+            .post(format!("{}/api/scan", self.base_url))
             .json(&serde_json::json!({ "enable": enable, "dongle_mac": dongle_mac }))
-            .send().await.unwrap()
+            .send()
+            .await
+            .unwrap()
     }
 
     /// POST /api/verify — verify a scanned sensor.
     pub async fn verify_sensor(&self, dongle_mac: &str, sensor_mac: &str, sensor_type: &str) -> reqwest::Response {
         self.client
-            .post(&format!("{}/api/verify", self.base_url))
+            .post(format!("{}/api/verify", self.base_url))
             .json(&serde_json::json!({
                 "dongle_mac": dongle_mac,
                 "mac": sensor_mac,
                 "sensor_type": sensor_type,
             }))
-            .send().await.unwrap()
+            .send()
+            .await
+            .unwrap()
     }
 
     /// DELETE /api/sensors/:mac — unpair a sensor.
     pub async fn delete_sensor(&self, sensor_mac: &str) -> reqwest::Response {
-        self.client
-            .delete(&format!("{}/api/sensors/{}", self.base_url, sensor_mac))
-            .send().await.unwrap()
+        self.client.delete(format!("{}/api/sensors/{}", self.base_url, sensor_mac)).send().await.unwrap()
     }
 
     /// POST /api/raw — send a raw packet.
     pub async fn send_raw(&self, dongle_mac: &str, bytes: Vec<u8>) -> reqwest::Response {
         self.client
-            .post(&format!("{}/api/raw", self.base_url))
+            .post(format!("{}/api/raw", self.base_url))
             .json(&serde_json::json!({ "bytes": bytes, "dongle_mac": dongle_mac }))
-            .send().await.unwrap()
+            .send()
+            .await
+            .unwrap()
     }
 
     /// POST /api/fix — trigger ghost sensor cleanup.
     #[allow(dead_code)]
     pub async fn fix_sensors(&self) -> reqwest::Response {
-        self.client
-            .post(&format!("{}/api/fix", self.base_url))
-            .send().await.unwrap()
+        self.client.post(format!("{}/api/fix", self.base_url)).send().await.unwrap()
     }
 
     /// POST /api/chime/:mac — trigger chime.
     #[allow(dead_code)]
     pub async fn trigger_chime(&self, sensor_mac: &str) -> reqwest::Response {
-        self.client
-            .post(&format!("{}/api/chime/{}", self.base_url, sensor_mac))
-            .send().await.unwrap()
+        self.client.post(format!("{}/api/chime/{}", self.base_url, sensor_mac)).send().await.unwrap()
     }
 
     // -----------------------------------------------------------------------
@@ -223,23 +220,14 @@ impl TestHarness {
     /// Wait for a DongleEvent on the event channel with a timeout.
     /// Returns `None` if the timeout expires.
     pub async fn expect_event(&mut self, timeout_ms: u64) -> Option<DongleEvent> {
-        tokio::time::timeout(
-            Duration::from_millis(timeout_ms),
-            self.event_rx.recv(),
-        ).await.ok().flatten()
+        tokio::time::timeout(Duration::from_millis(timeout_ms), self.event_rx.recv()).await.ok().flatten()
     }
 
     /// Drain all pending events and return them.
     pub async fn drain_events(&mut self) -> Vec<DongleEvent> {
         let mut events = Vec::new();
-        loop {
-            match tokio::time::timeout(
-                Duration::from_millis(100),
-                self.event_rx.recv(),
-            ).await {
-                Ok(Some(event)) => events.push(event),
-                _ => break,
-            }
+        while let Ok(Some(event)) = tokio::time::timeout(Duration::from_millis(100), self.event_rx.recv()).await {
+            events.push(event);
         }
         events
     }
@@ -253,10 +241,7 @@ impl TestHarness {
                 None => return true,
             }
         };
-        let result = tokio::time::timeout(
-            Duration::from_millis(timeout_ms),
-            notify.notified(),
-        ).await;
+        let result = tokio::time::timeout(Duration::from_millis(timeout_ms), notify.notified()).await;
         if result.is_ok() {
             let mut map = self.engines.lock().await;
             map.remove(mac);

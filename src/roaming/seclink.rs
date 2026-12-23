@@ -70,9 +70,7 @@ impl SecurityManager {
         from_env: bool,
         direct_key: Option<[u8; 16]>,
     ) -> Self {
-        let skipped = state_dir
-            .as_ref()
-            .is_some_and(|d| d.join("network_key.skipped").exists());
+        let skipped = state_dir.as_ref().is_some_and(|d| d.join("network_key.skipped").exists());
         let expected_fp = state_dir
             .as_ref()
             .and_then(|d| std::fs::read_to_string(d.join("network_key.fp")).ok())
@@ -82,11 +80,7 @@ impl SecurityManager {
         // 1. Resolve candidate key + source with precedence: env > config > state/network_key > direct_key
         let resolved: Result<Option<([u8; 16], SecurityKeySource)>, (SecurityKeySource, String)> =
             if let Some(raw) = raw_config_key {
-                let src = if from_env {
-                    SecurityKeySource::Env
-                } else {
-                    SecurityKeySource::Config
-                };
+                let src = if from_env { SecurityKeySource::Env } else { SecurityKeySource::Config };
                 match parse_hex_key(raw) {
                     Ok(k) => Ok(Some((k, src))),
                     Err(e) => Err((src, e)),
@@ -142,10 +136,10 @@ impl SecurityManager {
                         SecurityState::Active { key, fingerprint: fp, source }
                     }
                 } else {
-                    if let Some(dir) = &state_dir {
-                        if let Err(e) = write_secret_file(&dir.join("network_key.fp"), &format!("{}\n", fp)) {
-                            warn!("Failed to persist network_key.fp: {}", e);
-                        }
+                    if let Some(dir) = &state_dir
+                        && let Err(e) = write_secret_file(&dir.join("network_key.fp"), &format!("{}\n", fp))
+                    {
+                        warn!("Failed to persist network_key.fp: {}", e);
                     }
                     SecurityState::Active { key, fingerprint: fp, source }
                 }
@@ -185,15 +179,14 @@ impl SecurityManager {
     /// Save a new key to `state/network_key` (0600) and `state/network_key.fp`, activating it immediately.
     pub fn set_state_key(&mut self, key: [u8; 16], overwrite_fp: bool) -> Result<String, String> {
         let fp = key_fingerprint(&key);
-        if !overwrite_fp {
-            if let SecurityState::FingerprintMismatch { expected_fp, .. } = &self.state {
-                if expected_fp != &fp {
-                    return Err(format!(
-                        "new key fingerprint {} does not match previous fingerprint {}; pass confirm_overwrite: true to replace it",
-                        fp, expected_fp
-                    ));
-                }
-            }
+        if !overwrite_fp
+            && let SecurityState::FingerprintMismatch { expected_fp, .. } = &self.state
+            && expected_fp != &fp
+        {
+            return Err(format!(
+                "new key fingerprint {} does not match previous fingerprint {}; pass confirm_overwrite: true to replace it",
+                fp, expected_fp
+            ));
         }
         if let Some(dir) = &self.state_dir {
             write_secret_file(&dir.join("network_key"), &format!("{}\n", format_hex_key(&key)))?;
@@ -201,11 +194,7 @@ impl SecurityManager {
             let _ = std::fs::remove_file(dir.join("network_key.skipped"));
         }
         self.skipped = false;
-        self.state = SecurityState::Active {
-            key,
-            fingerprint: fp.clone(),
-            source: SecurityKeySource::StateFile,
-        };
+        self.state = SecurityState::Active { key, fingerprint: fp.clone(), source: SecurityKeySource::StateFile };
         info!("Secured link network_key saved to state/network_key (fingerprint {})", fp);
         Ok(fp)
     }
@@ -221,11 +210,7 @@ impl SecurityManager {
             if let Some(dir) = &self.state_dir {
                 write_secret_file(&dir.join("network_key.fp"), &format!("{}\n", fp))?;
             }
-            self.state = SecurityState::Active {
-                key,
-                fingerprint: fp.clone(),
-                source,
-            };
+            self.state = SecurityState::Active { key, fingerprint: fp.clone(), source };
             info!("User confirmed network_key overwrite (new fingerprint {})", fp);
             Ok(Some(key))
         } else {
@@ -282,13 +267,7 @@ impl SecurityManager {
                 "current_fingerprint": null,
                 "can_confirm_overwrite": false,
             }),
-            SecurityState::FingerprintMismatch {
-                expected_fp,
-                current_fp,
-                source,
-                message,
-                ..
-            } => serde_json::json!({
+            SecurityState::FingerprintMismatch { expected_fp, current_fp, source, message, .. } => serde_json::json!({
                 "state": "fingerprint_mismatch",
                 "source": source.as_str(),
                 "fingerprint": null,
@@ -305,17 +284,14 @@ impl SecurityManager {
 
 pub fn parse_hex_key(raw: &str) -> Result<[u8; 16], String> {
     let trimmed = raw.trim();
-    let hex = trimmed
-        .strip_prefix("0x")
-        .or_else(|| trimmed.strip_prefix("0X"))
-        .unwrap_or(trimmed);
+    let hex = trimmed.strip_prefix("0x").or_else(|| trimmed.strip_prefix("0X")).unwrap_or(trimmed);
     if hex.len() != 32 {
         return Err(format!("must be 32 hex characters (got {})", hex.len()));
     }
     let mut out = [0u8; 16];
     for i in 0..16 {
-        out[i] = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16)
-            .map_err(|_| "contains non-hex characters".to_string())?;
+        out[i] =
+            u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).map_err(|_| "contains non-hex characters".to_string())?;
     }
     Ok(out)
 }
@@ -353,10 +329,8 @@ pub fn derive_key_from_passphrase(passphrase: &str) -> Result<[u8; 16], String> 
 pub fn generate_random_key() -> Result<[u8; 16], String> {
     use std::io::Read;
     let mut buf = [0u8; 16];
-    let mut f = std::fs::File::open("/dev/urandom")
-        .map_err(|e| format!("failed to open /dev/urandom: {}", e))?;
-    f.read_exact(&mut buf)
-        .map_err(|e| format!("failed to read random key: {}", e))?;
+    let mut f = std::fs::File::open("/dev/urandom").map_err(|e| format!("failed to open /dev/urandom: {}", e))?;
+    f.read_exact(&mut buf).map_err(|e| format!("failed to read random key: {}", e))?;
     Ok(buf)
 }
 
@@ -380,21 +354,19 @@ pub fn write_secret_file(path: &Path, content: &str) -> Result<(), String> {
 // ---------------------------------------------------------------------------
 
 const SHA256_K: [u32; 64] = [
-    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
-    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
-    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
-    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
-    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98,
+    0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786,
+    0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8,
+    0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13,
+    0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819,
+    0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a,
+    0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+    0xc67178f2,
 ];
 
 pub fn sha256(data: &[u8]) -> [u8; 32] {
-    let mut h: [u32; 8] = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
-        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
-    ];
+    let mut h: [u32; 8] =
+        [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
     let bit_len = (data.len() as u64) * 8;
     let mut msg = data.to_vec();
     msg.push(0x80);
@@ -403,15 +375,10 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
     }
     msg.extend_from_slice(&bit_len.to_be_bytes());
 
-    for chunk in msg.chunks_exact(64) {
+    for chunk in msg.as_chunks::<64>().0 {
         let mut w = [0u32; 64];
         for i in 0..16 {
-            w[i] = u32::from_be_bytes([
-                chunk[4 * i],
-                chunk[4 * i + 1],
-                chunk[4 * i + 2],
-                chunk[4 * i + 3],
-            ]);
+            w[i] = u32::from_be_bytes([chunk[4 * i], chunk[4 * i + 1], chunk[4 * i + 2], chunk[4 * i + 3]]);
         }
         for i in 16..64 {
             let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
@@ -422,11 +389,7 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
         for i in 0..64 {
             let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
             let ch = (e & f) ^ ((!e) & g);
-            let t1 = hh
-                .wrapping_add(s1)
-                .wrapping_add(ch)
-                .wrapping_add(SHA256_K[i])
-                .wrapping_add(w[i]);
+            let t1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(SHA256_K[i]).wrapping_add(w[i]);
             let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
             let maj = (a & b) ^ (a & c) ^ (b & c);
             let t2 = s0.wrapping_add(maj);

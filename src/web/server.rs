@@ -6,30 +6,33 @@ use crate::transport::GatewayTransport;
 use serde_json::json;
 
 use axum::{
-    extract::{Path, State},
-    extract::ws::WebSocketUpgrade,
-    http::StatusCode,
-    response::{Html, IntoResponse, sse::{Event, Sse}},
-    routing::{delete, get, post},
     Json, Router,
+    extract::ws::WebSocketUpgrade,
+    extract::{Path, State},
+    http::StatusCode,
+    response::{
+        Html, IntoResponse,
+        sse::{Event, Sse},
+    },
+    routing::{delete, get, post},
 };
 use serde::{Deserialize, Serialize};
-use tokio_stream::wrappers::BroadcastStream;
-use tokio_stream::StreamExt;
 use std::convert::Infallible;
-use std::sync::Arc;
 use std::net::SocketAddr;
+use std::sync::Arc;
+use tokio_stream::StreamExt;
+use tokio_stream::wrappers::BroadcastStream;
 
 use axum::extract::ws::{CloseFrame, Message, WebSocket};
 use futures_util::SinkExt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tower_http::cors::{Any, CorsLayer};
-use tracing::{info, debug, error, warn};
+use tracing::{debug, error, info, warn};
 
-use crate::protocol::sensor::SensorManager;
 use crate::config::dongles::DonglesConfig;
 use crate::gateway::mqtt::DongleStatus;
+use crate::protocol::sensor::SensorManager;
 
 pub struct WebState {
     pub engines: EnginesMap,
@@ -155,7 +158,14 @@ pub async fn start_web_server(
     firmware: Option<Arc<crate::firmware::Firmware>>,
     dongle_config_path: String,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let dongle_names = DonglesConfig::load_from_yaml(&dongle_config_path).unwrap_or_default();
+    let dongle_names = DonglesConfig::load_from_yaml(&dongle_config_path).unwrap_or_else(|e| {
+        tracing::error!(
+            "Could not read {}: {}. Gateway names are not used, and changes are not saved, until it is corrected and the daemon restarted.",
+            dongle_config_path,
+            e
+        );
+        DonglesConfig::default()
+    });
     let shared_state = Arc::new(WebState {
         engines,
         sensor_manager,
@@ -173,16 +183,13 @@ pub async fn start_web_server(
     let addr = SocketAddr::from(([0, 0, 0, 0], port));
     let listener = tokio::net::TcpListener::bind(addr).await?;
     info!("Web interface successfully started. Listening on http://{}", addr);
-    
+
     axum::serve(listener, router(shared_state).into_make_service_with_connect_info::<SocketAddr>()).await?;
     Ok(())
 }
 
 fn router(shared_state: Arc<WebState>) -> Router {
-    let cors = CorsLayer::new()
-        .allow_origin(Any)
-        .allow_methods(Any)
-        .allow_headers(Any);
+    let cors = CorsLayer::new().allow_origin(Any).allow_methods(Any).allow_headers(Any);
 
     Router::new()
         .route("/", get(serve_dashboard))
@@ -223,10 +230,7 @@ fn router(shared_state: Arc<WebState>) -> Router {
         .route("/api/firmware/sensors/cancel", post(firmware_sensors_cancel))
         .route("/api/firmware/sensors/dismiss", post(firmware_sensors_dismiss))
         .route("/api/firmware/sensors/:mac/refresh-info", post(firmware_sensor_refresh_info))
-        .route(
-            "/api/firmware/sensors/:mac/config",
-            get(firmware_sensor_config_get).post(firmware_sensor_config_set),
-        )
+        .route("/api/firmware/sensors/:mac/config", get(firmware_sensor_config_get).post(firmware_sensor_config_set))
         .route("/api/firmware/sensors/:mac/config/refresh", post(firmware_sensor_config_refresh))
         .route("/api/firmware/sensors/:mac/action", post(firmware_sensor_action))
         .route("/api/downlinks/cancel", post(downlinks_cancel))
@@ -265,8 +269,7 @@ async fn ws_bridge_handler(
 
     let remote_addr = addr.to_string();
     let device_path = params.get("device").cloned();
-    ws.on_upgrade(move |socket| handle_bridge_connection(socket, state, remote_addr, device_path))
-        .into_response()
+    ws.on_upgrade(move |socket| handle_bridge_connection(socket, state, remote_addr, device_path)).into_response()
 }
 
 async fn handle_bridge_connection(
@@ -403,10 +406,8 @@ async fn heartbeat(writer: &BridgeWriter, pongs: &AtomicU64, interval: Duration,
     loop {
         let before = pongs.load(Ordering::SeqCst);
         // A send that blocks for a whole interval (full TCP buffer) counts as dead too.
-        let sent = tokio::time::timeout(interval, async {
-            writer.lock().await.send(Message::Ping(Vec::new())).await
-        })
-        .await;
+        let sent =
+            tokio::time::timeout(interval, async { writer.lock().await.send(Message::Ping(Vec::new())).await }).await;
         if !matches!(sent, Ok(Ok(()))) {
             return;
         }
@@ -472,7 +473,8 @@ fn inject_discovery_events(
                 sensor_type: sensor.sensor_type,
                 event_type: 0xFF,
                 data: crate::protocol::telemetry::TelemetryData::UnknownEvent(Vec::new()),
-                dongle_mac: None, overheard_short: None,
+                dongle_mac: None,
+                overheard_short: None,
             };
             let _ = event_tx.try_send(dummy);
         }
@@ -497,9 +499,7 @@ async fn sse_handler(
 }
 
 // --- GET /api/dongle ---
-async fn get_dongle_state(
-    State(state): State<Arc<WebState>>,
-) -> impl IntoResponse {
+async fn get_dongle_state(State(state): State<Arc<WebState>>) -> impl IntoResponse {
     let engines = state.engines.lock().await;
     if let Some((_mac, engine)) = engines.iter().next() {
         Json(DongleStateResponse {
@@ -508,18 +508,12 @@ async fn get_dongle_state(
             version: engine.dongle_version().map(|s| s.to_string()),
         })
     } else {
-        Json(DongleStateResponse {
-            connected: false,
-            mac: None,
-            version: None,
-        })
+        Json(DongleStateResponse { connected: false, mac: None, version: None })
     }
 }
 
 // --- GET /api/dongles ---
-async fn list_dongles(
-    State(state): State<Arc<WebState>>,
-) -> impl IntoResponse {
+async fn list_dongles(State(state): State<Arc<WebState>>) -> impl IntoResponse {
     // Sensors sharing a short address with another (they can't roam; pair them again)
     let conflicts = state.roaming.as_ref().map(|r| r.status_json()["address_conflicts"].clone()).unwrap_or_default();
     let with_conflict = |mut j: serde_json::Value| {
@@ -531,14 +525,9 @@ async fn list_dongles(
     let engines = state.engines.lock().await;
     // Roaming's view of each gateway, asked before the sensor manager is locked:
     // roaming takes its own lock and then the sensors', so never the reverse.
-    let ows: std::collections::HashMap<String, Option<serde_json::Value>> = engines
-        .keys()
-        .map(|mac| (mac.clone(), state.roaming.as_ref().and_then(|r| r.gateway_json(mac))))
-        .collect();
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
+    let ows: std::collections::HashMap<String, Option<serde_json::Value>> =
+        engines.keys().map(|mac| (mac.clone(), state.roaming.as_ref().and_then(|r| r.gateway_json(mac)))).collect();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
     let mut manager = state.sensor_manager.lock().unwrap();
     let names = state.dongle_names.lock().unwrap();
 
@@ -552,44 +541,43 @@ async fn list_dongles(
             device_path: engine.device_path.clone(),
             remote_addr: engine.remote_addr.clone(),
             last_seen: now,
-            ows_version: ows_entry
-                .and_then(|o| o.get("version"))
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string()),
-            roaming: ows_entry
-                .and_then(|o| o.get("roaming"))
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false),
+            ows_version: ows_entry.and_then(|o| o.get("version")).and_then(|v| v.as_str()).map(|s| s.to_string()),
+            roaming: ows_entry.and_then(|o| o.get("roaming")).and_then(|v| v.as_bool()).unwrap_or(false),
         });
     }
 
     // Group sensors by dongle_mac from the single source of truth (SensorManager)
     let mut listed_macs: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut dongles: Vec<serde_json::Value> = engines.iter().map(|(mac, engine)| {
-        listed_macs.insert(mac.clone());
-        let sensors: Vec<serde_json::Value> = manager.get_sensors().values()
-            .filter(|s| s.dongle_mac.as_deref() == Some(mac.as_str()))
-            .map(|s| with_conflict(sensor_info_to_json(s)))
-            .collect();
-        let sensor_count = sensors.len();
+    let mut dongles: Vec<serde_json::Value> = engines
+        .iter()
+        .map(|(mac, engine)| {
+            listed_macs.insert(mac.clone());
+            let sensors: Vec<serde_json::Value> = manager
+                .get_sensors()
+                .values()
+                .filter(|s| s.dongle_mac.as_deref() == Some(mac.as_str()))
+                .map(|s| with_conflict(sensor_info_to_json(s)))
+                .collect();
+            let sensor_count = sensors.len();
 
-        serde_json::json!({
-            "mac": mac,
-            "name": names.name_of(mac),
-            "version": engine.dongle_version(),
-            "scanning": engine.is_scanning(),
-            "last_pair_event": engine.last_pair_event(),
-            "transport": engine.transport_label,
-            "device_path": engine.device_path,
-            "remote_addr": engine.remote_addr,
-            "online": true,
-            "last_seen": now,
-            "sensors": sensors,
-            "sensor_count": sensor_count,
-            // OpenWyzeSense firmware details, null for a stock dongle
-            "openwyzesense": ows.get(mac).cloned().flatten(),
+            serde_json::json!({
+                "mac": mac,
+                "name": names.name_of(mac),
+                "version": engine.dongle_version(),
+                "scanning": engine.is_scanning(),
+                "last_pair_event": engine.last_pair_event(),
+                "transport": engine.transport_label,
+                "device_path": engine.device_path,
+                "remote_addr": engine.remote_addr,
+                "online": true,
+                "last_seen": now,
+                "sensors": sensors,
+                "sensor_count": sensor_count,
+                // OpenWyzeSense firmware details, null for a stock dongle
+                "openwyzesense": ows.get(mac).cloned().flatten(),
+            })
         })
-    }).collect();
+        .collect();
 
     // Include persisted offline gateways (e.g. currently rebooting for OTA or disconnected).
     for (mac, gw) in manager.get_gateways().iter() {
@@ -597,15 +585,19 @@ async fn list_dongles(
             continue;
         }
         listed_macs.insert(mac.clone());
-        let sensors: Vec<serde_json::Value> = manager.get_sensors().values()
+        let sensors: Vec<serde_json::Value> = manager
+            .get_sensors()
+            .values()
             .filter(|s| s.dongle_mac.as_deref() == Some(mac.as_str()))
             .map(|s| with_conflict(sensor_info_to_json(s)))
             .collect();
         let sensor_count = sensors.len();
-        let ows_offline = gw.ows_version.as_ref().map(|v| serde_json::json!({
-            "version": v,
-            "roaming": gw.roaming,
-        }));
+        let ows_offline = gw.ows_version.as_ref().map(|v| {
+            serde_json::json!({
+                "version": v,
+                "roaming": gw.roaming,
+            })
+        });
         dongles.push(serde_json::json!({
             "mac": mac,
             "name": names.name_of(mac),
@@ -629,16 +621,15 @@ async fn list_dongles(
     });
 
     // Unassociated sensors: dongle_mac is None or points to a gateway not in `dongles`
-    let unassociated: Vec<serde_json::Value> = manager.get_sensors().values()
+    let unassociated: Vec<serde_json::Value> = manager
+        .get_sensors()
+        .values()
         .filter(|s| s.dongle_mac.as_deref().is_none_or(|m| !listed_macs.contains(m)))
         .map(|s| with_conflict(sensor_info_to_json(s)))
         .collect();
 
-    let dongle_names: std::collections::HashMap<String, String> = names
-        .dongles
-        .iter()
-        .map(|(k, v)| (k.clone(), v.name.clone()))
-        .collect();
+    let dongle_names: std::collections::HashMap<String, String> =
+        names.dongles.iter().map(|(k, v)| (k.clone(), v.name.clone())).collect();
 
     Json(json!({
         "dongles": dongles,
@@ -648,11 +639,8 @@ async fn list_dongles(
 }
 
 fn sensor_info_to_json(s: &crate::protocol::sensor::WyzeSensor) -> serde_json::Value {
-    let mut heard: Vec<serde_json::Value> = s
-        .heard
-        .iter()
-        .map(|(mac, (rssi, at))| serde_json::json!({ "mac": mac, "rssi": rssi, "at": at }))
-        .collect();
+    let mut heard: Vec<serde_json::Value> =
+        s.heard.iter().map(|(mac, (rssi, at))| serde_json::json!({ "mac": mac, "rssi": rssi, "at": at })).collect();
     // Strongest first, so the dashboard can show the useful ones without sorting.
     heard.sort_by_key(|h| std::cmp::Reverse(h["rssi"].as_i64().unwrap_or(i64::MIN)));
 
@@ -697,9 +685,7 @@ fn sensor_info_to_json(s: &crate::protocol::sensor::WyzeSensor) -> serde_json::V
 }
 
 // --- GET /api/sensors ---
-async fn list_sensors(
-    State(state): State<Arc<WebState>>,
-) -> impl IntoResponse {
+async fn list_sensors(State(state): State<Arc<WebState>>) -> impl IntoResponse {
     let manager = state.sensor_manager.lock().unwrap();
     let mut sensors: Vec<crate::config::state::PersistedSensorState> = manager
         .get_sensors()
@@ -727,12 +713,12 @@ async fn list_sensors(
 }
 
 // --- GET /api/sensors/cached ---
-async fn list_cached_sensors(
-    State(state): State<Arc<WebState>>,
-) -> impl IntoResponse {
+async fn list_cached_sensors(State(state): State<Arc<WebState>>) -> impl IntoResponse {
     let manager = state.sensor_manager.lock().unwrap();
-    let mut sensors: Vec<crate::config::state::PersistedSensorState> = manager.get_sensors().values().map(|sensor| {
-        crate::config::state::PersistedSensorState {
+    let mut sensors: Vec<crate::config::state::PersistedSensorState> = manager
+        .get_sensors()
+        .values()
+        .map(|sensor| crate::config::state::PersistedSensorState {
             mac: sensor.mac.clone(),
             sensor_type: sensor.sensor_type.as_str().to_string(),
             last_seen: sensor.last_seen,
@@ -745,8 +731,8 @@ async fn list_cached_sensors(
             dongle_mac: sensor.dongle_mac.clone(),
             heard: Default::default(),
             ows_info: sensor.ows_info.clone(),
-        }
-    }).collect();
+        })
+        .collect();
     sensors.sort_by(|a, b| {
         // Newest first; MAC breaks ties so the order is deterministic.
         b.last_seen.cmp(&a.last_seen).then_with(|| a.mac.cmp(&b.mac))
@@ -755,10 +741,7 @@ async fn list_cached_sensors(
 }
 
 // --- DELETE /api/sensors/:mac ---
-async fn unpair_sensor(
-    Path(mac): Path<String>,
-    State(state): State<Arc<WebState>>,
-) -> impl IntoResponse {
+async fn unpair_sensor(Path(mac): Path<String>, State(state): State<Arc<WebState>>) -> impl IntoResponse {
     // Clone engines to avoid holding lock across await
     let engine_clones: Vec<Engine> = {
         let engines = state.engines.lock().await;
@@ -775,13 +758,7 @@ async fn unpair_sensor(
         r.remove_sensor(&mac);
     }
     let _ = state.broadcast_tx.send(());
-    (
-        StatusCode::OK,
-        Json(SuccessResponse {
-            success: true,
-            message: format!("Sensor {} successfully unlinked", mac),
-        }),
-    )
+    (StatusCode::OK, Json(SuccessResponse { success: true, message: format!("Sensor {} successfully unlinked", mac) }))
         .into_response()
 }
 
@@ -859,10 +836,7 @@ async fn set_sensor_battery_chemistry(
 }
 
 // --- DELETE /api/dongles/:mac ---
-async fn forget_dongle(
-    Path(mac): Path<String>,
-    State(state): State<Arc<WebState>>,
-) -> impl IntoResponse {
+async fn forget_dongle(Path(mac): Path<String>, State(state): State<Arc<WebState>>) -> impl IntoResponse {
     let mac_up = mac.trim().to_ascii_uppercase();
     {
         let engines = state.engines.lock().await;
@@ -894,16 +868,12 @@ async fn forget_dongle(
             let _ = state.broadcast_tx.send(());
             (StatusCode::OK, Json(json!({ "success": true, "mac": mac_up }))).into_response()
         }
-        Ok(_) => (
-            StatusCode::NOT_FOUND,
-            Json(json!({ "error": format!("Offline gateway {} not found", mac_up) })),
-        )
+        Ok(_) => (StatusCode::NOT_FOUND, Json(json!({ "error": format!("Offline gateway {} not found", mac_up) })))
             .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": format!("Could not forget gateway: {}", e) })),
-        )
-            .into_response(),
+        Err(e) => {
+            (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": format!("Could not forget gateway: {}", e) })))
+                .into_response()
+        }
     }
 }
 
@@ -929,28 +899,22 @@ async fn rename_dongle(
             let _ = state.broadcast_tx.send(());
             (StatusCode::OK, Json(json!({ "success": true, "name": name }))).into_response()
         }
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": format!("could not save dongle name: {}", e) })),
-        )
-            .into_response(),
+        Err(e) => {
+            (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": format!("could not save dongle name: {}", e) })))
+                .into_response()
+        }
     }
 }
 
 // --- GET /api/scan ---
-async fn get_scan_status(
-    State(state): State<Arc<WebState>>,
-) -> impl IntoResponse {
+async fn get_scan_status(State(state): State<Arc<WebState>>) -> impl IntoResponse {
     let engines = state.engines.lock().await;
     let scanning = engines.values().any(|e| e.is_scanning());
     (StatusCode::OK, Json(ScanResponse { scan_active: scanning })).into_response()
 }
 
 // --- POST /api/scan ---
-async fn toggle_scan(
-    State(state): State<Arc<WebState>>,
-    Json(payload): Json<ScanRequest>,
-) -> impl IntoResponse {
+async fn toggle_scan(State(state): State<Arc<WebState>>, Json(payload): Json<ScanRequest>) -> impl IntoResponse {
     let dongle_mac = payload.dongle_mac;
 
     // Enforce exclusive scan mode: reject if another dongle is already scanning
@@ -973,32 +937,25 @@ async fn toggle_scan(
         match engines.get(&dongle_mac) {
             Some(e) => e.clone(),
             None => {
-                return (
-                    StatusCode::NOT_FOUND,
-                    Json(json!({ "error": format!("Dongle {} not found", dongle_mac) })),
-                ).into_response();
+                return (StatusCode::NOT_FOUND, Json(json!({ "error": format!("Dongle {} not found", dongle_mac) })))
+                    .into_response();
             }
         }
     };
-    if let (true, Some(r)) = (payload.enable, &state.roaming) {
-        if let Err(e) = r.prepare_pairing(&dongle_mac).await {
-            return (
-                StatusCode::CONFLICT,
-                Json(json!({ "error": format!("Cannot pair on dongle {}: {}", dongle_mac, e) })),
-            ).into_response();
-        }
+    if let (true, Some(r)) = (payload.enable, &state.roaming)
+        && let Err(e) = r.prepare_pairing(&dongle_mac).await
+    {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({ "error": format!("Cannot pair on dongle {}: {}", dongle_mac, e) })),
+        )
+            .into_response();
     }
     match engine.set_scan(payload.enable).await {
         Ok(_) => {
             let _ = state.broadcast_tx.send(());
-            (
-                StatusCode::OK,
-                Json(ScanResponse {
-                    scan_active: payload.enable,
-                }),
-            )
-                .into_response()
-        },
+            (StatusCode::OK, Json(ScanResponse { scan_active: payload.enable })).into_response()
+        }
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }
 }
@@ -1024,20 +981,13 @@ struct RoamingSetPrimaryRequest {
 }
 
 // --- POST /api/roaming/join ---
-async fn roaming_join(
-    State(state): State<Arc<WebState>>,
-    Json(req): Json<RoamingJoinRequest>,
-) -> impl IntoResponse {
+async fn roaming_join(State(state): State<Arc<WebState>>, Json(req): Json<RoamingJoinRequest>) -> impl IntoResponse {
     let Some(r) = &state.roaming else {
         return (StatusCode::NOT_FOUND, Json(json!({ "error": "roaming is not enabled" })));
     };
     match r.join_primary_network(&req.gateway, req.confirm_wipe).await {
         Ok(res) => (StatusCode::OK, Json(res)),
-        Err(crate::roaming::JoinError::NeedsConfirmation {
-            gateway,
-            target_network,
-            sensors,
-        }) => (
+        Err(crate::roaming::JoinError::NeedsConfirmation { gateway, target_network, sensors }) => (
             StatusCode::CONFLICT,
             Json(json!({
                 "needs_confirm": true,
@@ -1047,9 +997,7 @@ async fn roaming_join(
                 "error": format!("Gateway {} currently has {} paired sensor(s) that will be cleared and require re-pairing.", gateway, sensors.len()),
             })),
         ),
-        Err(crate::roaming::JoinError::Error(msg)) => {
-            (StatusCode::BAD_REQUEST, Json(json!({ "error": msg })))
-        }
+        Err(crate::roaming::JoinError::Error(msg)) => (StatusCode::BAD_REQUEST, Json(json!({ "error": msg }))),
     }
 }
 
@@ -1092,19 +1040,11 @@ async fn roaming_network_key(
     let action = if req.skip {
         crate::roaming::NetworkKeyAction::Skip
     } else if req.generate_random {
-        crate::roaming::NetworkKeyAction::GenerateRandom {
-            confirm_overwrite: req.confirm_overwrite,
-        }
+        crate::roaming::NetworkKeyAction::GenerateRandom { confirm_overwrite: req.confirm_overwrite }
     } else if let Some(passphrase) = req.passphrase.filter(|s| !s.is_empty()) {
-        crate::roaming::NetworkKeyAction::Passphrase {
-            passphrase,
-            confirm_overwrite: req.confirm_overwrite,
-        }
+        crate::roaming::NetworkKeyAction::Passphrase { passphrase, confirm_overwrite: req.confirm_overwrite }
     } else if let Some(key_hex) = req.key_hex.filter(|s| !s.trim().is_empty()) {
-        crate::roaming::NetworkKeyAction::HexKey {
-            key_hex,
-            confirm_overwrite: req.confirm_overwrite,
-        }
+        crate::roaming::NetworkKeyAction::HexKey { key_hex, confirm_overwrite: req.confirm_overwrite }
     } else if req.confirm_overwrite {
         crate::roaming::NetworkKeyAction::ConfirmOverwrite
     } else {
@@ -1126,10 +1066,7 @@ struct EnrollSecuredRequest {
 }
 
 // --- POST /api/roaming/enroll-secured {mac?} ---
-async fn roaming_enroll_secured(
-    State(state): State<Arc<WebState>>,
-    body: axum::body::Bytes,
-) -> impl IntoResponse {
+async fn roaming_enroll_secured(State(state): State<Arc<WebState>>, body: axum::body::Bytes) -> impl IntoResponse {
     let req: EnrollSecuredRequest = if body.iter().all(|b| b.is_ascii_whitespace()) {
         EnrollSecuredRequest::default()
     } else {
@@ -1153,10 +1090,7 @@ struct MigrateSensorsRequest {
 }
 
 // --- POST /api/roaming/migrate-sensors {gateway?, mac?} ---
-async fn roaming_migrate_sensors(
-    State(state): State<Arc<WebState>>,
-    body: axum::body::Bytes,
-) -> impl IntoResponse {
+async fn roaming_migrate_sensors(State(state): State<Arc<WebState>>, body: axum::body::Bytes) -> impl IntoResponse {
     let req: MigrateSensorsRequest = if body.iter().all(|b| b.is_ascii_whitespace()) {
         MigrateSensorsRequest::default()
     } else {
@@ -1165,10 +1099,7 @@ async fn roaming_migrate_sensors(
     let Some(f) = &state.firmware else {
         return firmware_unavailable();
     };
-    match f
-        .migrate_sensors_to_roaming(req.gateway.as_deref(), req.mac.as_deref())
-        .await
-    {
+    match f.migrate_sensors_to_roaming(req.gateway.as_deref(), req.mac.as_deref()).await {
         Ok(res) => (StatusCode::OK, Json(res)),
         Err(msg) => (StatusCode::BAD_REQUEST, Json(json!({ "error": msg }))),
     }
@@ -1231,7 +1162,9 @@ fn firmware_unavailable() -> (StatusCode, Json<serde_json::Value>) {
 async fn firmware_status(State(state): State<Arc<WebState>>) -> impl IntoResponse {
     match &state.firmware {
         Some(f) => (StatusCode::OK, Json(f.status().await)),
-        None => (StatusCode::OK, Json(json!({ "release": crate::firmware::RELEASE_VERSION, "job": null, "dongles": {} }))),
+        None => {
+            (StatusCode::OK, Json(json!({ "release": crate::firmware::RELEASE_VERSION, "job": null, "dongles": {} })))
+        }
     }
 }
 
@@ -1247,10 +1180,7 @@ async fn firmware_check(State(state): State<Arc<WebState>>) -> impl IntoResponse
 }
 
 // POST /api/firmware/plan: resolve fresh pre-flight plan(s) for explicit confirmation dialog
-async fn firmware_plan(
-    State(state): State<Arc<WebState>>,
-    Json(req): Json<FirmwarePlanRequest>,
-) -> impl IntoResponse {
+async fn firmware_plan(State(state): State<Arc<WebState>>, Json(req): Json<FirmwarePlanRequest>) -> impl IntoResponse {
     let Some(f) = &state.firmware else { return firmware_unavailable() };
     match req.kind.as_str() {
         "dongle" => {
@@ -1290,10 +1220,10 @@ async fn firmware_plan(
         }
         "sensors" => {
             let mut macs = req.macs;
-            if let Some(m) = req.mac {
-                if !macs.contains(&m) {
-                    macs.push(m);
-                }
+            if let Some(m) = req.mac
+                && !macs.contains(&m)
+            {
+                macs.push(m);
             }
             if macs.is_empty() {
                 return (StatusCode::BAD_REQUEST, Json(json!({ "error": "choose at least one sensor" })));
@@ -1315,7 +1245,9 @@ async fn firmware_plan(
 // POST /api/firmware/install {dongle, plan_hash?}: download, back up, then wait for confirm
 async fn firmware_install(State(state): State<Arc<WebState>>, Json(req): Json<FirmwareRequest>) -> impl IntoResponse {
     match &state.firmware {
-        Some(f) => firmware_result(f.start_install_confirmed(&req.dongle.to_uppercase(), req.plan_hash.as_deref()).await),
+        Some(f) => {
+            firmware_result(f.start_install_confirmed(&req.dongle.to_uppercase(), req.plan_hash.as_deref()).await)
+        }
         None => firmware_unavailable(),
     }
 }
@@ -1363,11 +1295,7 @@ async fn firmware_gateways_batch(
     Json(req): Json<GatewayBatchRequest>,
 ) -> impl IntoResponse {
     let Some(f) = &state.firmware else { return firmware_unavailable() };
-    let items = req
-        .items
-        .into_iter()
-        .map(|it| (it.kind, it.mac, it.plan_hash))
-        .collect();
+    let items = req.items.into_iter().map(|it| (it.kind, it.mac, it.plan_hash)).collect();
     match f.start_gateway_batch(items, req.password).await {
         Ok(batch) => (StatusCode::OK, Json(json!({ "gateway_batch": batch }))),
         Err(e) => (StatusCode::CONFLICT, Json(json!({ "error": e }))),
@@ -1404,7 +1332,10 @@ struct SensorUpdateRequest {
 }
 
 // POST /api/firmware/sensors: enqueue confirmed sensor OTA updates into persistent pending queue
-async fn firmware_sensors(State(state): State<Arc<WebState>>, Json(req): Json<SensorUpdateRequest>) -> impl IntoResponse {
+async fn firmware_sensors(
+    State(state): State<Arc<WebState>>,
+    Json(req): Json<SensorUpdateRequest>,
+) -> impl IntoResponse {
     let Some(f) = &state.firmware else { return firmware_unavailable() };
     let gw_up = req.gateway.as_deref().map(|g| g.to_ascii_uppercase());
     if req.confirmed == Some(false) {
@@ -1444,10 +1375,7 @@ struct SensorCancelRequest {
 }
 
 // POST /api/firmware/sensors/cancel {mac?}
-async fn firmware_sensors_cancel(
-    State(state): State<Arc<WebState>>,
-    body: axum::body::Bytes,
-) -> impl IntoResponse {
+async fn firmware_sensors_cancel(State(state): State<Arc<WebState>>, body: axum::body::Bytes) -> impl IntoResponse {
     let req: SensorCancelRequest = if body.iter().all(|b| b.is_ascii_whitespace()) {
         SensorCancelRequest::default()
     } else {
@@ -1469,10 +1397,7 @@ struct DismissRequest {
 }
 
 // POST /api/firmware/dismiss {id?}
-async fn firmware_dismiss(
-    State(state): State<Arc<WebState>>,
-    body: axum::body::Bytes,
-) -> impl IntoResponse {
+async fn firmware_dismiss(State(state): State<Arc<WebState>>, body: axum::body::Bytes) -> impl IntoResponse {
     let req: DismissRequest = if body.iter().all(|b| b.is_ascii_whitespace()) {
         DismissRequest::default()
     } else {
@@ -1488,10 +1413,7 @@ async fn firmware_dismiss(
 }
 
 // POST /api/firmware/sensors/dismiss {id?}
-async fn firmware_sensors_dismiss(
-    State(state): State<Arc<WebState>>,
-    body: axum::body::Bytes,
-) -> impl IntoResponse {
+async fn firmware_sensors_dismiss(State(state): State<Arc<WebState>>, body: axum::body::Bytes) -> impl IntoResponse {
     let req: DismissRequest = if body.iter().all(|b| b.is_ascii_whitespace()) {
         DismissRequest::default()
     } else {
@@ -1521,10 +1443,7 @@ async fn firmware_sensor_refresh_info(
 }
 
 // GET /api/firmware/sensors/:mac/config: read sensor runtime config shadow (desired, reported, supported)
-async fn firmware_sensor_config_get(
-    Path(mac): Path<String>,
-    State(state): State<Arc<WebState>>,
-) -> impl IntoResponse {
+async fn firmware_sensor_config_get(Path(mac): Path<String>, State(state): State<Arc<WebState>>) -> impl IntoResponse {
     match &state.firmware {
         Some(f) => (StatusCode::OK, Json(json!(f.sensor_config_view(&mac)))),
         None => firmware_unavailable(),
@@ -1590,10 +1509,7 @@ async fn firmware_sensor_action(
         "reboot" => (crate::protocol::ows::CMD_REBOOT, vec![]),
         "ping" => (crate::protocol::ows::CMD_PING, b"w2m".to_vec()),
         other => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({ "error": format!("unknown sensor action {:?}", other) })),
-            );
+            return (StatusCode::BAD_REQUEST, Json(json!({ "error": format!("unknown sensor action {:?}", other) })));
         }
     };
     match f.send_sensor_action(&mac, op, &data).await {
@@ -1723,20 +1639,14 @@ async fn firmware_local_upload(
             Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({ "error": format!("{}: {}", file.filename, e) }))),
         }
     }
-    match f
-        .register_local_artifact(&req.id, &req.product, req.version.as_deref(), req.note, decoded)
-        .await
-    {
+    match f.register_local_artifact(&req.id, &req.product, req.version.as_deref(), req.note, decoded).await {
         Ok(artifact) => (StatusCode::OK, Json(json!({ "artifact": artifact }))),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))),
     }
 }
 
 // DELETE /api/firmware/local/:id
-async fn firmware_local_delete(
-    Path(id): Path<String>,
-    State(state): State<Arc<WebState>>,
-) -> impl IntoResponse {
+async fn firmware_local_delete(Path(id): Path<String>, State(state): State<Arc<WebState>>) -> impl IntoResponse {
     match &state.firmware {
         Some(f) => match f.delete_local_artifact(&id).await {
             Ok(()) => (StatusCode::OK, Json(json!({ "ok": true }))),
@@ -1760,7 +1670,8 @@ async fn verify_scanned_sensor(
                 return (
                     StatusCode::NOT_FOUND,
                     Json(json!({ "error": format!("Dongle {} not found", payload.dongle_mac) })),
-                ).into_response();
+                )
+                    .into_response();
             }
         }
     };
@@ -1813,10 +1724,7 @@ async fn verify_scanned_sensor(
 }
 
 // --- POST /api/chime/:mac ---
-async fn trigger_chime(
-    Path(mac): Path<String>,
-    State(state): State<Arc<WebState>>,
-) -> impl IntoResponse {
+async fn trigger_chime(Path(mac): Path<String>, State(state): State<Arc<WebState>>) -> impl IntoResponse {
     // Clone engines to avoid holding lock across await
     let engine_clones: Vec<Engine> = {
         let engines = state.engines.lock().await;
@@ -1825,32 +1733,19 @@ async fn trigger_chime(
     for mut engine in engine_clones {
         let _ = engine.play_chime(&mac).await;
     }
-    (
-        StatusCode::OK,
-        Json(SuccessResponse {
-            success: true,
-            message: format!("Chime triggered on {}", mac),
-        }),
-    )
+    (StatusCode::OK, Json(SuccessResponse { success: true, message: format!("Chime triggered on {}", mac) }))
         .into_response()
 }
 
 // --- POST /api/fix ---
-async fn fix_sensors(
-    State(state): State<Arc<WebState>>,
-    body: axum::body::Bytes,
-) -> impl IntoResponse {
+async fn fix_sensors(State(state): State<Arc<WebState>>, body: axum::body::Bytes) -> impl IntoResponse {
     let req: FixRequest = if body.iter().all(|b| b.is_ascii_whitespace()) {
         FixRequest::default()
     } else {
         match serde_json::from_slice(&body) {
             Ok(r) => r,
             Err(e) => {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(json!({ "error": e.to_string() })),
-                )
-                    .into_response();
+                return (StatusCode::BAD_REQUEST, Json(json!({ "error": e.to_string() }))).into_response();
             }
         }
     };
@@ -1861,10 +1756,7 @@ async fn fix_sensors(
             Some(mac) if !mac.is_empty() => match engines.get(mac) {
                 Some(e) => vec![e.clone()],
                 None => {
-                    return (
-                        StatusCode::NOT_FOUND,
-                        Json(json!({ "error": format!("Dongle {} not found", mac) })),
-                    )
+                    return (StatusCode::NOT_FOUND, Json(json!({ "error": format!("Dongle {} not found", mac) })))
                         .into_response();
                 }
             },
@@ -1878,17 +1770,16 @@ async fn fix_sensors(
         match engine.get_sensor_list().await {
             Ok(sensors) => {
                 for mac in sensors {
-                    let is_invalid = mac.chars().any(|c| !c.is_alphanumeric()) || invalid_ghosts.contains(&mac.as_str());
-                    if is_invalid {
-                        if engine.delete_sensor(&mac).await.is_ok() {
-                            purged.push(mac.clone());
-                            {
-                                let mut manager = state.sensor_manager.lock().unwrap();
-                                let _ = manager.delete_and_persist_sensor(&mac);
-                            }
-                            if let Some(r) = &state.roaming {
-                                r.remove_sensor(&mac);
-                            }
+                    let is_invalid =
+                        mac.chars().any(|c| !c.is_alphanumeric()) || invalid_ghosts.contains(&mac.as_str());
+                    if is_invalid && engine.delete_sensor(&mac).await.is_ok() {
+                        purged.push(mac.clone());
+                        {
+                            let mut manager = state.sensor_manager.lock().unwrap();
+                            let _ = manager.delete_and_persist_sensor(&mac);
+                        }
+                        if let Some(r) = &state.roaming {
+                            r.remove_sensor(&mac);
                         }
                     }
                 }
@@ -1923,10 +1814,7 @@ async fn send_raw_packet(
         match engines.get(&payload.dongle_mac) {
             Some(e) => e.clone(),
             None => {
-                return (
-                    StatusCode::NOT_FOUND,
-                    format!("Dongle {} not found", payload.dongle_mac),
-                ).into_response();
+                return (StatusCode::NOT_FOUND, format!("Dongle {} not found", payload.dongle_mac)).into_response();
             }
         }
     };
@@ -1942,22 +1830,23 @@ async fn send_raw_packet(
                 (cmd, _) => cmd + 1,
             };
             match engine.do_command(pkt, expected_response).await {
-                Ok(resp) => (
-                    StatusCode::OK,
-                    Json(RawPacketResponse {
-                        response_bytes: resp.to_bytes(),
-                    }),
-                )
-                    .into_response(),
-                Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, format!("Dongle failed raw execution: {}", e)).into_response(),
+                Ok(resp) => {
+                    (StatusCode::OK, Json(RawPacketResponse { response_bytes: resp.to_bytes() })).into_response()
+                }
+                Err(e) => {
+                    (StatusCode::INTERNAL_SERVER_ERROR, format!("Dongle failed raw execution: {}", e)).into_response()
+                }
             }
         }
-        Err(e) => (StatusCode::BAD_REQUEST, format!("Failed to parse input bytes as Packet structure: {}", e)).into_response(),
+        Err(e) => {
+            (StatusCode::BAD_REQUEST, format!("Failed to parse input bytes as Packet structure: {}", e)).into_response()
+        }
     }
 }
 
 // Serving beautiful packed HTML Single-Page UI
-const HTML_CONTENT: &str = concat!(r##"
+const HTML_CONTENT: &str = concat!(
+    r##"
 <!DOCTYPE html>
 <html lang="en" class="dark">
 <head>
@@ -2002,7 +1891,9 @@ const HTML_CONTENT: &str = concat!(r##"
             <div class="flex items-center space-x-2 sm:space-x-3 min-w-0">
                 <span class="text-xl sm:text-2xl">📡</span>
                 <h1 class="text-base sm:text-xl font-bold tracking-tight text-teal-400 truncate"><span class="sm:hidden">WyzeSense</span><span class="hidden sm:inline">Wyze Sense Bridge</span></h1>
-                <span class="hidden sm:inline text-xs text-slate-400 font-mono">v"##, env!("CARGO_PKG_VERSION"), r##"</span>
+                <span class="hidden sm:inline text-xs text-slate-400 font-mono">v"##,
+    env!("CARGO_PKG_VERSION"),
+    r##"</span>
             </div>
             <div class="flex items-center gap-1.5 sm:gap-2.5 shrink-0">
                 <button onclick="loadDongles()" title="Refresh" aria-label="Refresh" class="inline-flex items-center justify-center gap-1 h-8 bg-slate-800 hover:bg-slate-700 border border-slate-700 px-2.5 sm:px-3 rounded-full text-xs font-semibold leading-none text-slate-300 transition">
@@ -2027,7 +1918,10 @@ const HTML_CONTENT: &str = concat!(r##"
 
     <footer class="border-t border-slate-800 bg-slate-900/20 py-3">
         <div class="max-w-5xl w-full mx-auto px-4 sm:px-6 text-center text-xs text-slate-500">
-            Wyze Sense to MQTT Bridge (Rust) <span class="font-mono text-slate-400">v"##, env!("CARGO_PKG_VERSION"), env!("W2M_GIT_SUFFIX"), r##"</span> — Multi-Dongle WebSocket Architecture
+            Wyze Sense to MQTT Bridge (Rust) <span class="font-mono text-slate-400">v"##,
+    env!("CARGO_PKG_VERSION"),
+    env!("W2M_GIT_SUFFIX"),
+    r##"</span> — Multi-Dongle WebSocket Architecture
         </div>
     </footer>
 
@@ -4918,13 +4812,13 @@ const HTML_CONTENT: &str = concat!(r##"
 </body>
 </html>
 
-"##);
-
+"##
+);
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::packet::{commands, PacketPayload};
+    use crate::protocol::packet::{PacketPayload, commands};
     use crate::transport::AsyncTransport;
     use crate::transport::replay::ReplayTransport;
     use crate::transport::virtual_dongle::VirtualDongle;
@@ -4962,7 +4856,11 @@ mod tests {
     }
 
     /// Relays frames between the bridge connection and a virtual dongle until `until` completes.
-    async fn pump_until<F: std::future::Future>(client: &mut Client, dongle: &mut ReplayTransport, until: F) -> F::Output {
+    async fn pump_until<F: std::future::Future>(
+        client: &mut Client,
+        dongle: &mut ReplayTransport,
+        until: F,
+    ) -> F::Output {
         tokio::pin!(until);
         let mut buf = [0u8; 1024];
         loop {
@@ -5031,16 +4929,17 @@ mod tests {
 
         // Drop the first Inquiry, then behave.
         loop {
-            if let Some(Ok(WsMessage::Binary(data))) = client.next().await {
-                if Packet::parse(&data).is_ok_and(|(p, _)| p.cmd() == commands::CMD_INQUIRY) {
-                    break;
-                }
+            if let Some(Ok(WsMessage::Binary(data))) = client.next().await
+                && Packet::parse(&data).is_ok_and(|(p, _)| p.cmd() == commands::CMD_INQUIRY)
+            {
+                break;
             }
         }
-        let status = tokio::time::timeout(Duration::from_secs(5), pump_until(&mut client, &mut transport, status_rx.recv()))
-            .await
-            .expect("dongle never registered")
-            .unwrap();
+        let status =
+            tokio::time::timeout(Duration::from_secs(5), pump_until(&mut client, &mut transport, status_rx.recv()))
+                .await
+                .expect("dongle never registered")
+                .unwrap();
         assert_eq!(status, DongleStatus { mac: "DONGLE01".into(), online: true, version: Some("V1.0".into()) });
         assert!(state.engines.lock().await.contains_key("DONGLE01"));
     }
@@ -5051,10 +4950,11 @@ mod tests {
         let dongle = VirtualDongle::new("DONGLE01", "V1.0").with_sensors(vec![]);
         let mut transport = dongle.replay_transport().clone();
 
-        let status = tokio::time::timeout(Duration::from_secs(5), pump_until(&mut client, &mut transport, status_rx.recv()))
-            .await
-            .expect("dongle never registered")
-            .unwrap();
+        let status =
+            tokio::time::timeout(Duration::from_secs(5), pump_until(&mut client, &mut transport, status_rx.recv()))
+                .await
+                .expect("dongle never registered")
+                .unwrap();
         assert!(status.online);
 
         // While the client keeps reading (and so answers pings), it stays connected.
@@ -5070,9 +4970,8 @@ mod tests {
         assert_eq!(status, DongleStatus { mac: "DONGLE01".into(), online: false, version: None });
         assert!(state.engines.lock().await.is_empty());
 
-        let (code, reason, _) = tokio::time::timeout(Duration::from_secs(2), read_until_close(&mut client))
-            .await
-            .expect("no close frame");
+        let (code, reason, _) =
+            tokio::time::timeout(Duration::from_secs(2), read_until_close(&mut client)).await.expect("no close frame");
         assert_eq!((code, reason.as_str()), (1011, "heartbeat timeout"));
     }
 
@@ -5137,11 +5036,11 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::OK);
 
         // 3. ACK-only command: CMD_SEND_KEYPAD (0x5353 -> ACK(0x5353))
-        dongle.replay_transport().register_response(
-            commands::CMD_SEND_KEYPAD,
-            Packet::new_ack(commands::CMD_SEND_KEYPAD).to_bytes(),
-        );
-        let keypad_pkt = Packet::new_async((commands::CMD_SEND_KEYPAD & 0xFF) as u8, b"77KEYPAD\x01".to_vec()).to_bytes();
+        dongle
+            .replay_transport()
+            .register_response(commands::CMD_SEND_KEYPAD, Packet::new_ack(commands::CMD_SEND_KEYPAD).to_bytes());
+        let keypad_pkt =
+            Packet::new_async((commands::CMD_SEND_KEYPAD & 0xFF) as u8, b"77KEYPAD\x01".to_vec()).to_bytes();
         let resp = tokio::time::timeout(
             Duration::from_millis(500),
             send_raw_packet(
@@ -5248,10 +5147,8 @@ mod tests {
         });
 
         let d1 = VirtualDongle::new("DONGLE01", "V1.0");
-        d1.replay_transport().register_response(
-            commands::CMD_GET_R1,
-            Packet::new_async(0x22, vec![0x42; 16]).to_bytes(),
-        );
+        d1.replay_transport()
+            .register_response(commands::CMD_GET_R1, Packet::new_async(0x22, vec![0x42; 16]).to_bytes());
 
         let mut e1 = Engine::new(d1.transport(), event_tx);
         let _exit1 = e1.start();
@@ -5283,11 +5180,7 @@ mod tests {
         let cmds = parse_written_commands(&d1.replay_transport().get_written());
         assert_eq!(
             cmds,
-            vec![
-                commands::CMD_GET_R1,
-                commands::CMD_SET_SCAN,
-                commands::CMD_VERIFY_SENSOR,
-            ],
+            vec![commands::CMD_GET_R1, commands::CMD_SET_SCAN, commands::CMD_VERIFY_SENSOR,],
             "verify endpoint should exchange R1, stop scan, and verify sensor in order"
         );
         assert!(!e1.is_scanning(), "scan mode should be disabled after manual verify");
@@ -5305,10 +5198,8 @@ mod tests {
         let mut dongle_names = DonglesConfig::default();
         dongle_names.set_name("OFFLINE01", "Garage Relay");
 
-        let mut manager = SensorManager::new(
-            "/nonexistent/sensors.yaml".to_string(),
-            "/nonexistent/state.yaml".to_string(),
-        );
+        let mut manager =
+            SensorManager::new("/nonexistent/sensors.yaml".to_string(), "/nonexistent/state.yaml".to_string());
         manager.assign_dongle("OFFLINE01", &["77000001".to_string()]);
 
         let state = Arc::new(WebState {
@@ -5331,14 +5222,8 @@ mod tests {
         tokio::spawn(async move { axum::serve(listener, app).await });
 
         let http = reqwest::Client::new();
-        let body: serde_json::Value = http
-            .get(format!("http://{}/api/dongles", addr))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
+        let body: serde_json::Value =
+            http.get(format!("http://{}/api/dongles", addr)).send().await.unwrap().json().await.unwrap();
 
         let orphans = body["unassociated_sensors"].as_array().unwrap();
         assert_eq!(orphans.len(), 1);
@@ -5358,30 +5243,16 @@ mod tests {
         let _exit1 = e1.start();
         e1.initialize_handshake().await.unwrap();
 
-        let mut manager = SensorManager::new(
-            "/nonexistent/sensors.yaml".to_string(),
-            "/nonexistent/state.yaml".to_string(),
-        );
-        let mut live = WyzeSensor::new(
-            "77000001".to_string(),
-            SensorType::ContactV2,
-            "Live Sensor".to_string(),
-        );
+        let mut manager =
+            SensorManager::new("/nonexistent/sensors.yaml".to_string(), "/nonexistent/state.yaml".to_string());
+        let mut live = WyzeSensor::new("77000001".to_string(), SensorType::ContactV2, "Live Sensor".to_string());
         live.is_online = true;
         live.dongle_mac = Some("DONGLE01".to_string());
-        manager
-            .get_sensors_mut()
-            .insert("77000001".to_string(), live);
-        let mut offline = WyzeSensor::new(
-            "77000002".to_string(),
-            SensorType::MotionV2,
-            "Offline Sensor".to_string(),
-        );
+        manager.get_sensors_mut().insert("77000001".to_string(), live);
+        let mut offline = WyzeSensor::new("77000002".to_string(), SensorType::MotionV2, "Offline Sensor".to_string());
         offline.is_online = false;
         offline.last_seen = 1_000;
-        manager
-            .get_sensors_mut()
-            .insert("77000002".to_string(), offline);
+        manager.get_sensors_mut().insert("77000002".to_string(), offline);
 
         let mut engines_map = std::collections::HashMap::new();
         engines_map.insert("DONGLE01".to_string(), e1);
@@ -5405,14 +5276,8 @@ mod tests {
         tokio::spawn(async move { axum::serve(listener, app).await });
 
         let http = reqwest::Client::new();
-        let body: serde_json::Value = http
-            .get(format!("http://{}/api/dongles", addr))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
+        let body: serde_json::Value =
+            http.get(format!("http://{}/api/dongles", addr)).send().await.unwrap().json().await.unwrap();
         let dongle_sensors = body["dongles"][0]["sensors"].as_array().unwrap();
         assert_eq!(dongle_sensors.len(), 1);
         assert_eq!(dongle_sensors[0]["mac"], "77000001");
@@ -5427,14 +5292,7 @@ mod tests {
         assert_eq!(orphans[0]["mac"], "77000002");
         assert_eq!(orphans[0]["online"], false);
 
-        let html = http
-            .get(format!("http://{}/", addr))
-            .send()
-            .await
-            .unwrap()
-            .text()
-            .await
-            .unwrap();
+        let html = http.get(format!("http://{}/", addr)).send().await.unwrap().text().await.unwrap();
         assert!(
             html.contains("sensor-row.offline") && html.contains("sensor-card.offline"),
             "dashboard should style offline sensor rows and cards"
@@ -5442,10 +5300,8 @@ mod tests {
 
         // Execute the served dashboard script against the real /api/dongles
         // payload when Node is available (always present on ubuntu-latest CI).
-        let node_available = std::process::Command::new("node")
-            .arg("--version")
-            .output()
-            .is_ok_and(|o| o.status.success());
+        let node_available =
+            std::process::Command::new("node").arg("--version").output().is_ok_and(|o| o.status.success());
         if !node_available {
             assert!(
                 std::env::var_os("CI").is_none(),
@@ -5454,14 +5310,9 @@ mod tests {
             return;
         }
 
-        let script_start = html
-            .find("<script>\n")
-            .expect("inline dashboard <script> should exist")
-            + "<script>\n".len();
-        let script_end = html[script_start..]
-            .find("</script>")
-            .expect("closing </script> should exist")
-            + script_start;
+        let script_start =
+            html.find("<script>\n").expect("inline dashboard <script> should exist") + "<script>\n".len();
+        let script_end = html[script_start..].find("</script>").expect("closing </script> should exist") + script_start;
         let dashboard_js = &html[script_start..script_end];
 
         let harness = r#"
@@ -5517,11 +5368,7 @@ vm.runInContext(scriptCode, ctx);
             .output()
             .expect("failed to execute node");
         let _ = std::fs::remove_file(&js_path);
-        assert!(
-            out.status.success(),
-            "dashboard JS assertion failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+        assert!(out.status.success(), "dashboard JS assertion failed: {}", String::from_utf8_lossy(&out.stderr));
     }
 
     #[tokio::test]
@@ -5552,15 +5399,9 @@ vm.runInContext(scriptCode, ctx);
         dongle_names.set_name("DONGLE0B", "Living Room");
 
         let mut manager = SensorManager::new(sensors_path, state_path);
-        let mut existing = WyzeSensor::new(
-            "77000001".to_string(),
-            SensorType::ContactV2,
-            "Front Door".to_string(),
-        );
+        let mut existing = WyzeSensor::new("77000001".to_string(), SensorType::ContactV2, "Front Door".to_string());
         existing.dongle_mac = Some("DONGLE0A".to_string());
-        manager
-            .get_sensors_mut()
-            .insert("77000001".to_string(), existing);
+        manager.get_sensors_mut().insert("77000001".to_string(), existing);
 
         let mut engines = std::collections::HashMap::new();
         engines.insert("DONGLE0A".to_string(), e_a);
@@ -5586,23 +5427,14 @@ vm.runInContext(scriptCode, ctx);
         tokio::spawn(async move { axum::serve(listener, app).await });
 
         let base_url = format!("http://{}", addr);
-        let html = reqwest::Client::new()
-            .get(format!("{}/", base_url))
-            .send()
-            .await
-            .unwrap()
-            .text()
-            .await
-            .unwrap();
+        let html = reqwest::Client::new().get(format!("{}/", base_url)).send().await.unwrap().text().await.unwrap();
         assert!(
             html.contains("id=\"pair-confirm-modal\""),
             "dashboard should render the pairing confirmation modal element"
         );
 
-        let node_available = std::process::Command::new("node")
-            .arg("--version")
-            .output()
-            .is_ok_and(|o| o.status.success());
+        let node_available =
+            std::process::Command::new("node").arg("--version").output().is_ok_and(|o| o.status.success());
         if !node_available {
             let _ = std::fs::remove_dir_all(&dir);
             assert!(
@@ -5612,14 +5444,9 @@ vm.runInContext(scriptCode, ctx);
             return;
         }
 
-        let script_start = html
-            .find("<script>\n")
-            .expect("inline dashboard <script> should exist")
-            + "<script>\n".len();
-        let script_end = html[script_start..]
-            .find("</script>")
-            .expect("closing </script> should exist")
-            + script_start;
+        let script_start =
+            html.find("<script>\n").expect("inline dashboard <script> should exist") + "<script>\n".len();
+        let script_end = html[script_start..].find("</script>").expect("closing </script> should exist") + script_start;
         let dashboard_js = html[script_start..script_end].to_string();
 
         // Spawn a Node runner that drives the real dashboard script against our
@@ -5670,11 +5497,7 @@ vm.runInContext(scriptCode, ctx);
                         );
                         s.dongle_mac = Some("DONGLE0B".to_string());
                         s.last_seen = 1_700_000_000;
-                        st.sensor_manager
-                            .lock()
-                            .unwrap()
-                            .get_sensors_mut()
-                            .insert("77AB1234".to_string(), s);
+                        st.sensor_manager.lock().unwrap().get_sensors_mut().insert("77AB1234".to_string(), s);
                         eb.set_scan(false).await.unwrap();
                         StatusCode::OK
                     }
@@ -5812,10 +5635,8 @@ vm.runInContext(scriptCode, ctx);
     async fn delete_sensor_handles_unassociated_associated_and_multi_dongle_nvram() {
         let (_client, state, _status_rx) = start_server(fast_settings()).await;
 
-        let d1 = VirtualDongle::new("DONGLE01", "V1.0")
-            .with_sensors(vec!["77ASSOC1".into(), "77MULTI1".into()]);
-        let d2 = VirtualDongle::new("DONGLE02", "V1.0")
-            .with_sensors(vec!["77MULTI1".into()]);
+        let d1 = VirtualDongle::new("DONGLE01", "V1.0").with_sensors(vec!["77ASSOC1".into(), "77MULTI1".into()]);
+        let d2 = VirtualDongle::new("DONGLE02", "V1.0").with_sensors(vec!["77MULTI1".into()]);
 
         let (tx1, _) = mpsc::channel(16);
         let mut e1 = Engine::new(d1.transport(), tx1);
@@ -5832,8 +5653,10 @@ vm.runInContext(scriptCode, ctx);
         // Queue a delete response for each of the 3 DELETE calls on both dongles.
         let del_ack = crate::protocol::packet::Packet::new_async(0x26, vec![0x01]).to_bytes();
         for _ in 0..2 {
-            d1.replay_transport().register_response(crate::protocol::packet::commands::CMD_DELETE_SENSOR, del_ack.clone());
-            d2.replay_transport().register_response(crate::protocol::packet::commands::CMD_DELETE_SENSOR, del_ack.clone());
+            d1.replay_transport()
+                .register_response(crate::protocol::packet::commands::CMD_DELETE_SENSOR, del_ack.clone());
+            d2.replay_transport()
+                .register_response(crate::protocol::packet::commands::CMD_DELETE_SENSOR, del_ack.clone());
         }
 
         {
@@ -5869,8 +5692,10 @@ vm.runInContext(scriptCode, ctx);
             assert!(!engines["DONGLE01"].has_paired_sensor("77ASSOC1"));
             assert!(engines["DONGLE01"].has_paired_sensor("77MULTI1"));
         }
-        assert!(parse_written_commands(&d1.replay_transport().get_written())
-            .contains(&crate::protocol::packet::commands::CMD_DELETE_SENSOR));
+        assert!(
+            parse_written_commands(&d1.replay_transport().get_written())
+                .contains(&crate::protocol::packet::commands::CMD_DELETE_SENSOR)
+        );
 
         // 3. Sensor present in multiple dongles' NVRAMs: CMD_DELETE_SENSOR sent to both dongles and removed from both + SensorManager.
         d1.replay_transport().clear_written();
@@ -5883,10 +5708,14 @@ vm.runInContext(scriptCode, ctx);
             assert!(!engines["DONGLE01"].has_paired_sensor("77MULTI1"));
             assert!(!engines["DONGLE02"].has_paired_sensor("77MULTI1"));
         }
-        assert!(parse_written_commands(&d1.replay_transport().get_written())
-            .contains(&crate::protocol::packet::commands::CMD_DELETE_SENSOR));
-        assert!(parse_written_commands(&d2.replay_transport().get_written())
-            .contains(&crate::protocol::packet::commands::CMD_DELETE_SENSOR));
+        assert!(
+            parse_written_commands(&d1.replay_transport().get_written())
+                .contains(&crate::protocol::packet::commands::CMD_DELETE_SENSOR)
+        );
+        assert!(
+            parse_written_commands(&d2.replay_transport().get_written())
+                .contains(&crate::protocol::packet::commands::CMD_DELETE_SENSOR)
+        );
     }
 
     #[tokio::test]
@@ -5895,22 +5724,12 @@ vm.runInContext(scriptCode, ctx);
 
         let (event_tx, _) = mpsc::channel(128);
         let (dongle_status_tx, _) = mpsc::channel(8);
-        let mut manager = SensorManager::new(
-            "/nonexistent/sensors.yaml".to_string(),
-            "/nonexistent/state.yaml".to_string(),
-        );
+        let mut manager =
+            SensorManager::new("/nonexistent/sensors.yaml".to_string(), "/nonexistent/state.yaml".to_string());
         // Deliberately inserted out of order (and out of MAC order) so the
         // test only passes if the endpoints sort by last_seen, newest first.
-        for (mac, last_seen) in [
-            ("77000001", 1_000u64),
-            ("77000003", 3_000u64),
-            ("77000002", 2_000u64),
-        ] {
-            let mut sensor = WyzeSensor::new(
-                mac.to_string(),
-                SensorType::ContactV2,
-                format!("Sensor {}", mac),
-            );
+        for (mac, last_seen) in [("77000001", 1_000u64), ("77000003", 3_000u64), ("77000002", 2_000u64)] {
+            let mut sensor = WyzeSensor::new(mac.to_string(), SensorType::ContactV2, format!("Sensor {}", mac));
             sensor.last_seen = last_seen;
             manager.get_sensors_mut().insert(mac.to_string(), sensor);
         }
@@ -5936,20 +5755,10 @@ vm.runInContext(scriptCode, ctx);
 
         let http = reqwest::Client::new();
         for path in ["/api/sensors", "/api/sensors/cached"] {
-            let body: serde_json::Value = http
-                .get(format!("http://{}{}", addr, path))
-                .send()
-                .await
-                .unwrap()
-                .json()
-                .await
-                .unwrap();
-            let macs: Vec<&str> = body["sensors"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|s| s["mac"].as_str().unwrap())
-                .collect();
+            let body: serde_json::Value =
+                http.get(format!("http://{}{}", addr, path)).send().await.unwrap().json().await.unwrap();
+            let macs: Vec<&str> =
+                body["sensors"].as_array().unwrap().iter().map(|s| s["mac"].as_str().unwrap()).collect();
             assert_eq!(
                 macs,
                 vec!["77000003", "77000002", "77000001"],
@@ -5959,14 +5768,7 @@ vm.runInContext(scriptCode, ctx);
         }
 
         // The dashboard defaults to sorting by sensor name (A-Z).
-        let html = http
-            .get(format!("http://{}/", addr))
-            .send()
-            .await
-            .unwrap()
-            .text()
-            .await
-            .unwrap();
+        let html = http.get(format!("http://{}/", addr)).send().await.unwrap().text().await.unwrap();
         assert!(
             html.contains("let sensorSort = { key: \"name\", dir: \"asc\" }"),
             "dashboard should default to sorting by name, ascending"
@@ -5980,10 +5782,8 @@ vm.runInContext(scriptCode, ctx);
         let dashboard_js = &HTML_CONTENT[start..end];
         assert!(HTML_CONTENT.contains("id=\"generic-modal\""));
 
-        let node_available = std::process::Command::new("node")
-            .arg("--version")
-            .output()
-            .is_ok_and(|o| o.status.success());
+        let node_available =
+            std::process::Command::new("node").arg("--version").output().is_ok_and(|o| o.status.success());
         if !node_available {
             return;
         }
@@ -6076,11 +5876,7 @@ vm.runInContext(scriptCode, ctx);
             .output()
             .expect("failed to execute node");
         let _ = std::fs::remove_file(&js_path);
-        assert!(
-            out.status.success(),
-            "seclink modal JS assertion failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+        assert!(out.status.success(), "seclink modal JS assertion failed: {}", String::from_utf8_lossy(&out.stderr));
     }
 
     #[test]
@@ -6095,10 +5891,8 @@ vm.runInContext(scriptCode, ctx);
         let mut defined_fns: HashSet<String> = HashSet::new();
         for (idx, _) in script.match_indices("function ") {
             let rest = &script[idx + "function ".len()..];
-            let name: String = rest
-                .chars()
-                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '$')
-                .collect();
+            let name: String =
+                rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '$').collect();
             if !name.is_empty() {
                 defined_fns.insert(name);
             }
@@ -6108,10 +5902,35 @@ vm.runInContext(scriptCode, ctx);
         // 2. Scan every inline on*="..." event handler in HTML_CONTENT (including template literals)
         //    and assert every bare function call resolves to a defined function or JS builtin.
         let builtins: HashSet<&str> = [
-            "if", "else", "return", "event", "navigator", "document", "window", "console", "this",
-            "alert", "confirm", "prompt", "parseInt", "parseFloat", "Boolean", "Number", "String",
-            "Array", "Object", "Math", "Date", "JSON", "encodeURIComponent", "decodeURIComponent",
-            "setTimeout", "clearTimeout", "setInterval", "clearInterval", "fetch",
+            "if",
+            "else",
+            "return",
+            "event",
+            "navigator",
+            "document",
+            "window",
+            "console",
+            "this",
+            "alert",
+            "confirm",
+            "prompt",
+            "parseInt",
+            "parseFloat",
+            "Boolean",
+            "Number",
+            "String",
+            "Array",
+            "Object",
+            "Math",
+            "Date",
+            "JSON",
+            "encodeURIComponent",
+            "decodeURIComponent",
+            "setTimeout",
+            "clearTimeout",
+            "setInterval",
+            "clearInterval",
+            "fetch",
         ]
         .into_iter()
         .collect();
@@ -6171,10 +5990,7 @@ vm.runInContext(scriptCode, ctx);
                         while look < chars.len() && chars[look].is_whitespace() {
                             look += 1;
                         }
-                        if look < chars.len()
-                            && chars[look] == '('
-                            && prev != Some('.')
-                        {
+                        if look < chars.len() && chars[look] == '(' && prev != Some('.') {
                             let ident: String = chars[start_id..k].iter().collect();
                             if !defined_fns.contains(&ident) && !builtins.contains(ident.as_str()) {
                                 missing_fns.push(format!("{} in `{}`", ident, handler));
@@ -6221,10 +6037,6 @@ vm.runInContext(scriptCode, ctx);
                 p = start + end_rel + 1;
             }
         }
-        assert!(
-            missing_ids.is_empty(),
-            "JS getElementById() references missing HTML IDs: {:?}",
-            missing_ids
-        );
+        assert!(missing_ids.is_empty(), "JS getElementById() references missing HTML IDs: {:?}", missing_ids);
     }
 }

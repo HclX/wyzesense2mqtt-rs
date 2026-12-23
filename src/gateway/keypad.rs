@@ -18,12 +18,14 @@ use std::time::{Duration, Instant};
 use rumqttc::v5::AsyncClient;
 use rumqttc::v5::mqttbytes::QoS;
 use serde_json::json;
-use tokio::sync::{watch, Notify};
+use tokio::sync::{Notify, watch};
 use tracing::{debug, error, info, warn};
 
 use crate::config::app_config::KeypadConfig;
 use crate::engine::EnginesMap;
-use crate::protocol::keypad::{decide, KeypadAction, KeypadDecision, KeypadEvent, KeypadPin, KeypadReply, KeypadStatus};
+use crate::protocol::keypad::{
+    KeypadAction, KeypadDecision, KeypadEvent, KeypadPin, KeypadReply, KeypadStatus, decide,
+};
 use crate::protocol::sensor::{keypad_action_topic, keypad_event_topic};
 use crate::protocol::telemetry::{DongleEvent, TelemetryData};
 
@@ -43,10 +45,8 @@ pub struct KeypadController {
 
 impl KeypadController {
     pub fn new(config: &KeypadConfig, client: AsyncClient, topic_root: &str, engines: EnginesMap) -> Arc<Self> {
-        let alarm_state_topic = config
-            .alarm_state_topic
-            .clone()
-            .unwrap_or_else(|| format!("{}/keypad/alarm_state", topic_root));
+        let alarm_state_topic =
+            config.alarm_state_topic.clone().unwrap_or_else(|| format!("{}/keypad/alarm_state", topic_root));
         Arc::new(Self {
             client,
             topic_root: topic_root.to_string(),
@@ -81,9 +81,7 @@ impl KeypadController {
 
     /// The keypad named in `<root>/keypad/<MAC>/pin_result`, if that is the topic.
     fn keypad_from_topic(&self, topic: &str) -> Option<String> {
-        let mac = topic
-            .strip_prefix(&format!("{}/keypad/", self.topic_root))?
-            .strip_suffix("/pin_result")?;
+        let mac = topic.strip_prefix(&format!("{}/keypad/", self.topic_root))?.strip_suffix("/pin_result")?;
         (!mac.is_empty() && !mac.contains('/')).then(|| mac.to_ascii_uppercase())
     }
 
@@ -187,7 +185,9 @@ impl KeypadController {
 
         if let KeypadEvent::Button(button) = kp_event {
             let payload = json!({ "event_type": button.event_type() }).to_string();
-            if let Err(e) = self.client.publish(keypad_event_topic(&self.topic_root, mac), QoS::AtLeastOnce, false, payload).await {
+            if let Err(e) =
+                self.client.publish(keypad_event_topic(&self.topic_root, mac), QoS::AtLeastOnce, false, payload).await
+            {
                 error!("Keypad {}: failed to publish button event: {}", mac, e);
             }
         }
@@ -198,10 +198,10 @@ impl KeypadController {
         };
         let reply = match decide(kp_event, self.current_status(), pending) {
             KeypadDecision::Reply(reply) => {
-                if let KeypadEvent::Button(button) = kp_event {
-                    if let Some(action) = KeypadAction::from_button(*button) {
-                        self.set_pending(mac, action);
-                    }
+                if let KeypadEvent::Button(button) = kp_event
+                    && let Some(action) = KeypadAction::from_button(*button)
+                {
+                    self.set_pending(mac, action);
                 }
                 reply
             }
@@ -228,7 +228,11 @@ impl KeypadController {
                     payload["code"] = json!(pin.code());
                 }
                 // Never retained: the payload can carry a PIN.
-                if let Err(e) = self.client.publish(keypad_action_topic(&self.topic_root, mac), QoS::AtLeastOnce, false, payload.to_string()).await {
+                if let Err(e) = self
+                    .client
+                    .publish(keypad_action_topic(&self.topic_root, mac), QoS::AtLeastOnce, false, payload.to_string())
+                    .await
+                {
                     error!("Keypad {}: failed to publish {} request: {}", mac, action.as_str(), e);
                 }
                 info!("Keypad {}: requested {}{}", mac, action.as_str(), if pin.is_some() { " with PIN" } else { "" });

@@ -1,29 +1,24 @@
-use wyzesense2mqtt_rs::engine::Engine;
-use wyzesense2mqtt_rs::transport::hidraw::HidrawTransport;
-use wyzesense2mqtt_rs::transport::GatewayTransport;
-use wyzesense2mqtt_rs::web::start_web_server;
-use wyzesense2mqtt_rs::protocol::telemetry::DongleEvent;
-use wyzesense2mqtt_rs::protocol::sensor::SensorManager;
 use std::sync::Arc;
+use wyzesense2mqtt_rs::engine::Engine;
+use wyzesense2mqtt_rs::protocol::sensor::SensorManager;
+use wyzesense2mqtt_rs::protocol::telemetry::DongleEvent;
+use wyzesense2mqtt_rs::transport::GatewayTransport;
+use wyzesense2mqtt_rs::transport::hidraw::HidrawTransport;
+use wyzesense2mqtt_rs::web::start_web_server;
 
 use tokio::sync::mpsc;
-use tracing::{error, info, Level};
+use tracing::{Level, error, info};
 use tracing_subscriber::FmtSubscriber;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // 1. Setup tracing diagnostic subscriber
-    let subscriber = FmtSubscriber::builder()
-        .with_max_level(Level::INFO)
-        .finish();
+    let subscriber = FmtSubscriber::builder().with_max_level(Level::INFO).finish();
     tracing::subscriber::set_global_default(subscriber)?;
 
     // 2. Parse arguments (simple loop over std::env::args)
     let mut device_path = "/dev/hidraw0".to_string();
-    let mut port: u16 = std::env::var("ANTIGRAVITY_SIDECAR_WEB_PORT")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(8080);
+    let mut port: u16 = std::env::var("ANTIGRAVITY_SIDECAR_WEB_PORT").ok().and_then(|v| v.parse().ok()).unwrap_or(8080);
 
     let args: Vec<String> = std::env::args().collect();
     let mut idx = 1;
@@ -117,7 +112,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // 8. Start HTTP REST Web UI blocking thread
     // No MQTT here, so nothing consumes dongle status updates.
     let (dongle_status_tx, _) = mpsc::channel(1);
-    start_web_server(engines, sensor_manager, broadcast_tx, event_tx.clone(), port, None, dongle_status_tx, None, None, "config/dongles.yaml".to_string()).await?;
+    start_web_server(
+        engines,
+        sensor_manager,
+        broadcast_tx,
+        event_tx.clone(),
+        port,
+        None,
+        dongle_status_tx,
+        None,
+        None,
+        "config/dongles.yaml".to_string(),
+    )
+    .await?;
 
     Ok(())
 }

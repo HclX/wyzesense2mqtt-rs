@@ -70,6 +70,8 @@ The gateway requires physical connection to the Wyze Sense USB receiver (Bridge)
     docker compose up -d
     ```
 
+`docker stop` (SIGTERM or SIGINT) ends the daemon at once, with its state saved. If a gateway is being flashed, it finishes that first; give it time with `docker stop -t 180`. Home Assistant keeps showing the last states for 10 minutes, so that a restart doesn't make every sensor unavailable for a moment; only then does the broker mark them offline.
+
 #### Replugging a dongle under Docker
 
 A `devices:` entry gives the container the one device file that existed when it started. When a dongle is unplugged and plugged back in, it can come back as a different `/dev/hidrawN`, and the container then can't open it until you recreate it. To let the daemon follow dongles as they come and go (see [Multiple `/dev/hidraw` devices](#2-multiple-devhidraw-devices)), give the container the host's `/dev` and allow hidraw devices only:
@@ -253,6 +255,8 @@ Keypad motion: the built-in PIR is what wakes the display when someone approache
 
 Availability self-healing: only `online` statuses are retained. A sleeping sensor's `offline` is not kept by the broker, so entities don't stay stuck "unavailable" for hours after the sensor wakes and reports again — the next report (or a gateway/HA restart, or HA's MQTT birth `homeassistant/status` → re-announce) restores the correct state. The same applies to the gateway's own LWT: an unclean shutdown marks entities unavailable without persisting that across broker restarts.
 
+While the broker is unreachable, sensors keep updating in the dashboard. Only the latest state of each sensor waits for the broker, so a reconnect brings Home Assistant up to date without playing back everything that happened in between.
+
 ---
 
 ## 🚨 Alarmo (Alarm Panel)
@@ -342,7 +346,12 @@ Local dongles can be plugged in and out while the daemon runs. It checks for the
 
 An OpenWyzeSense dongle can also hang while still plugged in: its radio chip stops answering, while its USB chip keeps the device attached (seen with v0.2.4, which has no watchdog yet). When such a dongle has sent nothing for 30 seconds, the daemon asks it for its version. If it stays silent for a minute, the daemon marks it offline (dashboard and MQTT) and resets it through its bootloader, which restarts its firmware without writing anything, then attaches it again. A dongle that keeps hanging is reset at most every 2 minutes at first, then less often, up to every 30 minutes. A dongle in a firmware job or a sensor update is never probed or reset, and stock dongles aren't watched: stock firmware hasn't shown this hang, and it blinks its LED on every version request.
 
-### 3. Capturing raw data for debugging
+### 3. Sensor names or states are gone after an edit or a crash
+A file that cannot be read is never overwritten; the log names it and the reason.
+*   `config/sensors.yaml` or the gateway names file: correct the mistake, then restart the daemon. Until then the sensors keep working, but without their names and timeouts, and renaming is refused.
+*   `state/state.yaml`: the daemon moves it to `state.yaml.corrupt-<time>` and starts without the saved states; they return with each sensor's next report.
+
+### 4. Capturing raw data for debugging
 To capture raw USB packet logs, increase log verbosity in `config.yaml`:
 ```yaml
 logging:
@@ -395,7 +404,7 @@ The dashboard can install OpenWyzeSense on a local USB dongle, update it, and pu
 
 ### Updating an OpenWyzeSense relay
 
-A bridged OpenWyzeSense relay (an ESP32, ESP32-S3 or ESP8266 next to a contact board) is updated with its own firmware: its Actions dialog shows the relay's chip and build and offers **Update relay**. The daemon downloads the relay image for that chip from the same release, checks it, and uploads it to the relay at the address its WebSocket connects from. The relay restarts into the new firmware, brings its contact board's radio up to the gateway firmware it carries, and reconnects; a build that can't rejoin Wi-Fi rolls back by itself, and the dashboard says so. A relay with an admin password asks for it in the dialog (it isn't stored); the bridge token (`bridge.auth_token`) is tried when no password is given. For a machine without internet access, set `openwyzesense.firmware_source` (or `OWS_FIRMWARE_SOURCE`) to a directory holding the release's `manifest.json` and dongle image.
+A bridged OpenWyzeSense relay (an ESP32, ESP32-S3 or ESP8266 next to a contact board) is updated with its own firmware: its Actions dialog shows the relay's chip and build and offers **Update relay**. The daemon downloads the relay image for that chip from the same release, checks it, and uploads it to the relay at the address its WebSocket connects from. The relay restarts into the new firmware, brings its contact board's radio up to the gateway firmware it carries, and reconnects; a build that can't rejoin Wi-Fi rolls back by itself, and the dashboard says so. A relay with an admin password asks for it in the dialog (it isn't stored); the bridge token (`bridge.auth_token`) is tried when no password is given. When the contact board's gateway firmware is updated through the relay, the gateway has 45 s to come back and report the new version; if it doesn't, the update is shown as failed (`unverified` in the history) and **Update all** stops there. For a machine without internet access, set `openwyzesense.firmware_source` (or `OWS_FIRMWARE_SOURCE`) to a directory holding the release's `manifest.json` and dongle image.
 
 ---
 
@@ -406,6 +415,7 @@ The project includes a comprehensive E2E test suite using in-process `VirtualDon
 ```bash
 # Run all tests (unit + integration + E2E)
 cargo test
+cargo fmt --check && cargo clippy --all-targets -- -D warnings   # as CI does
 
 # Run key E2E & OTA suites
 cargo test --test full_e2e_test

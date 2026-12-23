@@ -29,7 +29,7 @@
 
 use std::fmt;
 
-use crate::protocol::packet::{commands, Packet};
+use crate::protocol::packet::{Packet, commands};
 
 /// Marker byte between the MAC and the data length in outbound keypad frames.
 const OUTBOUND_MARKER: u8 = 0xE9;
@@ -128,7 +128,10 @@ pub enum KeypadEvent {
     Pin(KeypadPin),
     /// Built-in motion sensor: `true` = detected, `false` = cleared.
     Motion(bool),
-    Unknown { subtype: u8, data: Vec<u8> },
+    Unknown {
+        subtype: u8,
+        data: Vec<u8>,
+    },
 }
 
 impl KeypadEvent {
@@ -260,12 +263,9 @@ pub enum KeypadReply {
 impl KeypadReply {
     pub fn data(&self) -> Vec<u8> {
         match self {
-            Self::Status { status, awaiting_pin } => vec![
-                REPLY_STATUS,
-                status.mode as u8,
-                status.phase as u8,
-                if *awaiting_pin { 0xFF } else { 0x00 },
-            ],
+            Self::Status { status, awaiting_pin } => {
+                vec![REPLY_STATUS, status.mode as u8, status.phase as u8, if *awaiting_pin { 0xFF } else { 0x00 }]
+            }
             Self::NoAction => vec![REPLY_STATUS, 0xFF, 0xFF, 0x00],
             Self::Profile(mode) => vec![REPLY_PROFILE, *mode as u8],
             Self::PinRejected => vec![REPLY_PIN_REJECTED, 0x00],
@@ -303,16 +303,11 @@ pub enum KeypadDecision {
 ///
 /// `pending` is the action selected by the last button press on this keypad,
 /// consumed by a following PIN.
-pub fn decide(
-    event: &KeypadEvent,
-    current: KeypadStatus,
-    pending: Option<KeypadAction>,
-) -> KeypadDecision {
+pub fn decide(event: &KeypadEvent, current: KeypadStatus, pending: Option<KeypadAction>) -> KeypadDecision {
     match event {
-        KeypadEvent::Button(KeypadButton::Disarm) => KeypadDecision::Reply(KeypadReply::Status {
-            status: current,
-            awaiting_pin: true,
-        }),
+        KeypadEvent::Button(KeypadButton::Disarm) => {
+            KeypadDecision::Reply(KeypadReply::Status { status: current, awaiting_pin: true })
+        }
         KeypadEvent::Button(KeypadButton::Home) => KeypadDecision::Request { action: KeypadAction::ArmHome, pin: None },
         KeypadEvent::Button(KeypadButton::Away) => KeypadDecision::Request { action: KeypadAction::ArmAway, pin: None },
         KeypadEvent::Button(KeypadButton::Panic) => KeypadDecision::Ignore,
@@ -367,7 +362,12 @@ mod tests {
         assert_eq!(evt.sensor_type, SensorType::Keypad);
         assert_eq!(
             evt.data,
-            TelemetryData::Keypad { event: KeypadEvent::Button(KeypadButton::Disarm), rssi: -0x13, battery: 0x87, sequence: 0x7A }
+            TelemetryData::Keypad {
+                event: KeypadEvent::Button(KeypadButton::Disarm),
+                rssi: -0x13,
+                battery: 0x87,
+                sequence: 0x7A
+            }
         );
     }
 
@@ -402,7 +402,8 @@ mod tests {
 
     #[test]
     fn parses_pin() {
-        let event = keypad_event("55 AA 53 19 55 EA 37 37 43 30 36 36 43 30 05 0A 17 89 00 08 01 02 03 04 8B 7C 14 06 46");
+        let event =
+            keypad_event("55 AA 53 19 55 EA 37 37 43 30 36 36 43 30 05 0A 17 89 00 08 01 02 03 04 8B 7C 14 06 46");
         match event {
             KeypadEvent::Pin(pin) => assert_eq!(pin.code(), "1234"),
             other => panic!("expected PIN, got {:?}", other),
@@ -518,10 +519,8 @@ mod tests {
         assert_eq!(KeypadAction::ArmAway.completed_by("armed_away"), Some(AWAY));
         assert_eq!(KeypadAction::ArmAway.completed_by("armed_home"), None);
         // Exit-delay confirmation matches the Hub: 03 03 02 00
-        let reply = KeypadReply::Status {
-            status: KeypadAction::ArmAway.completed_by("arming").unwrap(),
-            awaiting_pin: false,
-        };
+        let reply =
+            KeypadReply::Status { status: KeypadAction::ArmAway.completed_by("arming").unwrap(), awaiting_pin: false };
         assert_eq!(reply.data(), vec![0x03, 0x03, 0x02, 0x00]);
     }
 

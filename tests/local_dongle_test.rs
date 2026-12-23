@@ -24,10 +24,7 @@ struct Ctx {
 }
 
 fn ctx() -> Ctx {
-    let id = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
+    let id = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
     let (event_tx, event_rx) = mpsc::channel(128);
     let (status_tx, status_rx) = mpsc::channel(32);
     let (broadcast_tx, _) = tokio::sync::broadcast::channel(16);
@@ -36,13 +33,7 @@ fn ctx() -> Ctx {
         format!("/tmp/local_dongle_{}_config.yaml", id),
         format!("/tmp/local_dongle_{}_state.yaml", id),
     )));
-    let local = LocalDongles::new(
-        Arc::clone(&engines),
-        Arc::clone(&sensor_manager),
-        event_tx,
-        status_tx,
-        broadcast_tx,
-    );
+    let local = LocalDongles::new(Arc::clone(&engines), Arc::clone(&sensor_manager), event_tx, status_tx, broadcast_tx);
     Ctx { local, engines, sensor_manager, status_rx, _event_rx: event_rx }
 }
 
@@ -236,15 +227,14 @@ async fn a_stock_dongle_is_not_watched() {
 
 #[tokio::test]
 async fn replugged_dongle_purges_sensor_repaired_elsewhere_while_unplugged() {
-    use wyzesense2mqtt_rs::protocol::packet::{commands, Packet, PacketPayload};
+    use wyzesense2mqtt_rs::protocol::packet::{Packet, PacketPayload, commands};
     use wyzesense2mqtt_rs::protocol::telemetry::{SensorType, TelemetryData};
 
     let mut c = ctx();
     const DONGLE_B: &str = "77B96B47";
     const KEEP_ON_A: &str = "77AA0001";
 
-    let first_a = VirtualDongle::new(DONGLE, "0.0.0.47")
-        .with_sensors(vec![SENSOR.to_string(), KEEP_ON_A.to_string()]);
+    let first_a = VirtualDongle::new(DONGLE, "0.0.0.47").with_sensors(vec![SENSOR.to_string(), KEEP_ON_A.to_string()]);
     let dongle_b = VirtualDongle::new(DONGLE_B, "0.0.0.47").with_sensors(vec![]);
 
     let local_a = c.local.clone();
@@ -280,8 +270,8 @@ async fn replugged_dongle_purges_sensor_repaired_elsewhere_while_unplugged() {
     assert_eq!(dongle_of(&c.sensor_manager, SENSOR).as_deref(), Some(DONGLE_B));
 
     // Replug DONGLE_A still reporting SENSOR + KEEP_ON_A in its NVRAM.
-    let replugged_a = VirtualDongle::new(DONGLE, "0.0.0.47")
-        .with_sensors(vec![SENSOR.to_string(), KEEP_ON_A.to_string()]);
+    let replugged_a =
+        VirtualDongle::new(DONGLE, "0.0.0.47").with_sensors(vec![SENSOR.to_string(), KEEP_ON_A.to_string()]);
     let local_a2 = c.local.clone();
     let t_a2 = replugged_a.transport();
     let _session_a2 = tokio::spawn(async move { local_a2.run_session("/dev/hidraw2", t_a2).await });
@@ -296,9 +286,7 @@ async fn replugged_dongle_purges_sensor_repaired_elsewhere_while_unplugged() {
     let mut deleted_sensor = 0;
     let mut deleted_keep = 0;
     while let Ok((pkt, n)) = Packet::parse(slice) {
-        if !matches!(pkt.payload, PacketPayload::Ack(_))
-            && pkt.cmd() == commands::CMD_DELETE_SENSOR
-        {
+        if !matches!(pkt.payload, PacketPayload::Ack(_)) && pkt.cmd() == commands::CMD_DELETE_SENSOR {
             if matches!(&pkt.payload, PacketPayload::Bytes(b) if b == SENSOR.as_bytes()) {
                 deleted_sensor += 1;
             }

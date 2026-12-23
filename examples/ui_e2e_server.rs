@@ -26,16 +26,8 @@ const GW_B: &str = "BB220002";
 const S_A: &str = "77E2E001";
 const S_B: &str = "77E2E002";
 
-const NET_A: NetworkIdentity = NetworkIdentity {
-    pan: 0x1111,
-    short: 0x2222,
-    ext: 0x0102030405060708,
-};
-const NET_B: NetworkIdentity = NetworkIdentity {
-    pan: 0x3333,
-    short: 0x4444,
-    ext: 0x1112131415161718,
-};
+const NET_A: NetworkIdentity = NetworkIdentity { pan: 0x1111, short: 0x2222, ext: 0x0102030405060708 };
+const NET_B: NetworkIdentity = NetworkIdentity { pan: 0x3333, short: 0x4444, ext: 0x1112131415161718 };
 
 fn make_ows_info(mac: &str, sensor_type: u8) -> SensorInfo {
     SensorInfo {
@@ -56,10 +48,7 @@ fn make_ows_info(mac: &str, sensor_type: u8) -> SensorInfo {
 
 #[tokio::main]
 async fn main() {
-    let id = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
+    let id = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
     let dir = std::env::temp_dir().join(format!("w2m_ui_e2e_{}", id));
     std::fs::create_dir_all(dir.join("state")).unwrap();
 
@@ -86,22 +75,10 @@ async fn main() {
         broadcast_tx.clone(),
     );
 
-    let gw_a = VirtualDongle::new(GW_A, "OWS").with_ows(
-        NET_A,
-        vec![NvSensor {
-            mac: S_A.into(),
-            short: 0x0001,
-            sensor_type: 0x01,
-        }],
-    );
-    let gw_b = VirtualDongle::new(GW_B, "OWS").with_ows(
-        NET_B,
-        vec![NvSensor {
-            mac: S_B.into(),
-            short: 0x0005,
-            sensor_type: 0x0E,
-        }],
-    );
+    let gw_a = VirtualDongle::new(GW_A, "OWS")
+        .with_ows(NET_A, vec![NvSensor { mac: S_A.into(), short: 0x0001, sensor_type: 0x01 }]);
+    let gw_b = VirtualDongle::new(GW_B, "OWS")
+        .with_ows(NET_B, vec![NvSensor { mac: S_B.into(), short: 0x0005, sensor_type: 0x0E }]);
 
     let mut _exits = Vec::new();
     for (gw_mac, gw) in [(GW_A, &gw_a), (GW_B, &gw_b)] {
@@ -136,13 +113,10 @@ async fn main() {
         None,
     );
 
-    let port: u16 = std::env::var("UI_E2E_PORT")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or_else(|| {
-            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            l.local_addr().unwrap().port()
-        });
+    let port: u16 = std::env::var("UI_E2E_PORT").ok().and_then(|s| s.parse().ok()).unwrap_or_else(|| {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    });
 
     let dcfg = dir.join("dongles.yaml").to_string_lossy().to_string();
     let server_handle = tokio::spawn(start_web_server(
@@ -161,10 +135,10 @@ async fn main() {
     let base_url = format!("http://127.0.0.1:{}", port);
     let client = reqwest::Client::new();
     for _ in 0..100 {
-        if let Ok(resp) = client.get(format!("{}/api/dongles", base_url)).send().await {
-            if resp.status().is_success() {
-                break;
-            }
+        if let Ok(resp) = client.get(format!("{}/api/dongles", base_url)).send().await
+            && resp.status().is_success()
+        {
+            break;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
