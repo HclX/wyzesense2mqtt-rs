@@ -42,6 +42,9 @@ jobs:
       - name: Formatting
         run: cargo fmt --check
 
+      - name: Dashboard script syntax
+        run: node --check src/web/static/dashboard.js
+
       - name: Clippy
         run: cargo clippy --all-targets --locked -- -D warnings
 
