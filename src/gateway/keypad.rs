@@ -198,10 +198,10 @@ impl KeypadController {
         };
         let reply = match decide(kp_event, self.current_status(), pending) {
             KeypadDecision::Reply(reply) => {
-                if let KeypadEvent::Button(button) = kp_event {
-                    if let Some(action) = KeypadAction::from_button(*button) {
-                        self.set_pending(mac, action);
-                    }
+                if let KeypadEvent::Button(button) = kp_event
+                    && let Some(action) = KeypadAction::from_button(*button)
+                {
+                    self.set_pending(mac, action);
                 }
                 reply
             }

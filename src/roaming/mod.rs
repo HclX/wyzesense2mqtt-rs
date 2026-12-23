@@ -913,18 +913,18 @@ impl Roaming {
         if roams {
             self.refresh_table(gateway).await;
         }
-        if let Some(key) = self.active_network_key() {
-            if let Some(mut engine) = self.engine(gateway).await {
-                match engine.ows_net_key(Some(key)).await {
-                    Ok(true) => {
-                        if let Some(g) = self.state.lock().unwrap().gateways.get_mut(gateway) {
-                            g.net_key_loaded = true;
-                        }
-                        info!("Gateway {}: secured-link key re-pushed after GW_BOOT", gateway);
+        if let Some(key) = self.active_network_key()
+            && let Some(mut engine) = self.engine(gateway).await
+        {
+            match engine.ows_net_key(Some(key)).await {
+                Ok(true) => {
+                    if let Some(g) = self.state.lock().unwrap().gateways.get_mut(gateway) {
+                        g.net_key_loaded = true;
                     }
-                    Ok(false) => warn!("Gateway {} rejected secured-link key after GW_BOOT", gateway),
-                    Err(e) => warn!("Re-pushing secured-link key to {} after GW_BOOT failed: {}", gateway, e),
+                    info!("Gateway {}: secured-link key re-pushed after GW_BOOT", gateway);
                 }
+                Ok(false) => warn!("Gateway {} rejected secured-link key after GW_BOOT", gateway),
+                Err(e) => warn!("Re-pushing secured-link key to {} after GW_BOOT failed: {}", gateway, e),
             }
         }
         let _ = self.broadcast_tx.send(());
@@ -941,10 +941,10 @@ impl Roaming {
         }
         let Ok(yaml) = serde_yaml::to_string(primary) else { return };
         let tmp = path.with_extension("yaml.tmp");
-        if std::fs::write(&tmp, yaml).is_ok() {
-            if let Err(e) = std::fs::rename(&tmp, &path) {
-                warn!("Roaming: saving primary network to {:?} failed: {}", path, e);
-            }
+        if std::fs::write(&tmp, yaml).is_ok()
+            && let Err(e) = std::fs::rename(&tmp, &path)
+        {
+            warn!("Roaming: saving primary network to {:?} failed: {}", path, e);
         }
     }
 
@@ -966,10 +966,10 @@ impl Roaming {
                     let me = Arc::clone(&me);
                     tokio::spawn(async move { me.run(action).await });
                 }
-                if let Some(evt) = evt {
-                    if event_tx.send(evt).await.is_err() {
-                        break;
-                    }
+                if let Some(evt) = evt
+                    && event_tx.send(evt).await.is_err()
+                {
+                    break;
                 }
             }
         });
@@ -1237,10 +1237,10 @@ impl Roaming {
             {
                 let mut mgr = self.sensors.lock().unwrap();
                 for s in &old_table {
-                    if let Some(sensor) = mgr.get_sensors_mut().get_mut(&s.mac) {
-                        if sensor.dongle_mac.as_deref() == Some(gateway.as_str()) {
-                            sensor.dongle_mac = None;
-                        }
+                    if let Some(sensor) = mgr.get_sensors_mut().get_mut(&s.mac)
+                        && sensor.dongle_mac.as_deref() == Some(gateway.as_str())
+                    {
+                        sensor.dongle_mac = None;
                     }
                 }
                 let _ = mgr.save_state_to_disk();
@@ -1586,11 +1586,11 @@ impl Roaming {
             (others, ows::pairing_range(&shorts).ok_or("no short addresses left on this network")?)
         };
         for other in others {
-            if let Some(mut e) = self.engine(&other).await {
-                if e.is_scanning() {
-                    info!("Roaming: gateway {} stops pairing, gateway {} pairs now", other, gateway);
-                    e.set_scan(false).await.map_err(|e| format!("stopping pairing on {}: {}", other, e))?;
-                }
+            if let Some(mut e) = self.engine(&other).await
+                && e.is_scanning()
+            {
+                info!("Roaming: gateway {} stops pairing, gateway {} pairs now", other, gateway);
+                e.set_scan(false).await.map_err(|e| format!("stopping pairing on {}: {}", other, e))?;
             }
         }
         let mut engine = self.engine(gateway).await.ok_or_else(|| format!("gateway {} is not connected", gateway))?;
@@ -1792,12 +1792,12 @@ impl Roaming {
         // The first copy may come from another gateway (an overheard copy
         // over a faster link): the event speaks for the owner, so it carries
         // the owner's signal, not the far gateway's.
-        if !duplicate && gateway != owner {
-            if let Some(link) = st.tracker.links(&evt.mac).and_then(|l| l.get(&owner)) {
-                if now.duration_since(link.last) <= self.cfg.stale {
-                    set_report_rssi(&mut evt, link.rssi.round() as i8);
-                }
-            }
+        if !duplicate
+            && gateway != owner
+            && let Some(link) = st.tracker.links(&evt.mac).and_then(|l| l.get(&owner))
+            && now.duration_since(link.last) <= self.cfg.stale
+        {
+            set_report_rssi(&mut evt, link.rssi.round() as i8);
         }
         drop(st);
 
@@ -1921,18 +1921,18 @@ impl Roaming {
         };
         let mut to = self.engine(&h.to).await.ok_or("new owner not connected")?;
         let mut from = if from_online { self.engine(&h.from).await } else { None };
-        if let Some(mut f) = from.clone() {
-            if let Err(e) = f.delete_sensor(&h.sensor).await {
-                if h.reason != Reason::NotAcked {
-                    return Err(format!("{}: {}", OLD_OWNER_UNREACHABLE, e));
-                }
-                // Nobody answers the sensor, so the old owner is not acting as
-                // its owner, whatever its connection looks like (typically a
-                // gateway that lost power, its connection not yet timed out).
-                // Go on; when it comes back, the recorded owner wins.
-                warn!("Roaming: old owner {} of {} unreachable ({}); handing over anyway", h.from, h.sensor, e);
-                from = None;
+        if let Some(mut f) = from.clone()
+            && let Err(e) = f.delete_sensor(&h.sensor).await
+        {
+            if h.reason != Reason::NotAcked {
+                return Err(format!("{}: {}", OLD_OWNER_UNREACHABLE, e));
             }
+            // Nobody answers the sensor, so the old owner is not acting as
+            // its owner, whatever its connection looks like (typically a
+            // gateway that lost power, its connection not yet timed out).
+            // Go on; when it comes back, the recorded owner wins.
+            warn!("Roaming: old owner {} of {} unreachable ({}); handing over anyway", h.from, h.sensor, e);
+            from = None;
         }
         if let Err(e) = to.ows_add_sensor(&h.sensor, entry.short, sensor_type).await {
             if let Some(mut from) = from {
@@ -2032,11 +2032,11 @@ impl Roaming {
         if let Some(key) = self.active_network_key() {
             match engine.ows_net_key(None).await {
                 Ok(true) => {
-                    if let Some(g) = self.state.lock().unwrap().gateways.get_mut(gateway) {
-                        if !g.net_key_loaded {
-                            g.net_key_loaded = true;
-                            let _ = self.broadcast_tx.send(());
-                        }
+                    if let Some(g) = self.state.lock().unwrap().gateways.get_mut(gateway)
+                        && !g.net_key_loaded
+                    {
+                        g.net_key_loaded = true;
+                        let _ = self.broadcast_tx.send(());
                     }
                 }
                 Ok(false) => {

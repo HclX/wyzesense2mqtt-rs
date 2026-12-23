@@ -130,10 +130,10 @@ async fn ctx_ex(tag: &str, ours: bool, fast_stall: Option<Duration>) -> Ctx {
 
 async fn wait(f: &Firmware, what: &str, cond: impl Fn(&SensorJob) -> bool) -> SensorJob {
     for _ in 0..200 {
-        if let Some(j) = f.sensor_job() {
-            if cond(&j) {
-                return j;
-            }
+        if let Some(j) = f.sensor_job()
+            && cond(&j)
+        {
+            return j;
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
@@ -426,10 +426,10 @@ async fn wait_queue(
     cond: impl Fn(&wyzesense2mqtt_rs::firmware::PendingSensorOta) -> bool,
 ) -> wyzesense2mqtt_rs::firmware::PendingSensorOta {
     for _ in 0..200 {
-        if let Some(q) = f.pending_sensor_queue().into_iter().find(|i| i.mac == S) {
-            if cond(&q) {
-                return q;
-            }
+        if let Some(q) = f.pending_sensor_queue().into_iter().find(|i| i.mac == S)
+            && cond(&q)
+        {
+            return q;
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }

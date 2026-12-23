@@ -203,7 +203,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
         let is_daemon_active = match tokio::time::timeout(
             Duration::from_millis(350),
-            client.get(&format!("{}/api/dongle", daemon_url)).send(),
+            client.get(format!("{}/api/dongle", daemon_url)).send(),
         )
         .await
         {
@@ -675,7 +675,7 @@ async fn run_cli_via_rest(
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     match cmd {
         "list" => {
-            let res = client.get(&format!("{}/api/sensors", base_url)).send().await?;
+            let res = client.get(format!("{}/api/sensors", base_url)).send().await?;
             let body: serde_json::Value = res.json().await?;
             let sensors = parse_sensor_list_response(&body)?;
             println!("{} sensors paired to bridge:", sensors.len());
@@ -686,7 +686,7 @@ async fn run_cli_via_rest(
         "pair" => {
             println!("Enabling pair scan mode... Trigger reset on your sensor.");
             // Fetch first available dongle MAC from the daemon
-            let dongles_res = client.get(&format!("{}/api/dongles", base_url)).send().await?;
+            let dongles_res = client.get(format!("{}/api/dongles", base_url)).send().await?;
             let dongles_body: serde_json::Value = dongles_res.json().await?;
             let dongle_mac = dongles_body["dongles"]
                 .as_array()
@@ -694,7 +694,7 @@ async fn run_cli_via_rest(
                 .and_then(|d| d["mac"].as_str())
                 .ok_or("No dongles connected to daemon")?;
             client
-                .post(&format!("{}/api/scan", base_url))
+                .post(format!("{}/api/scan", base_url))
                 .json(&json!({ "enable": true, "dongle_mac": dongle_mac }))
                 .send()
                 .await?;
@@ -705,7 +705,7 @@ async fn run_cli_via_rest(
                 return Err("Missing sensor MAC address argument".into());
             }
             let mac = &args[0];
-            let res = client.delete(&format!("{}/api/sensors/{}", base_url, mac)).send().await?;
+            let res = client.delete(format!("{}/api/sensors/{}", base_url, mac)).send().await?;
             let body: serde_json::Value = res.json().await?;
             println!("Result: {}", body["message"]);
         }
@@ -714,13 +714,13 @@ async fn run_cli_via_rest(
                 return Err("Missing sensor MAC address argument".into());
             }
             let mac = &args[0];
-            let res = client.post(&format!("{}/api/chime/{}", base_url, mac)).send().await?;
+            let res = client.post(format!("{}/api/chime/{}", base_url, mac)).send().await?;
             let body: serde_json::Value = res.json().await?;
             println!("Result: {}", body["message"]);
         }
         "fix" => {
             println!("Fixing ghost sensors...");
-            let res = client.post(&format!("{}/api/fix", base_url)).send().await?;
+            let res = client.post(format!("{}/api/fix", base_url)).send().await?;
             let body: serde_json::Value = res.json().await?;
             println!("Purged {} ghost sensors: {:?}", body["purged_count"], body["purged_macs"]);
         }
@@ -730,7 +730,7 @@ async fn run_cli_via_rest(
             }
             let bytes = parse_hex_bytes(&args[0])?;
             // Fetch first available dongle MAC from the daemon
-            let dongles_res = client.get(&format!("{}/api/dongles", base_url)).send().await?;
+            let dongles_res = client.get(format!("{}/api/dongles", base_url)).send().await?;
             let dongles_body: serde_json::Value = dongles_res.json().await?;
             let dongle_mac = dongles_body["dongles"]
                 .as_array()
@@ -738,7 +738,7 @@ async fn run_cli_via_rest(
                 .and_then(|d| d["mac"].as_str())
                 .ok_or("No dongles connected to daemon")?;
             let res = client
-                .post(&format!("{}/api/raw", base_url))
+                .post(format!("{}/api/raw", base_url))
                 .json(&json!({ "bytes": bytes, "dongle_mac": dongle_mac }))
                 .send()
                 .await?;
@@ -874,11 +874,9 @@ async fn run_hid_command(
             let invalid_ghosts = ["00000000", "\0\0\0\0\0\0\0\0"];
             for mac in sensors {
                 let is_invalid = mac.chars().any(|c| !c.is_alphanumeric()) || invalid_ghosts.contains(&mac.as_str());
-                if is_invalid {
-                    if let Ok(_) = engine.delete_sensor(&mac).await {
-                        println!("\tPurged invalid sensor: {}", mac);
-                        purged += 1;
-                    }
+                if is_invalid && let Ok(_) = engine.delete_sensor(&mac).await {
+                    println!("\tPurged invalid sensor: {}", mac);
+                    purged += 1;
                 }
             }
             println!("Ghost purge completed. Purged {} sensors.", purged);

@@ -266,10 +266,10 @@ impl Firmware {
             let _ = std::fs::create_dir_all(parent);
         }
         let tmp = self.queue_path.with_extension("tmp");
-        if let Ok(yaml) = serde_yaml::to_string(&active) {
-            if std::fs::write(&tmp, yaml).is_ok() {
-                let _ = std::fs::rename(&tmp, &self.queue_path);
-            }
+        if let Ok(yaml) = serde_yaml::to_string(&active)
+            && std::fs::write(&tmp, yaml).is_ok()
+        {
+            let _ = std::fs::rename(&tmp, &self.queue_path);
         }
     }
 
@@ -323,12 +323,12 @@ impl Firmware {
             return owner;
         }
         let manager = self.local.sensor_manager.lock().unwrap();
-        if let Some(s) = manager.get_sensors().get(sensor) {
-            if let Some((best, best_rssi)) = best_gateway(s) {
-                let here = recent(s, picked);
-                if best != picked && here.is_none_or(|h| best_rssi as i16 >= h as i16 + BETTER_DB) {
-                    return best;
-                }
+        if let Some(s) = manager.get_sensors().get(sensor)
+            && let Some((best, best_rssi)) = best_gateway(s)
+        {
+            let here = recent(s, picked);
+            if best != picked && here.is_none_or(|h| best_rssi as i16 >= h as i16 + BETTER_DB) {
+                return best;
             }
         }
         picked.to_string()
@@ -764,25 +764,23 @@ impl Firmware {
                     if matches!(
                         item.state,
                         SensorState::PendingCheckIn | SensorState::Queued | SensorState::CoolingDown
-                    ) {
-                        if let Some(new_owner) =
-                            self.roaming.as_ref().and_then(|r| r.roaming_owner(&item.gateway, &item.mac))
-                        {
-                            if new_owner != item.gateway && connected.contains(&new_owner) {
-                                info!(
-                                    "Sensor OTA {}: roaming moved sensor from {} to {}; re-staging on new owner",
-                                    item.mac, item.gateway, new_owner
-                                );
-                                gateways_to_notify.insert(item.gateway.clone());
-                                item.gateway = new_owner.clone();
-                                if item.state != SensorState::CoolingDown {
-                                    item.state = SensorState::Queued;
-                                    gateways_to_wake.insert(new_owner);
-                                }
-                                item.updated_at = now;
-                                continue;
-                            }
+                    ) && let Some(new_owner) =
+                        self.roaming.as_ref().and_then(|r| r.roaming_owner(&item.gateway, &item.mac))
+                        && new_owner != item.gateway
+                        && connected.contains(&new_owner)
+                    {
+                        info!(
+                            "Sensor OTA {}: roaming moved sensor from {} to {}; re-staging on new owner",
+                            item.mac, item.gateway, new_owner
+                        );
+                        gateways_to_notify.insert(item.gateway.clone());
+                        item.gateway = new_owner.clone();
+                        if item.state != SensorState::CoolingDown {
+                            item.state = SensorState::Queued;
+                            gateways_to_wake.insert(new_owner);
                         }
+                        item.updated_at = now;
+                        continue;
                     }
                     if item.active() && connected.contains(&item.gateway) {
                         gateways_to_wake.insert(item.gateway.clone());
@@ -830,23 +828,23 @@ impl Firmware {
                     if busy_gws.contains(gw) {
                         continue;
                     }
-                    if let Some(enabled) = roaming.gateway_flags_enabled(gw) {
-                        if enabled & host::FLAG_OTA != 0 {
-                            let engine = { self.engines.lock().await.get(gw).cloned() };
-                            if let Some(mut engine) = engine {
-                                let _ = engine.write_raw(&Ota::cancel()).await;
-                                let cleared = enabled & !host::FLAG_OTA;
-                                match engine.ows_set_flags(cleared).await {
-                                    Ok(f) => {
-                                        info!(
-                                            "Cleared stale FLAG_OTA on idle gateway {} (flags now {:08X})",
-                                            gw, f.enabled
-                                        );
-                                        roaming.update_gateway_flags(gw, f.enabled);
-                                        let _ = self.broadcast_tx.send(());
-                                    }
-                                    Err(e) => warn!("Clearing stale FLAG_OTA on gateway {} failed: {}", gw, e),
+                    if let Some(enabled) = roaming.gateway_flags_enabled(gw)
+                        && enabled & host::FLAG_OTA != 0
+                    {
+                        let engine = { self.engines.lock().await.get(gw).cloned() };
+                        if let Some(mut engine) = engine {
+                            let _ = engine.write_raw(&Ota::cancel()).await;
+                            let cleared = enabled & !host::FLAG_OTA;
+                            match engine.ows_set_flags(cleared).await {
+                                Ok(f) => {
+                                    info!(
+                                        "Cleared stale FLAG_OTA on idle gateway {} (flags now {:08X})",
+                                        gw, f.enabled
+                                    );
+                                    roaming.update_gateway_flags(gw, f.enabled);
+                                    let _ = self.broadcast_tx.send(());
                                 }
+                                Err(e) => warn!("Clearing stale FLAG_OTA on gateway {} failed: {}", gw, e),
                             }
                         }
                     }
@@ -949,11 +947,11 @@ impl Firmware {
                         }
                     }
                 });
-                if let Some(j) = self.sensor_job.lock().unwrap().as_mut() {
-                    if j.gateway == gateway {
-                        j.step = SensorStep::Failed;
-                        j.message = Some(e);
-                    }
+                if let Some(j) = self.sensor_job.lock().unwrap().as_mut()
+                    && j.gateway == gateway
+                {
+                    j.step = SensorStep::Failed;
+                    j.message = Some(e);
                 }
                 let _ = self.broadcast_tx.send(());
                 break;
@@ -1053,12 +1051,11 @@ impl Firmware {
             if let Some(r) = &self.roaming {
                 r.update_gateway_flags(gateway, enabled_flags.enabled);
             }
-            if let Some(j) = self.sensor_job.lock().unwrap().as_mut() {
-                if j.gateway == gateway {
+            if let Some(j) = self.sensor_job.lock().unwrap().as_mut()
+                && j.gateway == gateway {
                     j.target = version.clone();
                     j.step = SensorStep::Running;
                 }
-            }
             let _ = self.broadcast_tx.send(());
 
             for p in ota.start() {
@@ -1072,15 +1069,14 @@ impl Firmware {
                 }
                 // Detect mid-wave gateway restart wiping RAM-staged offers & FLAG_OTA (#90):
                 // roaming restores flags without FLAG_OTA; break out so the worker re-enables FLAG_OTA & re-stages.
-                if let Some(enabled) = self.roaming.as_ref().and_then(|r| r.gateway_flags_enabled(gateway)) {
-                    if enabled & host::FLAG_OTA == 0 {
+                if let Some(enabled) = self.roaming.as_ref().and_then(|r| r.gateway_flags_enabled(gateway))
+                    && enabled & host::FLAG_OTA == 0 {
                         warn!(
                             "Gateway {} lost FLAG_OTA mid-wave (flags now {:08X}; restarted?); re-staging remaining sensors",
                             gateway, enabled
                         );
                         break;
                     }
-                }
                 // Detect mid-transfer stalls (#83): Updating with no block requests for transfer_stall_timeout
                 let now_inst = Instant::now();
                 let newly_stalled: Vec<String> = last_progress
@@ -1094,11 +1090,10 @@ impl Firmware {
                     for mac_s in &newly_stalled {
                         last_progress.remove(mac_s);
                         stalled_macs.insert(mac_s.clone());
-                        if pinned_macs.remove(mac_s) {
-                            if let Some(r) = &self.roaming {
+                        if pinned_macs.remove(mac_s)
+                            && let Some(r) = &self.roaming {
                                 r.unpin_for_ota(mac_s);
                             }
-                        }
                     }
                     self.mutate_queue(|q| {
                         for mac_s in &newly_stalled {
@@ -1257,15 +1252,14 @@ impl Firmware {
                                         r.note_ota_activity(&mac_s, gateway);
                                     }
                                     if let Some(item) = q.iter_mut().find(|i| i.mac == mac_s && i.active()) {
-                                        if item.state != SensorState::Updating {
-                                            if let Some((_, off)) = need_offset.filter(|(m, _)| m == mac) {
+                                        if item.state != SensorState::Updating
+                                            && let Some((_, off)) = need_offset.filter(|(m, _)| m == mac) {
                                                 if off > 0 && off < 0x8000_0000 {
                                                     item.resumed_offset = Some(off);
                                                 } else if off >= 0x8000_0000 && *done > 0 {
                                                     item.resumed_offset = Some(*done);
                                                 }
                                             }
-                                        }
                                         item.state = SensorState::Updating;
                                         item.done = item.done.max(*done);
                                         item.total = *total;
@@ -1350,11 +1344,10 @@ impl Firmware {
                                             }
                                         }
                                     }
-                                    if pinned_macs.remove(&mac_s) {
-                                        if let Some(r) = &self.roaming {
+                                    if pinned_macs.remove(&mac_s)
+                                        && let Some(r) = &self.roaming {
                                             r.unpin_for_ota(&mac_s);
                                         }
-                                    }
                                 }
                             }
                         }
@@ -1694,16 +1687,16 @@ impl Firmware {
         item.last_outcome = Some(outcome_label.into());
         item.last_detail_mv = detail_mv;
         item.updated_at = now;
-        if let Some(base) = cooldown_base_secs {
-            if item.retry_count < MAX_AUTO_RETRIES {
-                let shift = (item.retry_count as u32).min(4);
-                let wait = base.saturating_mul(1u64 << shift).min(MAX_COOLDOWN_SECS);
-                item.retry_count += 1;
-                item.state = SensorState::CoolingDown;
-                item.retry_after = Some(now + wait);
-                item.message = Some(format!("{} — retry {}/{} in {}s", msg, item.retry_count, MAX_AUTO_RETRIES, wait));
-                return None;
-            }
+        if let Some(base) = cooldown_base_secs
+            && item.retry_count < MAX_AUTO_RETRIES
+        {
+            let shift = (item.retry_count as u32).min(4);
+            let wait = base.saturating_mul(1u64 << shift).min(MAX_COOLDOWN_SECS);
+            item.retry_count += 1;
+            item.state = SensorState::CoolingDown;
+            item.retry_after = Some(now + wait);
+            item.message = Some(format!("{} — retry {}/{} in {}s", msg, item.retry_count, MAX_AUTO_RETRIES, wait));
+            return None;
         }
         item.state = terminal_state;
         item.retry_after = None;

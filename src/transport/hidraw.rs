@@ -26,7 +26,7 @@ impl HidrawTransport {
             Ok::<(_, _), std::io::Error>((f, f_clone))
         })
         .await
-        .map_err(|_| Error::new(ErrorKind::Other, "Join error during file open"))??;
+        .map_err(|_| Error::other("Join error during file open"))??;
 
         Ok(Self {
             read_file: Arc::new(std::sync::Mutex::new(read_file)),
@@ -90,7 +90,7 @@ impl AsyncTransport for HidrawTransport {
             }
         })
         .await
-        .map_err(|_| Error::new(ErrorKind::Other, "Join error during blocking read"))?;
+        .map_err(|_| Error::other("Join error during blocking read"))?;
 
         match res {
             Ok((n, temp_buf)) if n > 0 => {
@@ -131,8 +131,53 @@ impl AsyncTransport for HidrawTransport {
             file.flush()
         })
         .await
-        .map_err(|_| Error::new(ErrorKind::Other, "Join error during blocking write"))?
+        .map_err(|_| Error::other("Join error during blocking write"))?
     }
+}
+
+/// Scans Linux sysfs hidraw directory to automatically discover ALL assigned device node paths
+/// for Wyze Sense USB Bridges (Vendor ID: 1a86, Product ID: e024).
+///
+/// Returns a `Vec<String>` of device paths (e.g., `["/dev/hidraw0", "/dev/hidraw2"]`).
+pub fn discover_all_dongle_devices() -> std::result::Result<Vec<String>, Box<dyn std::error::Error + Send + Sync>> {
+    let sys_path = "/sys/class/hidraw";
+    let dir = std::fs::read_dir(sys_path).map_err(|e| {
+        Error::new(ErrorKind::NotFound, format!("Failed to open Linux /sys/class/hidraw directory: {}", e))
+    })?;
+
+    let mut devices = Vec::new();
+    for entry in dir {
+        if let Ok(entry) = entry {
+            let path = entry.path();
+            if let Ok(link) = std::fs::read_link(&path) {
+                let link_str = link.to_string_lossy().to_lowercase();
+                // Check for QinHeng Electronics Wyze Bridge signature (1a86:e024)
+                if (link_str.contains("1a86:e024") || (link_str.contains("1a86") && link_str.contains("e024")))
+                    && let Some(name) = path.file_name().and_then(|n| n.to_str())
+                {
+                    devices.push(format!("/dev/{}", name));
+                }
+            }
+        }
+    }
+
+    // Sort for deterministic ordering (hidraw0, hidraw1, ...)
+    devices.sort();
+    Ok(devices)
+}
+
+/// Scans Linux sysfs hidraw directory to automatically discover the assigned device node path
+/// for the Wyze Sense USB Bridge (Vendor ID: 1a86, Product ID: e024).
+///
+/// Returns the first discovered device. For multi-dongle support, use `discover_all_dongle_devices()`.
+pub fn discover_dongle_device() -> std::result::Result<String, Box<dyn std::error::Error + Send + Sync>> {
+    let devices = discover_all_dongle_devices()?;
+    devices.into_iter().next().ok_or_else(|| {
+        Box::new(Error::new(
+            ErrorKind::NotFound,
+            "Wyze Sense USB Dongle device node could not be discovered automatically. Please make sure it is plugged in.",
+        )) as Box<dyn std::error::Error + Send + Sync>
+    })
 }
 
 #[cfg(test)]
@@ -263,49 +308,4 @@ mod tests {
         assert_eq!(n, 5);
         assert_eq!(&output[..5], &[0x55, 0xAA, 0x43, 0x03, 0x27]);
     }
-}
-
-/// Scans Linux sysfs hidraw directory to automatically discover ALL assigned device node paths
-/// for Wyze Sense USB Bridges (Vendor ID: 1a86, Product ID: e024).
-///
-/// Returns a `Vec<String>` of device paths (e.g., `["/dev/hidraw0", "/dev/hidraw2"]`).
-pub fn discover_all_dongle_devices() -> std::result::Result<Vec<String>, Box<dyn std::error::Error + Send + Sync>> {
-    let sys_path = "/sys/class/hidraw";
-    let dir = std::fs::read_dir(sys_path).map_err(|e| {
-        Error::new(ErrorKind::NotFound, format!("Failed to open Linux /sys/class/hidraw directory: {}", e))
-    })?;
-
-    let mut devices = Vec::new();
-    for entry in dir {
-        if let Ok(entry) = entry {
-            let path = entry.path();
-            if let Ok(link) = std::fs::read_link(&path) {
-                let link_str = link.to_string_lossy().to_lowercase();
-                // Check for QinHeng Electronics Wyze Bridge signature (1a86:e024)
-                if link_str.contains("1a86:e024") || (link_str.contains("1a86") && link_str.contains("e024")) {
-                    if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                        devices.push(format!("/dev/{}", name));
-                    }
-                }
-            }
-        }
-    }
-
-    // Sort for deterministic ordering (hidraw0, hidraw1, ...)
-    devices.sort();
-    Ok(devices)
-}
-
-/// Scans Linux sysfs hidraw directory to automatically discover the assigned device node path
-/// for the Wyze Sense USB Bridge (Vendor ID: 1a86, Product ID: e024).
-///
-/// Returns the first discovered device. For multi-dongle support, use `discover_all_dongle_devices()`.
-pub fn discover_dongle_device() -> std::result::Result<String, Box<dyn std::error::Error + Send + Sync>> {
-    let devices = discover_all_dongle_devices()?;
-    devices.into_iter().next().ok_or_else(|| {
-        Box::new(Error::new(
-            ErrorKind::NotFound,
-            "Wyze Sense USB Dongle device node could not be discovered automatically. Please make sure it is plugged in.",
-        )) as Box<dyn std::error::Error + Send + Sync>
-    })
 }

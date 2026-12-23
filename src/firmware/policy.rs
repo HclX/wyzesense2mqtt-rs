@@ -244,10 +244,10 @@ fn rule_matches(rule: &CatalogRule, dev: &DeviceSnapshot) -> bool {
             return false;
         }
     }
-    if let Some(constraint) = &rule.from_version {
-        if !version_matches(constraint, dev.current_version_u32) {
-            return false;
-        }
+    if let Some(constraint) = &rule.from_version
+        && !version_matches(constraint, dev.current_version_u32)
+    {
+        return false;
     }
     true
 }
@@ -323,39 +323,39 @@ pub fn resolve_plan(
             if let Some(mv) = rule.min_battery_mv {
                 min_battery_mv = min_battery_mv.max(mv);
             }
-            if let Some(r) = &rule.reason {
-                if rule_reason.is_none() {
-                    rule_reason = Some(r.clone());
-                }
+            if let Some(r) = &rule.reason
+                && rule_reason.is_none()
+            {
+                rule_reason = Some(r.clone());
             }
         }
     }
 
     // Step 2: Resolve target through the 4-tier precedence chain
     let device_ovr = overrides.devices.get(&mac);
-    if let Some(ovr) = device_ovr {
-        if ovr.hold {
-            let reason = ovr.note.clone().or_else(|| Some("Held by local device override".into()));
-            return UpgradePlan {
-                mac: mac.clone(),
-                kind: dev.kind,
-                product: dev.product.clone(),
-                status: PlanStatus::Held,
-                current_version: dev.current_version.clone(),
-                target_version: None,
-                target_version_u32: None,
-                artifact_source: None,
-                rule_source: format!("Device override (hold) for {}", mac),
-                reason,
-                release_url: None,
-                summary: None,
-                legacy_button_hint: false,
-                link_security,
-                blockers: vec!["Updates are held for this device by a manual override".into()],
-                warnings: vec![],
-                plan_hash: compute_plan_hash(&mac, &dev.product, None, None),
-            };
-        }
+    if let Some(ovr) = device_ovr
+        && ovr.hold
+    {
+        let reason = ovr.note.clone().or_else(|| Some("Held by local device override".into()));
+        return UpgradePlan {
+            mac: mac.clone(),
+            kind: dev.kind,
+            product: dev.product.clone(),
+            status: PlanStatus::Held,
+            current_version: dev.current_version.clone(),
+            target_version: None,
+            target_version_u32: None,
+            artifact_source: None,
+            rule_source: format!("Device override (hold) for {}", mac),
+            reason,
+            release_url: None,
+            summary: None,
+            legacy_button_hint: false,
+            link_security,
+            blockers: vec!["Updates are held for this device by a manual override".into()],
+            warnings: vec![],
+            plan_hash: compute_plan_hash(&mac, &dev.product, None, None),
+        };
     }
 
     struct ChosenTarget {
@@ -523,19 +523,20 @@ pub fn resolve_plan(
     }
 
     // Tier 4: Automatic channel policy (latest release containing this product)
-    if chosen.is_none() && blocked_by.is_none() {
-        if let Some(rel) = pick_latest_release(catalog, repo, &dev.product, &effective_channel) {
-            chosen = Some(ChosenTarget {
-                version: rel.version.clone(),
-                version_u32: rel.effective_version_u32(),
-                board_id: None,
-                source: ArtifactSource::CatalogRelease { repo: repo.into(), version: rel.version.clone() },
-                rule_source: format!("Auto (latest {})", effective_channel),
-                release_url: (!rel.release_url.is_empty()).then(|| rel.release_url.clone()),
-                summary: (!rel.summary.is_empty()).then(|| rel.summary.clone()),
-                explicit_override: false,
-            });
-        }
+    if chosen.is_none()
+        && blocked_by.is_none()
+        && let Some(rel) = pick_latest_release(catalog, repo, &dev.product, &effective_channel)
+    {
+        chosen = Some(ChosenTarget {
+            version: rel.version.clone(),
+            version_u32: rel.effective_version_u32(),
+            board_id: None,
+            source: ArtifactSource::CatalogRelease { repo: repo.into(), version: rel.version.clone() },
+            rule_source: format!("Auto (latest {})", effective_channel),
+            release_url: (!rel.release_url.is_empty()).then(|| rel.release_url.clone()),
+            summary: (!rel.summary.is_empty()).then(|| rel.summary.clone()),
+            explicit_override: false,
+        });
     }
 
     if let Some((rule_source, why)) = blocked_by {
@@ -651,21 +652,20 @@ pub fn resolve_plan(
         if let Some(min_gw) = &min_gateway_version {
             let min_u32 = OwsVersion::parse(min_gw).map(|v| v.0);
             let gw_u32 = dev.gateway_version.as_deref().and_then(OwsVersion::parse).map(|v| v.0);
-            if let Some(need) = min_u32 {
-                if gw_u32.is_none_or(|cur| cur < need) {
-                    blockers.push(format!(
-                        "Requires gateway firmware {} or newer (current: {}) — update the gateway first",
-                        min_gw,
-                        dev.gateway_version.as_deref().unwrap_or("unknown")
-                    ));
-                }
+            if let Some(need) = min_u32
+                && gw_u32.is_none_or(|cur| cur < need)
+            {
+                blockers.push(format!(
+                    "Requires gateway firmware {} or newer (current: {}) — update the gateway first",
+                    min_gw,
+                    dev.gateway_version.as_deref().unwrap_or("unknown")
+                ));
             }
         }
-        if let (Some(dev_brd), Some(art_brd)) = (dev.board_id, target.board_id) {
-            if dev_brd != art_brd {
-                blockers
-                    .push(format!("Board ID mismatch: sensor is {:08X}, custom firmware is {:08X}", dev_brd, art_brd));
-            }
+        if let (Some(dev_brd), Some(art_brd)) = (dev.board_id, target.board_id)
+            && dev_brd != art_brd
+        {
+            blockers.push(format!("Board ID mismatch: sensor is {:08X}, custom firmware is {:08X}", dev_brd, art_brd));
         }
         if let Some(mv) = dev.battery_mv {
             if mv < min_battery_mv {
@@ -681,10 +681,10 @@ pub fn resolve_plan(
                 ));
             }
         }
-        if let Some(rssi) = dev.rssi {
-            if rssi < WARN_RSSI_DBM {
-                warnings.push(format!("Weak signal ({} dBm); OTA may take longer or retry blocks", rssi));
-            }
+        if let Some(rssi) = dev.rssi
+            && rssi < WARN_RSSI_DBM
+        {
+            warnings.push(format!("Weak signal ({} dBm); OTA may take longer or retry blocks", rssi));
         }
         if dev.probation {
             warnings

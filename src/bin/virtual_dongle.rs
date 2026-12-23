@@ -35,7 +35,7 @@ use wyzesense2mqtt_rs::protocol::telemetry::{DongleEvent, SensorType};
 // ---------------------------------------------------------------------------
 
 /// Top-level config file structure.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct VirtualDongleConfig {
     /// Dongle identity settings.
     #[serde(default)]
@@ -179,17 +179,6 @@ impl Default for GatewayConfig {
 impl Default for LoggingConfig {
     fn default() -> Self {
         Self { level: default_log_level() }
-    }
-}
-
-impl Default for VirtualDongleConfig {
-    fn default() -> Self {
-        Self {
-            dongle: DongleConfig::default(),
-            gateway: GatewayConfig::default(),
-            logging: LoggingConfig::default(),
-            sensors: Vec::new(),
-        }
     }
 }
 
@@ -606,10 +595,8 @@ async fn run_session(
                     Ok(0) | Err(_) => break,
                     Ok(_) => {
                         let trimmed = line.trim().to_string();
-                        if !trimmed.is_empty() {
-                            if line_tx.blocking_send(trimmed).is_err() {
-                                break;
-                            }
+                        if !trimmed.is_empty() && line_tx.blocking_send(trimmed).is_err() {
+                            break;
                         }
                     }
                 }
@@ -994,13 +981,13 @@ async fn handle_command(
 
         // --- Delete sensor ---
         commands::CMD_DELETE_SENSOR => {
-            if let Some(payload) = pkt.payload_bytes() {
-                if let Ok(sensor_mac) = String::from_utf8(payload.to_vec()) {
-                    let trimmed = sensor_mac.trim_end_matches('\0').to_string();
-                    info!("  Deleting sensor: {}", trimmed);
-                    let mut st = state.lock().await;
-                    st.remove_sensor(&trimmed);
-                }
+            if let Some(payload) = pkt.payload_bytes()
+                && let Ok(sensor_mac) = String::from_utf8(payload.to_vec())
+            {
+                let trimmed = sensor_mac.trim_end_matches('\0').to_string();
+                info!("  Deleting sensor: {}", trimmed);
+                let mut st = state.lock().await;
+                st.remove_sensor(&trimmed);
             }
             Some(Packet::new_async(0x26, vec![0x01]).to_bytes())
         }

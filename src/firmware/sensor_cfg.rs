@@ -39,10 +39,10 @@ pub fn save_pending_enrollments(path: &Path, map: &BTreeMap<String, PendingEnrol
         let _ = std::fs::create_dir_all(parent);
     }
     let tmp = path.with_extension("tmp");
-    if let Ok(yaml) = serde_yaml::to_string(map) {
-        if std::fs::write(&tmp, yaml).is_ok() {
-            let _ = std::fs::rename(&tmp, path);
-        }
+    if let Ok(yaml) = serde_yaml::to_string(map)
+        && std::fs::write(&tmp, yaml).is_ok()
+    {
+        let _ = std::fs::rename(&tmp, path);
     }
 }
 
@@ -72,10 +72,10 @@ pub fn save_pending_migrations(path: &Path, map: &BTreeMap<String, PendingMigrat
         let _ = std::fs::create_dir_all(parent);
     }
     let tmp = path.with_extension("tmp");
-    if let Ok(yaml) = serde_yaml::to_string(map) {
-        if std::fs::write(&tmp, yaml).is_ok() {
-            let _ = std::fs::rename(&tmp, path);
-        }
+    if let Ok(yaml) = serde_yaml::to_string(map)
+        && std::fs::write(&tmp, yaml).is_ok()
+    {
+        let _ = std::fs::rename(&tmp, path);
     }
 }
 
@@ -185,10 +185,10 @@ pub fn save_config_shadows(path: &Path, map: &HashMap<String, SensorConfigShadow
         let _ = std::fs::create_dir_all(parent);
     }
     let tmp = path.with_extension("tmp");
-    if let Ok(yaml) = serde_yaml::to_string(map) {
-        if std::fs::write(&tmp, yaml).is_ok() {
-            let _ = std::fs::rename(&tmp, path);
-        }
+    if let Ok(yaml) = serde_yaml::to_string(map)
+        && std::fs::write(&tmp, yaml).is_ok()
+    {
+        let _ = std::fs::rename(&tmp, path);
     }
 }
 
@@ -538,19 +538,16 @@ impl Firmware {
                             r
                         };
                         if let Some(m) = removed {
-                            if m.registered_on_target {
-                                if let Some(roaming) = self.roaming.clone() {
-                                    let target_gw = m.target_gateway.clone();
-                                    let mac = m.mac.clone();
-                                    tokio::spawn(async move {
-                                        if let Err(e) = roaming.remove_sensor_from_gateway(&target_gw, &mac).await {
-                                            warn!(
-                                                "Roaming migration cleanup failed for {} on {}: {}",
-                                                mac, target_gw, e
-                                            );
-                                        }
-                                    });
-                                }
+                            if m.registered_on_target
+                                && let Some(roaming) = self.roaming.clone()
+                            {
+                                let target_gw = m.target_gateway.clone();
+                                let mac = m.mac.clone();
+                                tokio::spawn(async move {
+                                    if let Err(e) = roaming.remove_sensor_from_gateway(&target_gw, &mac).await {
+                                        warn!("Roaming migration cleanup failed for {} on {}: {}", mac, target_gw, e);
+                                    }
+                                });
                             }
                             changed = true;
                         }
@@ -746,10 +743,10 @@ impl Firmware {
         // Count currently-staged enrollments per gateway (excluding ones due for refresh).
         let mut in_flight_per_gw: HashMap<String, usize> = HashMap::new();
         for e in &entries {
-            if let Some(gw) = &e.staged_gateway {
-                if now.saturating_sub(e.last_staged_at) < ENROLL_RESTAGE_INTERVAL_SECS {
-                    *in_flight_per_gw.entry(gw.clone()).or_insert(0) += 1;
-                }
+            if let Some(gw) = &e.staged_gateway
+                && now.saturating_sub(e.last_staged_at) < ENROLL_RESTAGE_INTERVAL_SECS
+            {
+                *in_flight_per_gw.entry(gw.clone()).or_insert(0) += 1;
             }
         }
 
@@ -846,10 +843,10 @@ impl Firmware {
             .primary_network_identity()
             .ok_or_else(|| "No primary Roaming network established yet".to_string())?;
 
-        if let Some(gw) = gateway {
-            if roaming.is_on_primary_network(gw) {
-                return Err(format!("Gateway {} is already on the primary Roaming network", gw));
-            }
+        if let Some(gw) = gateway
+            && roaming.is_on_primary_network(gw)
+        {
+            return Err(format!("Gateway {} is already on the primary Roaming network", gw));
         }
 
         // Collect eligible (mac, source_gateway, sensor_type) candidates.
@@ -960,12 +957,12 @@ impl Firmware {
             let mut pruned = false;
             migs.retain(|mac, m| match mgr.get_sensors().get(mac) {
                 Some(s) => {
-                    if let Some(cur_gw) = &s.dongle_mac {
-                        if roaming.is_on_primary_network(cur_gw) {
-                            completed.push((mac.clone(), m.source_gateway.clone()));
-                            pruned = true;
-                            return false;
-                        }
+                    if let Some(cur_gw) = &s.dongle_mac
+                        && roaming.is_on_primary_network(cur_gw)
+                    {
+                        completed.push((mac.clone(), m.source_gateway.clone()));
+                        pruned = true;
+                        return false;
                     }
                     true
                 }

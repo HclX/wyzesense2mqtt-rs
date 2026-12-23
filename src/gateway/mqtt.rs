@@ -47,15 +47,16 @@ pub fn parse_control_command(topic_root: &str, topic: &str, payload: &str) -> Op
                 info!("Received chime command for MAC: {}", mac);
                 return Some(GatewayCommand::Chime { sensor_mac: mac.to_string() });
             }
-        } else if let Some((mac, op)) = rest.split_once("/cmd/") {
-            if crate::protocol::sensor::is_valid_mac(mac) && matches!(op, "ping" | "identify" | "reboot" | "req_info") {
-                info!("Received OWS sensor cmd '{}' for MAC: {}", op, mac);
-                return Some(GatewayCommand::SensorCmd {
-                    sensor_mac: mac.to_string(),
-                    op: op.to_string(),
-                    payload: payload.to_string(),
-                });
-            }
+        } else if let Some((mac, op)) = rest.split_once("/cmd/")
+            && crate::protocol::sensor::is_valid_mac(mac)
+            && matches!(op, "ping" | "identify" | "reboot" | "req_info")
+        {
+            info!("Received OWS sensor cmd '{}' for MAC: {}", op, mac);
+            return Some(GatewayCommand::SensorCmd {
+                sensor_mac: mac.to_string(),
+                op: op.to_string(),
+                payload: payload.to_string(),
+            });
         }
         None
     } else {
@@ -110,11 +111,11 @@ pub async fn handle_gateway_command(
                 map.get(&dongle_mac).cloned()
             };
             if let Some(mut engine) = engine {
-                if let (true, Some(r)) = (enable, roaming) {
-                    if let Err(e) = r.prepare_pairing(&dongle_mac).await {
-                        error!("Not pairing on dongle {}: {}", dongle_mac, e);
-                        return;
-                    }
+                if let (true, Some(r)) = (enable, roaming)
+                    && let Err(e) = r.prepare_pairing(&dongle_mac).await
+                {
+                    error!("Not pairing on dongle {}: {}", dongle_mac, e);
+                    return;
                 }
                 if engine.set_scan(enable).await.is_ok() {
                     let _ = broadcast_tx.send(());
@@ -263,10 +264,10 @@ impl Outbox {
                 update.stale_topics.splice(0..0, old.stale_topics);
                 update.cmd_result = update.cmd_result.take().or(old.cmd_result);
             }
-            if updates.len() >= OUTBOX_LEN {
-                if let Some(old) = updates.pop_front() {
-                    warn!("The MQTT broker does not keep up; dropped an update of {}", old.mac);
-                }
+            if updates.len() >= OUTBOX_LEN
+                && let Some(old) = updates.pop_front()
+            {
+                warn!("The MQTT broker does not keep up; dropped an update of {}", old.mac);
             }
         }
         updates.push_back(update);
@@ -620,16 +621,13 @@ impl MqttGateway {
                         let _ = broadcast_tx.send(());
                         if let Some(sensor) = manager.get_sensors().get(&event.mac) {
                             is_online = sensor.is_online;
-                            if let Some((old_type, had_ows, old_topics)) = prev {
-                                if old_type != sensor.sensor_type || (!had_ows && sensor.ows_info.is_some()) {
-                                    needs_discovery = true;
-                                    let new_topics: HashSet<String> = sensor
-                                        .get_discovery_payloads(&topic_root)
-                                        .into_iter()
-                                        .map(|(t, _)| t)
-                                        .collect();
-                                    stale_topics = old_topics.into_iter().filter(|t| !new_topics.contains(t)).collect();
-                                }
+                            if let Some((old_type, had_ows, old_topics)) = prev
+                                && (old_type != sensor.sensor_type || (!had_ows && sensor.ows_info.is_some()))
+                            {
+                                needs_discovery = true;
+                                let new_topics: HashSet<String> =
+                                    sensor.get_discovery_payloads(&topic_root).into_iter().map(|(t, _)| t).collect();
+                                stale_topics = old_topics.into_iter().filter(|t| !new_topics.contains(t)).collect();
                             }
                         }
                     }
@@ -762,22 +760,22 @@ async fn publish_discovery(
             // not yet from a real telemetry packet) yields no payloads here. Don't
             // mark it published in that case, or it will never get a discovery
             // config once its type does become known.
-            if let Some(payloads) = discovery_payloads {
-                if !payloads.is_empty() {
-                    info!("Publishing Home Assistant Discovery for MAC: {}", mac);
-                    for (topic, payload) in payloads {
-                        let payload_str = serde_json::to_string(&payload).unwrap();
-                        debug!("Publishing discovery config to {}: {}", topic, payload_str);
-                        if let Err(e) = client.publish(&topic, QoS::AtLeastOnce, true, payload_str).await {
-                            error!("Failed to publish discovery to {}: {}", topic, e);
-                        }
+            if let Some(payloads) = discovery_payloads
+                && !payloads.is_empty()
+            {
+                info!("Publishing Home Assistant Discovery for MAC: {}", mac);
+                for (topic, payload) in payloads {
+                    let payload_str = serde_json::to_string(&payload).unwrap();
+                    debug!("Publishing discovery config to {}: {}", topic, payload_str);
+                    if let Err(e) = client.publish(&topic, QoS::AtLeastOnce, true, payload_str).await {
+                        error!("Failed to publish discovery to {}: {}", topic, e);
                     }
-                    published.insert(mac.to_string());
-
-                    // Sleep briefly to give Home Assistant time to process the discovery
-                    // payload and instantiate the entity before we blast the initial state.
-                    tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
                 }
+                published.insert(mac.to_string());
+
+                // Sleep briefly to give Home Assistant time to process the discovery
+                // payload and instantiate the entity before we blast the initial state.
+                tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
             }
         }
     }

@@ -82,10 +82,10 @@ impl Firmware {
     /// The relay behind a bridge connection from `addr`, if it is one of ours.
     pub(super) async fn relay_info(&self, addr: Option<&str>) -> Option<RelayInfo> {
         let addr = addr?;
-        if let Some((at, info)) = self.relay_cache.lock().unwrap().get(addr) {
-            if at.elapsed() < STATUS_TTL {
-                return info.clone();
-            }
+        if let Some((at, info)) = self.relay_cache.lock().unwrap().get(addr)
+            && at.elapsed() < STATUS_TTL
+        {
+            return info.clone();
         }
         let info = self.fetch_relay_info(addr).await;
         self.relay_cache.lock().unwrap().insert(addr.to_string(), (Instant::now(), info.clone()));
@@ -139,10 +139,10 @@ impl Firmware {
             .ok_or("the gateway's address doesn't answer as an OpenWyzeSense relay")?;
         let product = info.product.clone().ok_or_else(|| format!("no relay firmware for a {}", info.chip))?;
         let plan = self.plan_for_relay(&mac).await?;
-        if let Some(want) = expected_plan_hash {
-            if plan.plan_hash != want {
-                return Err("the relay firmware plan changed since preview; review and confirm again".into());
-            }
+        if let Some(want) = expected_plan_hash
+            && plan.plan_hash != want
+        {
+            return Err("the relay firmware plan changed since preview; review and confirm again".into());
         }
         let source = plan.artifact_source.clone().ok_or_else(|| plan.blockers.join("; "))?;
         let secret = password.filter(|p| !p.is_empty()).or_else(|| self.bridge_token.clone());

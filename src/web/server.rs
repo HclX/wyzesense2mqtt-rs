@@ -941,14 +941,14 @@ async fn toggle_scan(State(state): State<Arc<WebState>>, Json(payload): Json<Sca
             }
         }
     };
-    if let (true, Some(r)) = (payload.enable, &state.roaming) {
-        if let Err(e) = r.prepare_pairing(&dongle_mac).await {
-            return (
-                StatusCode::CONFLICT,
-                Json(json!({ "error": format!("Cannot pair on dongle {}: {}", dongle_mac, e) })),
-            )
-                .into_response();
-        }
+    if let (true, Some(r)) = (payload.enable, &state.roaming)
+        && let Err(e) = r.prepare_pairing(&dongle_mac).await
+    {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({ "error": format!("Cannot pair on dongle {}: {}", dongle_mac, e) })),
+        )
+            .into_response();
     }
     match engine.set_scan(payload.enable).await {
         Ok(_) => {
@@ -1219,10 +1219,10 @@ async fn firmware_plan(State(state): State<Arc<WebState>>, Json(req): Json<Firmw
         }
         "sensors" => {
             let mut macs = req.macs;
-            if let Some(m) = req.mac {
-                if !macs.contains(&m) {
-                    macs.push(m);
-                }
+            if let Some(m) = req.mac
+                && !macs.contains(&m)
+            {
+                macs.push(m);
             }
             if macs.is_empty() {
                 return (StatusCode::BAD_REQUEST, Json(json!({ "error": "choose at least one sensor" })));
@@ -1771,16 +1771,14 @@ async fn fix_sensors(State(state): State<Arc<WebState>>, body: axum::body::Bytes
                 for mac in sensors {
                     let is_invalid =
                         mac.chars().any(|c| !c.is_alphanumeric()) || invalid_ghosts.contains(&mac.as_str());
-                    if is_invalid {
-                        if engine.delete_sensor(&mac).await.is_ok() {
-                            purged.push(mac.clone());
-                            {
-                                let mut manager = state.sensor_manager.lock().unwrap();
-                                let _ = manager.delete_and_persist_sensor(&mac);
-                            }
-                            if let Some(r) = &state.roaming {
-                                r.remove_sensor(&mac);
-                            }
+                    if is_invalid && engine.delete_sensor(&mac).await.is_ok() {
+                        purged.push(mac.clone());
+                        {
+                            let mut manager = state.sensor_manager.lock().unwrap();
+                            let _ = manager.delete_and_persist_sensor(&mac);
+                        }
+                        if let Some(r) = &state.roaming {
+                            r.remove_sensor(&mac);
                         }
                     }
                 }
@@ -4843,10 +4841,10 @@ mod tests {
 
         // Drop the first Inquiry, then behave.
         loop {
-            if let Some(Ok(WsMessage::Binary(data))) = client.next().await {
-                if Packet::parse(&data).is_ok_and(|(p, _)| p.cmd() == commands::CMD_INQUIRY) {
-                    break;
-                }
+            if let Some(Ok(WsMessage::Binary(data))) = client.next().await
+                && Packet::parse(&data).is_ok_and(|(p, _)| p.cmd() == commands::CMD_INQUIRY)
+            {
+                break;
             }
         }
         let status =

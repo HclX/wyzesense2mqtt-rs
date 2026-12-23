@@ -310,10 +310,10 @@ impl LocalDongles {
         } else {
             sensors.iter().filter(|s| !manager.get_sensors().contains_key(*s)).cloned().collect()
         };
-        if !to_load.is_empty() {
-            if let Err(e) = manager.load_sensors(&to_load) {
-                error!("Failed to load/bootstrap sensors for dongle {}: {}", mac, e);
-            }
+        if !to_load.is_empty()
+            && let Err(e) = manager.load_sensors(&to_load)
+        {
+            error!("Failed to load/bootstrap sensors for dongle {}: {}", mac, e);
         }
         manager.assign_dongle(mac, sensors);
         info!("Sensors memory cache for dongle {} successfully warmed up ({} sensors)", mac, sensors.len());

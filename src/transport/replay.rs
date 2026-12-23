@@ -31,6 +31,12 @@ pub struct ReplayTransport {
 /// back to the registered responses.
 pub type Handler = Box<dyn FnMut(&Packet) -> Option<Vec<u8>> + Send>;
 
+impl Default for ReplayTransport {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl ReplayTransport {
     pub fn new() -> Self {
         Self {
@@ -153,12 +159,11 @@ impl AsyncTransport for ReplayTransport {
                 return Ok(());
             }
             let mut resp_to_enqueue = self.handler.lock().unwrap().as_mut().and_then(|h| h(&pkt));
-            if resp_to_enqueue.is_none() {
-                if let Ok(mut resps) = self.responses.lock() {
-                    if let Some(queue) = resps.get_mut(&cmd) {
-                        resp_to_enqueue = queue.pop_front();
-                    }
-                }
+            if resp_to_enqueue.is_none()
+                && let Ok(mut resps) = self.responses.lock()
+                && let Some(queue) = resps.get_mut(&cmd)
+            {
+                resp_to_enqueue = queue.pop_front();
             }
             if resp_to_enqueue.is_none() {
                 resp_to_enqueue = self.persistent.lock().unwrap().get(&cmd).cloned();

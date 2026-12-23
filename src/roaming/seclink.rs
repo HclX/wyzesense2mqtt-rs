@@ -136,10 +136,10 @@ impl SecurityManager {
                         SecurityState::Active { key, fingerprint: fp, source }
                     }
                 } else {
-                    if let Some(dir) = &state_dir {
-                        if let Err(e) = write_secret_file(&dir.join("network_key.fp"), &format!("{}\n", fp)) {
-                            warn!("Failed to persist network_key.fp: {}", e);
-                        }
+                    if let Some(dir) = &state_dir
+                        && let Err(e) = write_secret_file(&dir.join("network_key.fp"), &format!("{}\n", fp))
+                    {
+                        warn!("Failed to persist network_key.fp: {}", e);
                     }
                     SecurityState::Active { key, fingerprint: fp, source }
                 }
@@ -179,15 +179,14 @@ impl SecurityManager {
     /// Save a new key to `state/network_key` (0600) and `state/network_key.fp`, activating it immediately.
     pub fn set_state_key(&mut self, key: [u8; 16], overwrite_fp: bool) -> Result<String, String> {
         let fp = key_fingerprint(&key);
-        if !overwrite_fp {
-            if let SecurityState::FingerprintMismatch { expected_fp, .. } = &self.state {
-                if expected_fp != &fp {
-                    return Err(format!(
-                        "new key fingerprint {} does not match previous fingerprint {}; pass confirm_overwrite: true to replace it",
-                        fp, expected_fp
-                    ));
-                }
-            }
+        if !overwrite_fp
+            && let SecurityState::FingerprintMismatch { expected_fp, .. } = &self.state
+            && expected_fp != &fp
+        {
+            return Err(format!(
+                "new key fingerprint {} does not match previous fingerprint {}; pass confirm_overwrite: true to replace it",
+                fp, expected_fp
+            ));
         }
         if let Some(dir) = &self.state_dir {
             write_secret_file(&dir.join("network_key"), &format!("{}\n", format_hex_key(&key)))?;
@@ -376,7 +375,7 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
     }
     msg.extend_from_slice(&bit_len.to_be_bytes());
 
-    for chunk in msg.chunks_exact(64) {
+    for chunk in msg.as_chunks::<64>().0 {
         let mut w = [0u32; 64];
         for i in 0..16 {
             w[i] = u32::from_be_bytes([chunk[4 * i], chunk[4 * i + 1], chunk[4 * i + 2], chunk[4 * i + 3]]);

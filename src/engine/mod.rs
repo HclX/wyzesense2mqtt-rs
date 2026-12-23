@@ -445,10 +445,9 @@ impl Engine {
                 pkt.payload_bytes().and_then(|b| b.first()),
                 Some(&(ows::SUB_OTA_OFFER | ows::SUB_OTA_NEED | ows::SUB_OTA_DONE))
             )
+            && let Some(tx) = ota_listener.lock().unwrap().as_ref()
         {
-            if let Some(tx) = ota_listener.lock().unwrap().as_ref() {
-                let _ = tx.send(pkt.clone());
-            }
+            let _ = tx.send(pkt.clone());
         }
 
         // 2. Auto-acknowledge ALL async packets (type is Async) except ASYNC_ACK itself.
@@ -653,12 +652,12 @@ impl Engine {
             }
             commands::CMD_SENSOR_LIST_ITEM => {
                 // Paired sensor item streamed asynchronously
-                if let PacketPayload::Bytes(bytes) = pkt.payload {
-                    if let Ok(mac) = String::from_utf8(bytes) {
-                        let list_tx_guard = sensor_list_tx.lock().unwrap();
-                        if let Some(tx) = &*list_tx_guard {
-                            let _ = tx.try_send(mac);
-                        }
+                if let PacketPayload::Bytes(bytes) = pkt.payload
+                    && let Ok(mac) = String::from_utf8(bytes)
+                {
+                    let list_tx_guard = sensor_list_tx.lock().unwrap();
+                    if let Some(tx) = &*list_tx_guard {
+                        let _ = tx.try_send(mac);
                     }
                 }
             }
@@ -742,7 +741,7 @@ impl Engine {
             }
         };
         if let PacketPayload::Bytes(bytes) = resp.payload {
-            if bytes.get(0) != Some(&0x01) {
+            if bytes.first() != Some(&0x01) {
                 return Err(Error::new(ErrorKind::InvalidData, "Inquiry verification failed"));
             }
         } else {
@@ -1098,10 +1097,7 @@ impl Engine {
         let p = self.ows_command(ows::build_set_network(id), OWS_TIMEOUT).await?;
         let applied = ows::parse_network(&p).map_err(|e| Error::new(ErrorKind::InvalidData, e))?;
         if applied != id {
-            return Err(Error::new(
-                ErrorKind::Other,
-                format!("gateway applied {} instead of requested {}", applied, id),
-            ));
+            return Err(Error::other(format!("gateway applied {} instead of requested {}", applied, id)));
         }
         Ok(applied)
     }
@@ -1111,10 +1107,7 @@ impl Engine {
         let p = self.ows_command(ows::build_nv_clear(), OWS_TIMEOUT).await?;
         match ows::parse_nv_clear(&p).map_err(|e| Error::new(ErrorKind::InvalidData, e))? {
             ows::STATUS_OK => Ok(()),
-            status => Err(Error::new(
-                ErrorKind::Other,
-                format!("gateway refused to clear sensor table (status {:02X})", status),
-            )),
+            status => Err(Error::other(format!("gateway refused to clear sensor table (status {:02X})", status))),
         }
     }
 
@@ -1157,10 +1150,9 @@ impl Engine {
         let p = self.ows_command(payload, OWS_TIMEOUT).await?;
         match ows::parse_add_sensor(&p).map_err(|e| Error::new(ErrorKind::InvalidData, e))? {
             ows::STATUS_OK => Ok(()),
-            status => Err(Error::new(
-                ErrorKind::Other,
-                format!("gateway refused to add {} at {:04X} (status {:02X})", mac, short, status),
-            )),
+            status => {
+                Err(Error::other(format!("gateway refused to add {} at {:04X} (status {:02X})", mac, short, status)))
+            }
         }
     }
 
@@ -1169,13 +1161,10 @@ impl Engine {
         let p = self.ows_command(ows::build_addr_range(first, last), OWS_TIMEOUT).await?;
         match ows::parse_addr_range(&p).map_err(|e| Error::new(ErrorKind::InvalidData, e))? {
             (ows::STATUS_OK, f, l) if (f, l) == (first, last) => Ok(()),
-            (status, f, l) => Err(Error::new(
-                ErrorKind::Other,
-                format!(
-                    "gateway refused address range {:04X}-{:04X} (status {:02X}, has {:04X}-{:04X})",
-                    first, last, status, f, l
-                ),
-            )),
+            (status, f, l) => Err(Error::other(format!(
+                "gateway refused address range {:04X}-{:04X} (status {:02X}, has {:04X}-{:04X})",
+                first, last, status, f, l
+            ))),
         }
     }
 

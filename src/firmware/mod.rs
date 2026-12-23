@@ -510,14 +510,13 @@ impl Firmware {
         let plans = self.all_plans().await;
         let mut to_cache: Vec<(ArtifactSource, String)> = Vec::new();
         for plan in plans.dongles.values().chain(plans.relays.values()).chain(plans.sensors.values()) {
-            if plan.status == PlanStatus::UpdateAvailable {
-                if let Some(src) = &plan.artifact_source {
-                    if matches!(src, ArtifactSource::CatalogRelease { .. }) {
-                        let pair = (src.clone(), plan.product.clone());
-                        if !to_cache.contains(&pair) {
-                            to_cache.push(pair);
-                        }
-                    }
+            if plan.status == PlanStatus::UpdateAvailable
+                && let Some(src) = &plan.artifact_source
+                && matches!(src, ArtifactSource::CatalogRelease { .. })
+            {
+                let pair = (src.clone(), plan.product.clone());
+                if !to_cache.contains(&pair) {
+                    to_cache.push(pair);
                 }
             }
         }
@@ -1191,10 +1190,10 @@ impl Firmware {
             engine.transport_label == "bridge"
         };
         let plan = self.plan_for_dongle(&mac).await?;
-        if let Some(want) = expected_plan_hash {
-            if plan.plan_hash != want {
-                return Err("the firmware plan changed since preview; review and confirm again".into());
-            }
+        if let Some(want) = expected_plan_hash
+            && plan.plan_hash != want
+        {
+            return Err("the firmware plan changed since preview; review and confirm again".into());
         }
         if !plan.blockers.is_empty() && plan.artifact_source.is_none() {
             return Err(plan.blockers.join("; "));
@@ -1398,10 +1397,10 @@ impl Firmware {
                 GatewayBatchKind::Dongle => self.plan_for_dongle(&mac).await?,
                 GatewayBatchKind::Relay => self.plan_for_relay(&mac).await?,
             };
-            if let Some(ref want) = expected_hash {
-                if plan.plan_hash != *want {
-                    return Err(format!("plan changed for {} before confirmation; refresh and review again", mac));
-                }
+            if let Some(ref want) = expected_hash
+                && plan.plan_hash != *want
+            {
+                return Err(format!("plan changed for {} before confirmation; refresh and review again", mac));
             }
             if !plan.blockers.is_empty() {
                 return Err(format!("{}: {}", mac, plan.blockers.join("; ")));
@@ -1425,7 +1424,7 @@ impl Firmware {
         let me = Arc::clone(self);
         tokio::spawn(async move {
             for idx in 0..items.len() {
-                let cancelled = me.gateway_batch().map_or(true, |b| b.cancel_requested);
+                let cancelled = me.gateway_batch().is_none_or(|b| b.cancel_requested);
                 if cancelled {
                     me.update_batch(|b| {
                         for it in &mut b.items[idx..] {

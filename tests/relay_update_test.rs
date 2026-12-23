@@ -138,10 +138,10 @@ async fn ctx(tag: &str, password: Option<&str>, token: Option<&str>, next_build:
 
 async fn wait_end(f: &Firmware) -> Job {
     for _ in 0..400 {
-        if let Some(j) = f.job() {
-            if matches!(j.step, Step::Done | Step::Failed) {
-                return j;
-            }
+        if let Some(j) = f.job()
+            && matches!(j.step, Step::Done | Step::Failed)
+        {
+            return j;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }

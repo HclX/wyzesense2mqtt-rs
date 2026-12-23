@@ -252,7 +252,7 @@ mod tests {
     fn coin_cell_interpolation() {
         // raw 91 is between (93,80) and (90,50) → should be ~60
         let cap = raw_to_capacity(91, BatteryChemistry::Lithium3VCoinCell);
-        assert!(cap >= 55 && cap <= 65, "raw=91 → expected ~60, got {}", cap);
+        assert!((55..=65).contains(&cap), "raw=91 → expected ~60, got {}", cap);
     }
 
     // --- Single AAA curve ---

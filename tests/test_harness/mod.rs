@@ -157,7 +157,7 @@ impl TestHarness {
 
     /// GET /api/dongles — returns the full JSON response body.
     pub async fn get_dongles(&self) -> Value {
-        let resp = self.client.get(&format!("{}/api/dongles", self.base_url)).send().await.unwrap();
+        let resp = self.client.get(format!("{}/api/dongles", self.base_url)).send().await.unwrap();
         assert_eq!(resp.status(), 200, "GET /api/dongles failed");
         resp.json().await.unwrap()
     }
@@ -165,7 +165,7 @@ impl TestHarness {
     /// POST /api/scan — enable or disable scan on a dongle.
     pub async fn set_scan(&self, dongle_mac: &str, enable: bool) -> reqwest::Response {
         self.client
-            .post(&format!("{}/api/scan", self.base_url))
+            .post(format!("{}/api/scan", self.base_url))
             .json(&serde_json::json!({ "enable": enable, "dongle_mac": dongle_mac }))
             .send()
             .await
@@ -175,7 +175,7 @@ impl TestHarness {
     /// POST /api/verify — verify a scanned sensor.
     pub async fn verify_sensor(&self, dongle_mac: &str, sensor_mac: &str, sensor_type: &str) -> reqwest::Response {
         self.client
-            .post(&format!("{}/api/verify", self.base_url))
+            .post(format!("{}/api/verify", self.base_url))
             .json(&serde_json::json!({
                 "dongle_mac": dongle_mac,
                 "mac": sensor_mac,
@@ -188,13 +188,13 @@ impl TestHarness {
 
     /// DELETE /api/sensors/:mac — unpair a sensor.
     pub async fn delete_sensor(&self, sensor_mac: &str) -> reqwest::Response {
-        self.client.delete(&format!("{}/api/sensors/{}", self.base_url, sensor_mac)).send().await.unwrap()
+        self.client.delete(format!("{}/api/sensors/{}", self.base_url, sensor_mac)).send().await.unwrap()
     }
 
     /// POST /api/raw — send a raw packet.
     pub async fn send_raw(&self, dongle_mac: &str, bytes: Vec<u8>) -> reqwest::Response {
         self.client
-            .post(&format!("{}/api/raw", self.base_url))
+            .post(format!("{}/api/raw", self.base_url))
             .json(&serde_json::json!({ "bytes": bytes, "dongle_mac": dongle_mac }))
             .send()
             .await
@@ -204,13 +204,13 @@ impl TestHarness {
     /// POST /api/fix — trigger ghost sensor cleanup.
     #[allow(dead_code)]
     pub async fn fix_sensors(&self) -> reqwest::Response {
-        self.client.post(&format!("{}/api/fix", self.base_url)).send().await.unwrap()
+        self.client.post(format!("{}/api/fix", self.base_url)).send().await.unwrap()
     }
 
     /// POST /api/chime/:mac — trigger chime.
     #[allow(dead_code)]
     pub async fn trigger_chime(&self, sensor_mac: &str) -> reqwest::Response {
-        self.client.post(&format!("{}/api/chime/{}", self.base_url, sensor_mac)).send().await.unwrap()
+        self.client.post(format!("{}/api/chime/{}", self.base_url, sensor_mac)).send().await.unwrap()
     }
 
     // -----------------------------------------------------------------------

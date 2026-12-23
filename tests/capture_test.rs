@@ -491,7 +491,7 @@ fn test_all_captures_in_directory_parseable() {
     for entry in dir_entries {
         let entry = entry.unwrap();
         let path = entry.path();
-        if path.is_file() && path.extension().map_or(false, |ext| ext == "jsonl") {
+        if path.is_file() && path.extension().is_some_and(|ext| ext == "jsonl") {
             let filename = path.file_name().unwrap().to_string_lossy().into_owned();
             println!("Testing capture file: {}", filename);
 
@@ -544,40 +544,39 @@ fn test_all_captures_in_directory_parseable() {
                                 let mut event_opt = None;
                                 match pkt.cmd() {
                                     commands::CMD_ALARM1 => {
-                                        if let PacketPayload::Bytes(payload) = pkt.payload {
-                                            if let Ok(evt) = DongleEvent::parse_alarm1(&payload) {
-                                                event_opt = Some(evt);
-                                            }
+                                        if let PacketPayload::Bytes(payload) = pkt.payload
+                                            && let Ok(evt) = DongleEvent::parse_alarm1(&payload)
+                                        {
+                                            event_opt = Some(evt);
                                         }
                                     }
                                     commands::CMD_ALARM2 => {
-                                        if let PacketPayload::Bytes(payload) = pkt.payload {
-                                            if let Ok(evt) = DongleEvent::parse_alarm2(&payload) {
-                                                event_opt = Some(evt);
-                                            }
+                                        if let PacketPayload::Bytes(payload) = pkt.payload
+                                            && let Ok(evt) = DongleEvent::parse_alarm2(&payload)
+                                        {
+                                            event_opt = Some(evt);
                                         }
                                     }
                                     commands::CMD_SENSOR_SCAN => {
-                                        if let PacketPayload::Bytes(payload) = pkt.payload {
-                                            if let Ok(evt) = DongleEvent::parse_scan(&payload) {
-                                                event_opt = Some(evt);
-                                            }
+                                        if let PacketPayload::Bytes(payload) = pkt.payload
+                                            && let Ok(evt) = DongleEvent::parse_scan(&payload)
+                                        {
+                                            event_opt = Some(evt);
                                         }
                                     }
                                     _ => {}
                                 }
 
-                                if let Some(evt) = event_opt {
-                                    if manager.dispatch_event(&evt) {
-                                        if let Some(sensor) = manager.get_sensors().get(&evt.mac) {
-                                            let payload = sensor.get_state_payload();
-                                            println!(
-                                                "  Sensor MAC: {} | State: {}",
-                                                evt.mac,
-                                                serde_json::to_string(&payload).unwrap()
-                                            );
-                                        }
-                                    }
+                                if let Some(evt) = event_opt
+                                    && manager.dispatch_event(&evt)
+                                    && let Some(sensor) = manager.get_sensors().get(&evt.mac)
+                                {
+                                    let payload = sensor.get_state_payload();
+                                    println!(
+                                        "  Sensor MAC: {} | State: {}",
+                                        evt.mac,
+                                        serde_json::to_string(&payload).unwrap()
+                                    );
                                 }
                             }
                         }
@@ -590,15 +589,15 @@ fn test_all_captures_in_directory_parseable() {
                     }
                 }
 
-                if parsed_in_rec == 0 {
-                    if let Some(e) = first_err {
-                        // Records that start with stale HID buffer data (no valid magic) are fragments
-                        let magic = if bytes.len() >= 2 { (bytes[0] as u16) << 8 | bytes[1] as u16 } else { 0 };
-                        if magic == 0x55AA || magic == 0xAA55 {
-                            failures.push((idx, rec.dir.clone(), e));
-                        } else {
-                            total_fragments += 1;
-                        }
+                if parsed_in_rec == 0
+                    && let Some(e) = first_err
+                {
+                    // Records that start with stale HID buffer data (no valid magic) are fragments
+                    let magic = if bytes.len() >= 2 { (bytes[0] as u16) << 8 | bytes[1] as u16 } else { 0 };
+                    if magic == 0x55AA || magic == 0xAA55 {
+                        failures.push((idx, rec.dir.clone(), e));
+                    } else {
+                        total_fragments += 1;
                     }
                 }
 

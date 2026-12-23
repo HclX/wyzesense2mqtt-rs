@@ -22,7 +22,7 @@ async fn test_single_dongle_sensor_lifecycle() {
 
     // Verify initial state: 1 dongle, 0 sensors (both /api/dongle healthcheck and /api/dongles)
     let health: serde_json::Value =
-        harness.client.get(&format!("{}/api/dongle", harness.base_url)).send().await.unwrap().json().await.unwrap();
+        harness.client.get(format!("{}/api/dongle", harness.base_url)).send().await.unwrap().json().await.unwrap();
     assert_eq!(health["connected"], true);
     assert_eq!(health["mac"], "DONGLE_A");
     assert_eq!(health["version"], "V2.3.9");
@@ -36,7 +36,7 @@ async fn test_single_dongle_sensor_lifecycle() {
     // Rename dongle via API
     let resp = harness
         .client
-        .post(&format!("{}/api/dongles/DONGLE_A/rename", harness.base_url))
+        .post(format!("{}/api/dongles/DONGLE_A/rename", harness.base_url))
         .json(&serde_json::json!({ "name": "Hallway" }))
         .send()
         .await
@@ -165,7 +165,7 @@ async fn test_scan_api_contract() {
     // Missing dongle_mac → 422 Unprocessable Entity (JSON parse failure)
     let resp = harness
         .client
-        .post(&format!("{}/api/scan", harness.base_url))
+        .post(format!("{}/api/scan", harness.base_url))
         .json(&serde_json::json!({ "enable": true }))
         .send()
         .await

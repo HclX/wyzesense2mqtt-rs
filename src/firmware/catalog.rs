@@ -246,14 +246,14 @@ impl CatalogStore {
         store.reload_local_artifacts();
         // If a local firmware_source directory is configured (e.g. offline mode or tests),
         // load it immediately so status()/plan() work without a network sync.
-        if let Some(src) = store.config.legacy_source.clone() {
-            if !src.starts_with("http://") && !src.starts_with("https://") {
-                if let Ok(cat) = load_local_source_catalog(Path::new(&src)) {
-                    store.catalog = cat;
-                    store.last_checked = Some(unix_now());
-                    store.last_error = None;
-                }
-            }
+        if let Some(src) = store.config.legacy_source.clone()
+            && !src.starts_with("http://")
+            && !src.starts_with("https://")
+            && let Ok(cat) = load_local_source_catalog(Path::new(&src))
+        {
+            store.catalog = cat;
+            store.last_checked = Some(unix_now());
+            store.last_error = None;
         }
         store
     }
@@ -305,16 +305,16 @@ impl CatalogStore {
     }
 
     fn load_from_disk(&mut self) {
-        if let Ok(text) = std::fs::read_to_string(self.cache_dir.join("catalog.json")) {
-            if let Ok(cat) = serde_json::from_str::<Catalog>(&text) {
-                self.catalog = cat;
-            }
+        if let Ok(text) = std::fs::read_to_string(self.cache_dir.join("catalog.json"))
+            && let Ok(cat) = serde_json::from_str::<Catalog>(&text)
+        {
+            self.catalog = cat;
         }
-        if let Ok(text) = std::fs::read_to_string(self.cache_dir.join("catalog_meta.json")) {
-            if let Ok(meta) = serde_json::from_str::<CachedMeta>(&text) {
-                self.etag = meta.etag;
-                self.last_checked = meta.last_checked;
-            }
+        if let Ok(text) = std::fs::read_to_string(self.cache_dir.join("catalog_meta.json"))
+            && let Ok(meta) = serde_json::from_str::<CachedMeta>(&text)
+        {
+            self.etag = meta.etag;
+            self.last_checked = meta.last_checked;
         }
     }
 
@@ -595,10 +595,10 @@ impl CatalogStore {
                 }
                 let asset_cache = self.cache_dir.join("assets").join(repo).join(version);
                 let cached_path = asset_cache.join(&mf.file);
-                if let Ok(data) = std::fs::read(&cached_path) {
-                    if mf.verify(&data).is_ok() {
-                        return Ok(data);
-                    }
+                if let Ok(data) = std::fs::read(&cached_path)
+                    && mf.verify(&data).is_ok()
+                {
+                    return Ok(data);
                 }
                 let url = format!("{}/{}", rel.base_url.trim_end_matches('/'), mf.file);
                 let data = download_bytes(&url).await?;

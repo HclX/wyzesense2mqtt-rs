@@ -135,10 +135,10 @@ async fn main() {
     let base_url = format!("http://127.0.0.1:{}", port);
     let client = reqwest::Client::new();
     for _ in 0..100 {
-        if let Ok(resp) = client.get(format!("{}/api/dongles", base_url)).send().await {
-            if resp.status().is_success() {
-                break;
-            }
+        if let Ok(resp) = client.get(format!("{}/api/dongles", base_url)).send().await
+            && resp.status().is_success()
+        {
+            break;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
