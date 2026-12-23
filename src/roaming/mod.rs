@@ -213,13 +213,23 @@ pub struct Evidence {
     pub learned_copies: u32,
 }
 
+/// The last event delivered of one sensor and event type.
+struct Delivered {
+    counter: u16,
+    /// When it was delivered.
+    when: Instant,
+    /// When it happened, by the clock of `gateway`.
+    at: SystemTime,
+    gateway: String,
+}
+
 #[derive(Default)]
 pub struct Tracker {
     links: HashMap<String, HashMap<String, Link>>,
     /// When each report was first seen.
     seen: HashMap<ReportKey, Instant>,
-    /// The last counter delivered per sensor and event type, with the event's own time.
-    counters: HashMap<(String, u8), (u16, Instant, SystemTime)>,
+    /// The last event delivered per sensor and event type.
+    counters: HashMap<(String, u8), Delivered>,
     pending: HashMap<ReportKey, Pending>,
     evidence: HashMap<String, Evidence>,
 }
@@ -331,35 +341,49 @@ impl Tracker {
     /// an event whose counter is not newer than the last one delivered (a
     /// stale replay). `counter` is the event counter, for event types where
     /// it moves with every event (not heartbeats, which repeat it). `at` is
-    /// when the event happened, by the gateway's clock.
+    /// when the event happened, by the clock of `gateway`, which heard it.
     pub fn is_duplicate(
         &mut self,
         key: ReportKey,
         counter: Option<u16>,
+        gateway: &str,
         at: SystemTime,
         now: Instant,
         window: Duration,
     ) -> bool {
-        if matches!(self.seen.get(&key), Some(t) if now.duration_since(*t) <= window) {
+        let seen = matches!(self.seen.get(&key), Some(t) if now.duration_since(*t) <= window);
+        let Some(c) = counter else {
+            if !seen {
+                self.seen.insert(key, now);
+            }
+            return seen;
+        };
+        let slot = (key.0.clone(), key.1);
+        if let Some(last) = self.counters.get(&slot) {
+            let age = now.duration_since(last.when);
+            // Modular: newer means ahead by less than half the range.
+            let newer = c.wrapping_sub(last.counter) as i16 > 0;
+            // A sensor that restarts counts from 0 again. Its events are later than
+            // the last one delivered; copies and replays are not. One gateway's clock
+            // tells that exactly, as a sensor sends all copies of an event before the
+            // next one; so there even a counter seen inside the window is a new event.
+            let same_clock = last.gateway == gateway;
+            let later = at > last.at + if same_clock { Duration::ZERO } else { CLOCK_SKEW };
+            let new_event = if c == last.counter {
+                // a copy, unless it says something else (not seen) or, for the first
+                // events after a restart, comes much later
+                later && !seen && (age <= window || c <= 2)
+            } else {
+                later && (same_clock || !seen)
+            };
+            if !new_event && (seen || (!newer && age <= COUNTER_MEMORY)) {
+                debug!("Roaming: dropped event {} of {}: {} was delivered before", c, key.0, last.counter);
+                return true;
+            }
+        } else if seen {
             return true;
         }
-        if let Some(c) = counter {
-            let slot = (key.0.clone(), key.1);
-            if let Some((last, t, last_at)) = self.counters.get(&slot) {
-                let age = now.duration_since(*t);
-                // Modular: newer means ahead by less than half the range.
-                let newer = c.wrapping_sub(*last) as i16 > 0;
-                // A sensor that restarts counts from 0 again. Its events are later than
-                // the last one delivered; a replay's are not. The same counter again is
-                // a restart only for the first events after one.
-                let restarted = at > *last_at + CLOCK_SKEW && (c != *last || (c <= 2 && age > window));
-                if !newer && !restarted && age <= COUNTER_MEMORY {
-                    debug!("Roaming: dropped event {} of {}: {} was delivered before", c, key.0, last);
-                    return true;
-                }
-            }
-            self.counters.insert(slot, (c, now, at));
-        }
+        self.counters.insert(slot, Delivered { counter: c, when: now, at, gateway: gateway.to_string() });
         self.seen.insert(key, now);
         false
     }
@@ -371,7 +395,7 @@ impl Tracker {
 
     pub fn prune(&mut self, now: Instant, window: Duration) {
         self.seen.retain(|_, t| now.duration_since(*t) <= window);
-        self.counters.retain(|_, (_, t, _)| now.duration_since(*t) <= COUNTER_MEMORY);
+        self.counters.retain(|_, d| now.duration_since(d.when) <= COUNTER_MEMORY);
     }
 
     /// After a handover, everything is measured afresh (what the sensor
@@ -517,9 +541,11 @@ fn set_report_rssi(evt: &mut DongleEvent, to: i8) {
 fn report_key(evt: &DongleEvent) -> Option<(ReportKey, Option<u16>)> {
     let (id, counter) = match &evt.data {
         TelemetryData::Heartbeat { event_sequence, .. } => (*event_sequence as u64, None),
-        TelemetryData::Alarm { event_sequence, .. } | TelemetryData::Climate { event_sequence, .. } => {
-            (*event_sequence as u64, Some(*event_sequence))
+        // The state too: the same counter with another state is another event (the sensor restarted).
+        TelemetryData::Alarm { event_sequence, state, .. } => {
+            (*event_sequence as u64 | (*state as u64) << 16, Some(*event_sequence))
         }
+        TelemetryData::Climate { event_sequence, .. } => (*event_sequence as u64, Some(*event_sequence)),
         TelemetryData::AlarmData { ring_buffer, .. } => {
             (ring_buffer.iter().fold(0xCBF2_9CE4_8422_2325u64, |h, b| (h ^ *b as u64).wrapping_mul(0x100_0000_01B3)), None)
         }
@@ -1705,7 +1731,7 @@ impl Roaming {
                                     st.tracker.record(&evt.mac, &gateway, rssi, now);
                                     if let Some((key, counter)) = report_key(&evt) {
                                         duplicate =
-                                            st.tracker.is_duplicate(key, counter, evt.timestamp, now, self.cfg.dedup_window);
+                                            st.tracker.is_duplicate(key, counter, &gateway, evt.timestamp, now, self.cfg.dedup_window);
                                     }
                                 }
                                 let cooling = st
@@ -1772,7 +1798,7 @@ impl Roaming {
                         st.tracker.mark_sealed_delivered(&evt.mac, &owner);
                     }
                 } else {
-                    duplicate = st.tracker.is_duplicate(key, counter, evt.timestamp, now, self.cfg.dedup_window);
+                    duplicate = st.tracker.is_duplicate(key, counter, &gateway, evt.timestamp, now, self.cfg.dedup_window);
                 }
             }
             // Signal strength can be judged at once.
@@ -2350,10 +2376,10 @@ mod tests {
         let w = Duration::from_secs(30);
         let mut t = Tracker::default();
         let key = ("S".to_string(), 0xA1, 7);
-        assert!(!t.is_duplicate(key.clone(), None, at, now, w));
-        assert!(t.is_duplicate(key.clone(), None, at, now + Duration::from_secs(1), w));
+        assert!(!t.is_duplicate(key.clone(), None, "A", at, now, w));
+        assert!(t.is_duplicate(key.clone(), None, "A", at, now + Duration::from_secs(1), w));
         // a heartbeat repeats the counter: a later one is a new report
-        assert!(!t.is_duplicate(key, None, at, now + Duration::from_secs(60), w));
+        assert!(!t.is_duplicate(key, None, "A", at, now + Duration::from_secs(60), w));
     }
 
     /// Feeds events of one sensor: the counter, when it happened and when it came in (seconds).
@@ -2365,9 +2391,14 @@ mod tests {
         }
 
         fn delivered(&mut self, c: u16, happened: u64, came: u64) -> bool {
-            let key = ("S".to_string(), 0xA2u8, c as u64);
-            let (at, now) = (self.2 + Duration::from_secs(happened), self.1 + Duration::from_secs(came));
-            !self.0.is_duplicate(key, Some(c), at, now, Duration::from_secs(30))
+            self.heard_by("A", c, 1, happened * 1000, came * 1000)
+        }
+
+        /// The same with the gateway that heard it and its state (0 or 1), in milliseconds.
+        fn heard_by(&mut self, gateway: &str, c: u16, state: u8, happened: u64, came: u64) -> bool {
+            let key = ("S".to_string(), 0xA2u8, c as u64 | (state as u64) << 16);
+            let (at, now) = (self.2 + Duration::from_millis(happened), self.1 + Duration::from_millis(came));
+            !self.0.is_duplicate(key, Some(c), gateway, at, now, Duration::from_secs(30))
         }
     }
 
@@ -2404,6 +2435,68 @@ mod tests {
         assert!(e.delivered(3, 23, 23));
         assert!(e.delivered(1, 60, 60));
         assert!(e.delivered(1, 120, 120));
+    }
+
+    #[test]
+    fn events_just_after_a_restart_are_delivered() {
+        // opened, closed, opened, restarted, all inside the window
+        let mut e = Events::new();
+        assert!(e.heard_by("A", 1, 1, 0, 0));
+        assert!(e.heard_by("A", 2, 0, 1000, 1000));
+        assert!(!e.heard_by("A", 2, 0, 1030, 1030), "a resend");
+        assert!(e.heard_by("A", 3, 1, 2000, 2000));
+        assert!(e.heard_by("A", 1, 0, 3000, 3000), "closed after the restart");
+        assert!(!e.heard_by("A", 1, 0, 3030, 3030), "a resend of it");
+        assert!(!e.heard_by("B", 1, 0, 3000, 3040), "overheard by another gateway");
+        assert!(e.heard_by("A", 2, 0, 9000, 9000), "both counter and state as event 2 before the restart");
+        assert!(!e.heard_by("A", 2, 0, 9030, 9030), "a resend of it");
+        assert!(!e.heard_by("B", 3, 1, 2000, 9100), "event 3 from before the restart, late");
+
+        // the first event has a counter and state seen before, but not last
+        let mut e = Events::new();
+        assert!(e.heard_by("A", 1, 1, 0, 0));
+        assert!(e.heard_by("A", 2, 0, 1000, 1000));
+        assert!(e.heard_by("A", 1, 1, 2000, 2000), "opened after the restart");
+
+        // the counter of the last event with another state
+        let mut e = Events::new();
+        assert!(e.heard_by("A", 1, 1, 0, 0));
+        assert!(e.heard_by("A", 1, 0, 1000, 1000));
+    }
+
+    #[test]
+    fn another_gateways_late_copy_is_no_restart() {
+        let mut e = Events::new();
+        assert!(e.heard_by("A", 1, 1, 0, 0));
+        assert!(e.heard_by("A", 2, 0, 1000, 1000));
+        // B heard event 1 too: its clock is 3 s ahead and its link slow
+        assert!(!e.heard_by("B", 1, 1, 3000, 1500));
+        // A's relay sends its buffer on after an outage
+        assert!(!e.heard_by("A", 1, 1, 0, 20_000));
+        // an event only B heard, before the last one: 3 s may be its clock, 9 s are a restart
+        let mut e = Events::new();
+        assert!(e.heard_by("A", 5, 1, 0, 0));
+        assert!(!e.heard_by("B", 4, 0, 3000, 100));
+        assert!(e.heard_by("B", 1, 0, 9000, 9000));
+    }
+
+    #[test]
+    fn the_state_tells_events_with_one_counter_apart() {
+        let key = |state| {
+            let evt = DongleEvent {
+                mac: "77AAAAAA".into(),
+                timestamp: SystemTime::now(),
+                sensor_type: crate::protocol::telemetry::SensorType::ContactV2,
+                event_type: 0xA2,
+                data: TelemetryData::Alarm { battery: 100, rssi: -60, state, die_temperature_c: 20, event_sequence: 1 },
+                dongle_mac: None,
+                overheard_short: None,
+            };
+            report_key(&evt).unwrap()
+        };
+        assert_eq!(key(1), key(1));
+        assert_ne!(key(1).0, key(0).0);
+        assert_eq!(key(1).1, Some(1));
     }
 
     #[test]

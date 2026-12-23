@@ -66,8 +66,8 @@ For each event from a gateway on a roaming network, the coordinator:
 3. Records the report's RSSI for the reporting gateway, smoothed with an
    EWMA.
 4. Drops copies. A report is identified by the MAC, the event type and the
-   sensor's event counter (or the contents, for a motion history), within
-   30 s.
+   sensor's event counter, with the state of an alarm (or the contents, for a
+   motion history), within 30 s.
 5. Stamps the event with the owner's MAC, so the `SensorManager` keeps
    recording the owner rather than whichever gateway heard the report first.
 
@@ -168,8 +168,11 @@ type (the host remembers that counter for 24 h, and forgets it when the sensor
 is paired again). This covers a returning relay sending on its buffer. A
 sensor that restarts counts from 0 again: its events happened later than the
 last one delivered, by the gateways' clocks (allowing 5 s between them), so
-they are accepted whatever their counter (`#114`, `#146`). Heartbeats repeat
-the last event's counter, so they are dropped only as copies within 30 s.
+they are accepted whatever their counter (`#114`, `#146`). From the gateway that
+delivered the last event no allowance is needed: a sensor sends all copies of an
+event before the next one, so a later event with another counter is new, even if
+the same counter came less than 30 s ago (`#158`). Heartbeats repeat the last
+event's counter, so they are dropped only as copies within 30 s.
 
 A **handover** first deletes the sensor at the old owner. This is skipped while
 the old owner is disconnected, or when it's unreachable and the evidence is
