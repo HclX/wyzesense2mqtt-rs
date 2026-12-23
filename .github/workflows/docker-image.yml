@@ -21,6 +21,30 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  lint:
+    name: Formatting and Clippy
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      # A fixed version: a new Rust release brings new lints, and those should come in a change of their own.
+      - name: Install Rust Toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.98.1"
+          components: rustfmt, clippy
+
+      - name: Cache Cargo Registry and Build Artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Formatting
+        run: cargo fmt --check
+
+      - name: Clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
+
   test:
     name: Cargo Test
     runs-on: ubuntu-latest
@@ -73,7 +97,7 @@ jobs:
 
   build:
     name: Build Docker Image
-    needs: [test, web-ui-e2e]
+    needs: [lint, test, web-ui-e2e]
     runs-on: ubuntu-latest
 
     steps:

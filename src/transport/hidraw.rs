@@ -146,17 +146,15 @@ pub fn discover_all_dongle_devices() -> std::result::Result<Vec<String>, Box<dyn
     })?;
 
     let mut devices = Vec::new();
-    for entry in dir {
-        if let Ok(entry) = entry {
-            let path = entry.path();
-            if let Ok(link) = std::fs::read_link(&path) {
-                let link_str = link.to_string_lossy().to_lowercase();
-                // Check for QinHeng Electronics Wyze Bridge signature (1a86:e024)
-                if (link_str.contains("1a86:e024") || (link_str.contains("1a86") && link_str.contains("e024")))
-                    && let Some(name) = path.file_name().and_then(|n| n.to_str())
-                {
-                    devices.push(format!("/dev/{}", name));
-                }
+    for entry in dir.flatten() {
+        let path = entry.path();
+        if let Ok(link) = std::fs::read_link(&path) {
+            let link_str = link.to_string_lossy().to_lowercase();
+            // Check for QinHeng Electronics Wyze Bridge signature (1a86:e024)
+            if (link_str.contains("1a86:e024") || (link_str.contains("1a86") && link_str.contains("e024")))
+                && let Some(name) = path.file_name().and_then(|n| n.to_str())
+            {
+                devices.push(format!("/dev/{}", name));
             }
         }
     }

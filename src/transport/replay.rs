@@ -126,8 +126,8 @@ impl AsyncTransport for ReplayTransport {
                 let mut queue = self.read_queue.lock().unwrap();
                 if !queue.is_empty() {
                     let to_read = std::cmp::min(buf.len(), queue.len());
-                    for i in 0..to_read {
-                        buf[i] = queue.pop_front().unwrap();
+                    for (dst, byte) in buf.iter_mut().zip(queue.drain(..to_read)) {
+                        *dst = byte;
                     }
                     if to_read > 0 && tracing::enabled!(tracing::Level::TRACE) {
                         let hex_str =

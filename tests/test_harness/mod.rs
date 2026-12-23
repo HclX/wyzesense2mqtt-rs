@@ -226,11 +226,8 @@ impl TestHarness {
     /// Drain all pending events and return them.
     pub async fn drain_events(&mut self) -> Vec<DongleEvent> {
         let mut events = Vec::new();
-        loop {
-            match tokio::time::timeout(Duration::from_millis(100), self.event_rx.recv()).await {
-                Ok(Some(event)) => events.push(event),
-                _ => break,
-            }
+        while let Ok(Some(event)) = tokio::time::timeout(Duration::from_millis(100), self.event_rx.recv()).await {
+            events.push(event);
         }
         events
     }

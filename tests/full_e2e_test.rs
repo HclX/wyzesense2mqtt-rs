@@ -357,10 +357,11 @@ async fn test_auto_pairing_dongle_association() {
     assert_eq!(resp.status(), 200);
 
     // Verify sensor is assigned to DONGLE_A in SensorManager
-    let manager = harness.sensor_manager.lock().unwrap();
-    let sensor = manager.get_sensors().get("NEWSENS1").expect("Sensor NEWSENS1 should exist");
-    assert_eq!(sensor.dongle_mac.as_deref(), Some("DONGLE_A"), "NEWSENS1 should be assigned to DONGLE_A");
-    drop(manager);
+    {
+        let manager = harness.sensor_manager.lock().unwrap();
+        let sensor = manager.get_sensors().get("NEWSENS1").expect("Sensor NEWSENS1 should exist");
+        assert_eq!(sensor.dongle_mac.as_deref(), Some("DONGLE_A"), "NEWSENS1 should be assigned to DONGLE_A");
+    }
 
     // Verify via API
     let body = harness.get_dongles().await;
@@ -743,10 +744,11 @@ async fn test_three_dongle_lifecycle() {
     harness.drain_events().await;
 
     // Verify: SENSORB1 now assigned to DONGLE_A
-    let manager = harness.sensor_manager.lock().unwrap();
-    let sensor = manager.get_sensors().get("SENSORB1").expect("SENSORB1 should exist");
-    assert_eq!(sensor.dongle_mac.as_deref(), Some("DONGLE_A"), "SENSORB1 should now be on DONGLE_A");
-    drop(manager);
+    {
+        let manager = harness.sensor_manager.lock().unwrap();
+        let sensor = manager.get_sensors().get("SENSORB1").expect("SENSORB1 should exist");
+        assert_eq!(sensor.dongle_mac.as_deref(), Some("DONGLE_A"), "SENSORB1 should now be on DONGLE_A");
+    }
 
     // Verify: DONGLE_A now has 4 sensors (3 original + SENSORB1)
     let body = harness.get_dongles().await;

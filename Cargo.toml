@@ -28,3 +28,9 @@ ows-host = { git = "https://github.com/HclX/openwyzesense", tag = "v0.2.24" }
 [dev-dependencies]
 crc32fast = "1"
 ows-host = { git = "https://github.com/HclX/openwyzesense", tag = "v0.2.24", features = ["sim"] }
+
+[lints.clippy]
+# Matters of taste that do not fit this code; everything else is an error in CI (#152).
+too_many_arguments = "allow" # the start functions take one handle per part of the program
+type_complexity = "allow"    # the tuples are local to one function
+result_large_err = "allow"   # rumqttc's ClientError carries the packet it could not send

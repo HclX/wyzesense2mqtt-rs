@@ -17,7 +17,7 @@
 
 use std::collections::HashMap;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use futures_util::{SinkExt, StreamExt};
@@ -426,7 +426,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
 async fn run_session(
     config: &VirtualDongleConfig,
-    config_path: &PathBuf,
+    config_path: &Path,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // Build WebSocket URL
     let mut ws_url = format!("{}?device=virtual-dongle", config.gateway.url);
@@ -442,7 +442,7 @@ async fn run_session(
     let ws_writer = Arc::new(Mutex::new(ws_writer));
 
     // Shared dongle state
-    let state = Arc::new(Mutex::new(DongleState::new(config.clone(), config_path.clone())));
+    let state = Arc::new(Mutex::new(DongleState::new(config.clone(), config_path.to_path_buf())));
 
     // Notify when scan mode is enabled (wakes up the CLI prompt)
     let scan_notify = Arc::new(Notify::new());

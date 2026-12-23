@@ -299,9 +299,10 @@ impl MqttGateway {
         engines: EnginesMap,
     ) -> Self {
         mqtt_options.set_clean_start(false);
-        let mut connect_props = rumqttc::v5::mqttbytes::v5::ConnectProperties::default();
-        connect_props.session_expiry_interval = Some(900); // Keep session for 15m (longer than 10m Will Delay)
-        mqtt_options.set_connect_properties(connect_props);
+        mqtt_options.set_connect_properties(rumqttc::v5::mqttbytes::v5::ConnectProperties {
+            session_expiry_interval: Some(900), // Keep session for 15m (longer than 10m Will Delay)
+            ..Default::default()
+        });
 
         let (client, event_loop) = AsyncClient::new(mqtt_options, 10);
 

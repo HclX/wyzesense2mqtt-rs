@@ -110,13 +110,13 @@ impl BatteryChemistryOverride {
     }
 }
 
-/// Discharge curve lookup tables: (raw_byte, capacity_percent).
-/// Points are in descending order of raw value.
-///
-/// Hardware conversion (from firmware RE, §6.4):
-///   raw = AON_BATMON:BAT >> 3
-///   voltage = raw / 32.0
-///   raw = round(voltage × 32)
+// Discharge curve lookup tables: (raw_byte, capacity_percent).
+// Points are in descending order of raw value.
+//
+// Hardware conversion (from firmware RE, §6.4):
+//   raw = AON_BATMON:BAT >> 3
+//   voltage = raw / 32.0
+//   raw = round(voltage × 32)
 
 // 3V lithium coin cell (stock firmware — resting/idle voltage): flat plateau, then steep cliff
 const LITHIUM_3V_CURVE: &[(u8, u8)] = &[

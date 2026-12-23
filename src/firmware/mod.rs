@@ -952,7 +952,7 @@ impl Firmware {
         let mut last = (String::new(), usize::MAX);
         move |p: Progress| {
             let name = phase_name(p.phase).to_string();
-            let pct = if p.total > 0 { p.done * 100 / p.total } else { 0 };
+            let pct = (p.done * 100).checked_div(p.total).unwrap_or(0);
             if let Some(j) = job.lock().unwrap().as_mut() {
                 j.phase = Some(name.clone());
                 j.done = p.done;
@@ -1111,7 +1111,7 @@ impl Firmware {
                 Some((stamp, meta))
             })
             .collect();
-        list.sort_by(|a, b| b.0.cmp(&a.0));
+        list.sort_by_key(|(stamp, _)| std::cmp::Reverse(*stamp));
         list.into_iter().map(|(_, m)| m).collect()
     }
 

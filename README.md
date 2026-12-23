@@ -415,6 +415,7 @@ The project includes a comprehensive E2E test suite using in-process `VirtualDon
 ```bash
 # Run all tests (unit + integration + E2E)
 cargo test
+cargo fmt --check && cargo clippy --all-targets -- -D warnings   # as CI does
 
 # Run key E2E & OTA suites
 cargo test --test full_e2e_test
