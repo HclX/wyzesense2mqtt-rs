@@ -578,6 +578,7 @@ async fn list_dongles(
             "name": names.name_of(mac),
             "version": engine.dongle_version(),
             "scanning": engine.is_scanning(),
+            "last_pair_event": engine.last_pair_event(),
             "transport": engine.transport_label,
             "device_path": engine.device_path,
             "remote_addr": engine.remote_addr,
@@ -2834,7 +2835,7 @@ const HTML_CONTENT: &str = concat!(r##"
                         <div class="font-mono text-[11px] text-teal-500/80">${emac}</div>
                     </div>
                     <div class="flex items-center gap-2 w-full sm:w-auto">
-                        <button data-pair-btn="${emac}" ${offline ? 'disabled' : ''} onclick="toggleScan('${emac}')" class="sm:hidden flex-1 py-1.5 px-3 disabled:opacity-40 disabled:cursor-not-allowed ${scanState[d.mac]?.active ? 'bg-rose-700 hover:bg-rose-600' : 'bg-teal-600 hover:bg-teal-500'} text-white text-xs font-semibold rounded-lg transition">${scanState[d.mac]?.active ? '⏹ Stop scan' : '📡 Pair sensor'}</button>
+                        <button data-pair-btn="${emac}" ${offline ? 'disabled' : ''} onclick="toggleScan('${emac}')" class="sm:hidden flex-1 py-1.5 px-3 disabled:opacity-40 disabled:cursor-not-allowed ${scanState[d.mac]?.active ? 'bg-rose-700 hover:bg-rose-600' : 'bg-teal-600 hover:bg-teal-500'} text-white text-xs font-semibold rounded-lg transition">${scanState[d.mac]?.active ? `⏹ Stop scan${scanState[d.mac]?.secondsLeft != null ? ` (${scanState[d.mac].secondsLeft}s)` : ""}` : '📡 Pair sensor'}</button>
                         <button onclick="openDongleRename('${emac}')" class="shrink-0 inline-flex items-center gap-1.5 py-1.5 px-3 bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold rounded-lg border border-slate-700 transition">✏️ Rename</button>
                         ${forgetBtn}
                     </div>
@@ -3388,11 +3389,25 @@ const HTML_CONTENT: &str = concat!(r##"
                 }
             }
             try {
+                const stopping = !!ss.active;
+                if (stopping) ss.manualStop = true;
                 const {ok, data} = await postJson("/api/scan", {enable: !ss.active, dongle_mac: mac});
-                if (!ok) { toast(data.error || "Scan toggle failed", "error"); return; }
+                if (!ok) {
+                    if (stopping) ss.manualStop = false;
+                    toast(data.error || "Scan toggle failed", "error");
+                    return;
+                }
                 if (data.scan_active) {
                     clearScanTimers(mac);
-                    scanState[mac] = {active: true, secondsLeft: 60, beforeSensors: snapshotSensors()};
+                    const cur = dongleByMac(mac);
+                    scanState[mac] = {
+                        active: true,
+                        secondsLeft: 60,
+                        beforeSensors: snapshotSensors(),
+                        beforePairSeq: cur?.last_pair_event?.seq || 0,
+                        manualStop: false,
+                        timedOut: false,
+                    };
                     scanState[mac].timer = setInterval(() => {
                         const s = scanState[mac];
                         if (!s) return;
@@ -3419,11 +3434,17 @@ const HTML_CONTENT: &str = concat!(r##"
             } catch (e) { toast("Scan toggle failed", "error"); }
         }
         async function forceStopScan(mac) {
-            try { await postJson("/api/scan", {enable: false, dongle_mac: mac}); } catch (e) {}
+            const ss = scanState[mac];
             clearScanTimers(mac);
-            scanState[mac] = {active: false};
-            updatePairButton(mac);
+            if (ss) ss.timedOut = true;
+            try { await postJson("/api/scan", {enable: false, dongle_mac: mac}); } catch (e) {}
             await loadDongles();
+            if (scanState[mac]?.active) {
+                const d = dongleByMac(mac) || { mac, name: dongleName(mac) };
+                scanState[mac] = {active: false};
+                updatePairButton(mac);
+                showPairFailed(d, "timeout");
+            }
         }
 
         // ===== Maintenance / raw =====
@@ -4657,15 +4678,35 @@ const HTML_CONTENT: &str = concat!(r##"
                 (donglesData.dongles || []).forEach(d => {
                     const ss = scanState[d.mac];
                     if (d.scanning && !ss?.active) {
-                        scanState[d.mac] = {active: true, secondsLeft: null, beforeSensors: snapshotSensors()};
+                        scanState[d.mac] = {
+                            active: true,
+                            secondsLeft: null,
+                            beforeSensors: snapshotSensors(),
+                            beforePairSeq: d.last_pair_event?.seq || 0,
+                            manualStop: false,
+                            timedOut: false,
+                        };
                         gatewaysFolderOpen = true;
                         openDongles.add(d.mac);
                     }
                     if (!d.scanning && ss?.active) {
-                        const pairedItems = ss.beforeSensors ? findPairedSensors(d, ss.beforeSensors) : [];
+                        const ev = d.last_pair_event;
+                        const hasNewEv = !!(ev && ev.seq > (ss.beforePairSeq || 0));
                         clearScanTimers(d.mac);
                         scanState[d.mac] = {active: false};
-                        if (pairedItems.length) showPairConfirm(pairedItems, d);
+                        if (hasNewEv && ev.ok) {
+                            const item = buildPairedItem(d, ev.mac, ss.beforeSensors);
+                            showPairConfirm([item], d);
+                        } else if (hasNewEv && !ev.ok) {
+                            showPairFailed(d, "failed", ev);
+                        } else {
+                            const pairedItems = ss.beforeSensors ? findPairedSensors(d, ss.beforeSensors) : [];
+                            if (pairedItems.length) {
+                                showPairConfirm(pairedItems, d);
+                            } else if (!ss.manualStop) {
+                                showPairFailed(d, "timeout");
+                            }
+                        }
                     }
                 });
                 Object.keys(scanState).forEach(mac => {
@@ -4704,13 +4745,22 @@ const HTML_CONTENT: &str = concat!(r##"
             });
             return snap;
         }
+        function buildPairedItem(dongle, mac, beforeSensors) {
+            const s = (dongle.sensors || []).find(x => x.mac === mac) || { mac, name: mac, sensor_type: "unknown" };
+            const prev = beforeSensors ? beforeSensors.get(mac) : null;
+            if (!prev) {
+                return { sensor: s, repaired: false, sameGateway: false, fromMac: null, fromLabel: null };
+            }
+            const sameGateway = prev.dongleMac === dongle.mac;
+            return { sensor: s, repaired: true, sameGateway, fromMac: prev.dongleMac, fromLabel: prev.dongleLabel };
+        }
         function findPairedSensors(dongle, beforeSensors) {
             return (dongle.sensors || []).reduce((acc, s) => {
                 const prev = beforeSensors.get(s.mac);
                 if (!prev) {
-                    acc.push({ sensor: s, repaired: false, fromMac: null, fromLabel: null });
+                    acc.push({ sensor: s, repaired: false, sameGateway: false, fromMac: null, fromLabel: null });
                 } else if (prev.dongleMac !== dongle.mac) {
-                    acc.push({ sensor: s, repaired: true, fromMac: prev.dongleMac, fromLabel: prev.dongleLabel });
+                    acc.push({ sensor: s, repaired: true, sameGateway: false, fromMac: prev.dongleMac, fromLabel: prev.dongleLabel });
                 }
                 return acc;
             }, []);
@@ -4720,12 +4770,18 @@ const HTML_CONTENT: &str = concat!(r##"
             const list = document.getElementById("pair-confirm-list");
             if (!list) return;
             const allRepaired = pairedItems.every(item => item.repaired);
+            const allSameGw = allRepaired && pairedItems.every(item => item.sameGateway);
             const titleEl = document.getElementById("pair-confirm-title");
             const subEl = document.getElementById("pair-confirm-subtitle");
-            if (titleEl) titleEl.textContent = allRepaired ? "🔁 Sensor re-paired" : "✅ Sensor paired";
-            if (subEl) subEl.textContent = allRepaired
-                ? "The following existing sensor was re-paired to this gateway."
-                : "The following sensor was just paired. Check the details before you put it to use.";
+            if (titleEl) {
+                titleEl.textContent = allRepaired ? "🔁 Sensor re-paired" : "✅ Sensor paired";
+                titleEl.className = "font-bold text-base text-teal-400";
+            }
+            if (subEl) subEl.textContent = allSameGw
+                ? "The following sensor was already paired to this gateway and has been re-paired."
+                : (allRepaired
+                    ? "The following existing sensor was re-paired to this gateway."
+                    : "The following sensor was just paired. Check the details before you put it to use.");
             const newGwLabel = dongle.name || dongleName(dongle.mac);
             list.innerHTML = pairedItems.map(item => {
                 const s = item.sensor;
@@ -4734,7 +4790,9 @@ const HTML_CONTENT: &str = concat!(r##"
                     ? `<span class="tag border border-amber-900 bg-amber-950/20 text-amber-400">🔁 Re-paired</span>`
                     : "";
                 const moveInfo = item.repaired
-                    ? `<div class="mt-1.5 text-[11px] text-amber-300/90">From <span class="font-semibold">${esc(item.fromLabel || "Unassociated")}</span> → <span class="font-semibold">${esc(newGwLabel)}</span></div>`
+                    ? (item.sameGateway
+                        ? `<div class="mt-1.5 text-[11px] text-amber-300/90">Already on <span class="font-semibold">${esc(newGwLabel)}</span> (re-paired in place)</div>`
+                        : `<div class="mt-1.5 text-[11px] text-amber-300/90">From <span class="font-semibold">${esc(item.fromLabel || "Unassociated")}</span> → <span class="font-semibold">${esc(newGwLabel)}</span></div>`)
                     : "";
                 return `<div class="rounded-xl border border-slate-800 bg-slate-950/70 p-3">
                     <div class="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-2">
@@ -4752,6 +4810,33 @@ const HTML_CONTENT: &str = concat!(r##"
                     <div class="mt-1.5 text-[11px] text-slate-500">Seen ${relSeen(s.last_seen)}</div>
                 </div>`;
             }).join("");
+            document.getElementById("pair-confirm-modal").classList.add("open");
+        }
+        // Shown when pairing times out or fails during R1 / verification.
+        function showPairFailed(dongle, reason, ev) {
+            const list = document.getElementById("pair-confirm-list");
+            if (!list) return;
+            const titleEl = document.getElementById("pair-confirm-title");
+            const subEl = document.getElementById("pair-confirm-subtitle");
+            const gwLabel = dongle.name || dongleName(dongle.mac);
+            const isTimeout = reason === "timeout";
+            if (titleEl) {
+                titleEl.textContent = isTimeout ? "⏱️ Pairing timed out" : "❌ Pairing failed";
+                titleEl.className = isTimeout ? "font-bold text-base text-amber-400" : "font-bold text-base text-rose-400";
+            }
+            if (subEl) subEl.textContent = isTimeout
+                ? `No sensor paired on ${gwLabel} before the scan window ended.`
+                : `Pairing did not complete on ${gwLabel}.`;
+            const detail = isTimeout
+                ? `<div class="rounded-xl border border-amber-900/60 bg-amber-950/20 p-3 text-xs text-amber-200/90 space-y-1">
+                    <div>Gateway <span class="font-semibold">${esc(gwLabel)}</span> (<span class="font-mono">${esc(dongle.mac)}</span>) finished scanning without detecting a sensor.</div>
+                    <div class="text-[11px] text-amber-300/80">Make sure the sensor is in pairing mode (hold the pairing button for at least 3 s) and try again.</div>
+                </div>`
+                : `<div class="rounded-xl border border-rose-900/60 bg-rose-950/20 p-3 text-xs text-rose-200/90 space-y-1">
+                    <div>Sensor <span class="font-mono font-semibold">${esc(ev?.mac || "unknown")}</span> failed to pair on <span class="font-semibold">${esc(gwLabel)}</span>.</div>
+                    ${ev?.error ? `<div class="text-[11px] text-rose-300/80 font-mono break-all">${esc(ev.error)}</div>` : ""}
+                </div>`;
+            list.innerHTML = detail;
             document.getElementById("pair-confirm-modal").classList.add("open");
         }
         function closePairConfirm() {
