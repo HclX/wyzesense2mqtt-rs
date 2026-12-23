@@ -230,7 +230,7 @@ All standard telemetry events arrive via `0x5319`. The payload has an **18-byte 
 
 | Offset | Size | Name | Description |
 | :--- | :--- | :--- | :--- |
-| **0..8** | 8 | **Timestamp** | Big-endian `u64` millisecond Unix epoch. Divide by 1000.0 for seconds. |
+| **0..8** | 8 | **Timestamp** | Big-endian `u64` millisecond Unix epoch. Divide by 1000.0 for seconds. The gateway's clock starts at 1970 until the host sets it: a time before 2020 or more than 5 minutes ahead of the host is replaced by the time of receipt. |
 | **8** | 1 | **Event Type** | `0xA1` Heartbeat, `0xA2` Alarm, `0xAB` Alarm Data, `0xE8` Climate. See Section 6.2–6.5. |
 | **9..17** | 8 | **Sensor MAC** | 8-byte ASCII MAC string. |
 | **17** | 1 | **Sensor Type** | See Sensor Type Table below. |
@@ -265,7 +265,7 @@ The event data following the 18-byte header is **8 bytes**, unpacked as format `
 | **1** | 1 | **Battery** | Raw voltage-proportional byte from `AON_BATMON:BAT >> 3`. **NOT a percentage.** Convert to voltage: `V = raw / 32.0` (0.03125V per unit). Mapped to percentage via chemistry-aware discharge curves in `src/protocol/battery.rs` (`Lithium3VCoinCell`, `OWS_LITHIUM_3V_LOADED` for OWS sensors using `tx_min_mv`, `Alkaline1V5SingleAAA` for Contact V2, `Alkaline3VDualAAA`, `KeypadPack`), with optional per-sensor override (`battery_chemistry` in `sensors.yaml` / `POST /api/sensors/:mac/battery-chemistry`). OWS `bat_debug` snapshots (`0x53F1 0x26`, type `0x01`) are appended to `state/bat-debug.csv`. |
 | **2** | 1 | **Unknown** | Reserved/unknown byte. |
 | **3** | 1 | **Unknown** | Reserved/unknown byte. |
-| **4** | 1 | **State** | Binary sensor state. See Sensor Type Table for state mapping. Only meaningful for Alarm events (`0xA2`). |
+| **4** | 1 | **State** | Binary sensor state. See Sensor Type Table for state mapping. In a heartbeat (`0xA1`) its meaning depends on the sensor, see below. |
 | **5..7** | 2 | **Event Sequence** | Big-endian `u16` monotonic counter. Increments by 1 per event, does NOT reset on reboot. Useful for detecting dropped packets. |
 | **7** | 1 | **Signal Strength** | Unsigned RSSI value. Decoded dBm = `-raw_value`. **Note**: This byte is appended by the dongle, not transmitted by the sensor — it represents the dongle's receive signal strength for this packet. |
 
@@ -273,7 +273,16 @@ The event data following the 18-byte header is **8 bytes**, unpacked as format `
 
 > **📡 RSSI Clarification**: The signal strength byte at offset 7 is **dongle-appended** — it is NOT part of the sensor's over-the-air RF payload. The dongle measures the received signal strength and appends it to the event data before forwarding over USB.
 
-**Heartbeat (`0xA1`)**: Uses the same 8-byte structure but the `State` field is not semantically used. `Die Temperature`, `Battery`, `Event Sequence`, and `Signal Strength` are all valid.
+**Heartbeat (`0xA1`)**: Uses the same 8-byte structure. The `State` byte is:
+
+| Sensor | `State` in a heartbeat | Used |
+| :--- | :--- | :--- |
+| Contact V1 / V2 | open (`0x01`) or closed | yes: it corrects the state after a lost event |
+| Motion with OpenWyzeSense | active (`0x01`) or not | yes |
+| Motion, stock firmware | the PIR pin at that moment, mostly `0x00` even while active | no |
+| Leak V2 | whether a probe is plugged in | no |
+
+A heartbeat older than the last event (sent on late from a relay's buffer) does not change the state. OpenWyzeSense's `docs/FACTS.md` §4.1 has the evidence.
 
 **Alarm (`0xA2`)**: All fields are meaningful. The `State` field indicates the current binary state of the sensor.
 
@@ -331,7 +340,7 @@ The event data is **10 bytes**, unpacked as format `>BBBBBBBBBB`:
 | **6** | 1 | Humidity | Humidity percentage. |
 | **9** | 1 | Signal Strength | Unsigned RSSI. Dongle-appended. dBm = `-raw_value`. |
 
-**Temperature Decoding**: `temperature_celsius = temp_hi + (temp_lo / 100.0)`
+**Temperature Decoding**: `temperature_celsius = temp_hi + (temp_lo / 100.0)`, both signed: -5.25 °C is `-5`, `-25` (`FB E7`). This is what OpenWyzeSense sends; no capture of a stock sensor below 0 °C exists yet.
 
 #### Verbatim Climate Capture Example
 ```

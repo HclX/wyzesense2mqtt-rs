@@ -99,12 +99,18 @@ pub struct WyzeSensor {
 
     // --- Type-specific state (the polymorphic part) ---
     pub state: SensorState,
+    /// When the last event or heartbeat that set `state` came in; not persisted.
+    state_at: Option<SystemTime>,
 
     // --- Dongle assignment ---
     pub dongle_mac: Option<String>, // Which dongle owns this sensor (None = unassociated)
     /// How strongly each gateway heard it last, and when (unix seconds); not
     /// persisted. Gateways sharing a network all hear a sensor.
     pub heard: std::collections::HashMap<String, (i8, u64)>,
+}
+
+fn unix_secs(t: SystemTime) -> u64 {
+    t.duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_secs()
 }
 
 /// The gateway that heard a sensor best within the last 10 minutes before `now`.
@@ -289,6 +295,7 @@ impl WyzeSensor {
                 .unwrap_or_default()
                 .as_secs(),
             state,
+            state_at: None,
             dongle_mac: None,
             heard: Default::default(),
         }
@@ -375,13 +382,12 @@ impl WyzeSensor {
         }
 
         self.is_online = true;
-        self.last_seen = event.timestamp
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
+        // A report sent on late (from a relay's buffer) does not take it back.
+        let now = unix_secs(SystemTime::now());
+        self.last_seen = unix_secs(event.timestamp).max(self.last_seen.min(now));
 
         let (battery, rssi, die_temp, evt_seq) = match &event.data {
-            TelemetryData::Heartbeat { battery, rssi, die_temperature_c, event_sequence } =>
+            TelemetryData::Heartbeat { battery, rssi, die_temperature_c, event_sequence, .. } =>
                 (Some(*battery), Some(*rssi), Some(*die_temperature_c), Some(*event_sequence)),
             TelemetryData::Alarm { battery, rssi, die_temperature_c, event_sequence, .. } =>
                 (Some(*battery), Some(*rssi), Some(*die_temperature_c), Some(*event_sequence)),
@@ -453,6 +459,13 @@ impl WyzeSensor {
         }
 
         // 3. Update type-specific state via match
+        if let TelemetryData::Heartbeat { state, .. } = event.data {
+            self.apply_heartbeat_state(state == 1, event.timestamp);
+            return Ok(());
+        }
+        if matches!(event.data, TelemetryData::Alarm { .. }) {
+            self.state_at = Some(event.timestamp);
+        }
         match (&mut self.state, &event.data) {
             (SensorState::Contact { is_open }, TelemetryData::Alarm { state, .. }) => {
                 *is_open = *state == 1;
@@ -487,7 +500,7 @@ impl WyzeSensor {
             // Chime: accept all events gracefully, nothing to update
             (SensorState::Chime, _) => Ok(()),
             // Common events handled by all sensor types (including Unknown that couldn't be upgraded)
-            (_, TelemetryData::Heartbeat { .. } | TelemetryData::AlarmData { .. }
+            (_, TelemetryData::AlarmData { .. }
                | TelemetryData::Scanned { .. } | TelemetryData::Paired { .. }
                | TelemetryData::OwsInfo(_) | TelemetryData::OwsDebug(_) | TelemetryData::OwsCmdRsp(_)
                | TelemetryData::OverheardSealed { .. }
@@ -498,6 +511,27 @@ impl WyzeSensor {
                 Err("Unexpected event type for this sensor")
             }
         }
+    }
+
+    /// Takes the state a heartbeat repeats, which corrects it after a lost event.
+    /// Only where that byte is the state events report: contact sensors, and
+    /// motion sensors with OpenWyzeSense (a stock one sends its PIR pin, which is
+    /// mostly low while the sensor still counts as active).
+    fn apply_heartbeat_state(&mut self, on: bool, at: SystemTime) {
+        if self.state_at.is_some_and(|t| at < t) {
+            return; // older than the last event
+        }
+        let is_ows = self.ows_info.is_some();
+        let current = match &mut self.state {
+            SensorState::Contact { is_open } => is_open,
+            SensorState::Motion { is_active } if is_ows => is_active,
+            _ => return,
+        };
+        if *current != on {
+            info!("Sensor {}: its heartbeat corrects the state (an event was lost)", self.mac);
+            *current = on;
+        }
+        self.state_at = Some(at);
     }
 
     /// Returns the default SensorState for a given SensorType, or None for unknown types.
@@ -1730,9 +1764,82 @@ mod tests {
             timestamp: SystemTime::now(),
             sensor_type: SensorType::Unknown(0),
             event_type: DongleEvent::EVENT_TYPE_HEARTBEAT,
-            data: TelemetryData::Heartbeat { battery: 90, rssi: -40, die_temperature_c: 22, event_sequence: 0 },
+            data: TelemetryData::Heartbeat { battery: 90, state: 0, rssi: -40, die_temperature_c: 22, event_sequence: 0 },
             dongle_mac: None, overheard_short: None,
         }
+    }
+
+    // --- The state a heartbeat repeats ---
+
+    fn heartbeat_with(state: u8, at: SystemTime) -> DongleEvent {
+        let mut evt = heartbeat_event();
+        evt.timestamp = at;
+        if let TelemetryData::Heartbeat { state: s, .. } = &mut evt.data {
+            *s = state;
+        }
+        evt
+    }
+
+    fn ows_info() -> crate::protocol::ows::SensorInfo {
+        serde_json::from_value(json!({
+            "mac": "AABBCCDD", "schema": 1, "slot": 0, "confirmed": true, "gw_ours": true, "ota_window": false,
+            "sensor_type": 2, "version_u32": 0, "board_id": 0,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_contact_heartbeat_corrects_a_lost_event() {
+        let mut s = WyzeSensor::new("AABBCCDD".into(), SensorType::ContactV2, "Door".into());
+        s.update_from_event(&alarm_event(0)).unwrap();
+        s.update_from_event(&heartbeat_with(1, SystemTime::now())).unwrap();
+        assert_eq!(s.get_state_payload()["state"], "open");
+        s.update_from_event(&heartbeat_with(0, SystemTime::now())).unwrap();
+        assert_eq!(s.get_state_payload()["state"], "closed");
+    }
+
+    #[test]
+    fn a_heartbeat_older_than_the_last_event_does_not_undo_it() {
+        let mut s = WyzeSensor::new("AABBCCDD".into(), SensorType::ContactV1, "Door".into());
+        let old = SystemTime::now() - std::time::Duration::from_secs(600);
+        s.update_from_event(&alarm_event(1)).unwrap();
+        s.update_from_event(&heartbeat_with(0, old)).unwrap();
+        assert_eq!(s.get_state_payload()["state"], "open");
+    }
+
+    #[test]
+    fn a_motion_heartbeat_counts_only_with_openwyzesense() {
+        let mut s = WyzeSensor::new("AABBCCDD".into(), SensorType::MotionV1, "Hall".into());
+        s.update_from_event(&alarm_event(1)).unwrap();
+        s.update_from_event(&heartbeat_with(0, SystemTime::now())).unwrap();
+        assert_eq!(s.get_state_payload()["state"], "active", "stock: the PIR pin of that moment");
+        s.ows_info = Some(ows_info());
+        s.update_from_event(&heartbeat_with(0, SystemTime::now())).unwrap();
+        assert_eq!(s.get_state_payload()["state"], "inactive");
+    }
+
+    #[test]
+    fn leak_and_climate_heartbeats_leave_the_state_alone() {
+        let mut leak = make_sensor(SensorType::LeakV2);
+        leak.update_from_event(&leak_event(1, true, 0)).unwrap();
+        leak.update_from_event(&heartbeat_with(0, SystemTime::now())).unwrap();
+        assert_eq!(leak.get_state_payload()["state"], "wet");
+        let mut climate = make_sensor(SensorType::ClimateV2);
+        climate.update_from_event(&climate_event(-5.25, 40)).unwrap();
+        climate.update_from_event(&heartbeat_with(1, SystemTime::now())).unwrap();
+        assert_eq!(climate.get_state_payload()["temperature"], "-5.25");
+    }
+
+    #[test]
+    fn a_report_sent_on_late_does_not_take_last_seen_back() {
+        let mut s = WyzeSensor::new("AABBCCDD".into(), SensorType::ContactV1, "Door".into());
+        s.update_from_event(&alarm_event(1)).unwrap();
+        let seen = s.last_seen;
+        s.update_from_event(&heartbeat_with(1, SystemTime::now() - std::time::Duration::from_secs(90_000))).unwrap();
+        assert_eq!(s.last_seen, seen);
+        s.last_seen = seen + 1_000_000; // written by an earlier version, from a gateway clock that ran ahead
+        s.update_from_event(&alarm_event(0)).unwrap();
+        assert!(s.last_seen <= unix_secs(SystemTime::now()));
     }
 
     // --- Auto-upgrade tests ---
@@ -2035,6 +2142,7 @@ mod tests {
             event_type: 0xA1,
             data: TelemetryData::Heartbeat {
                 battery: 90,
+                state: 0,
                 rssi: -60,
                 die_temperature_c: 20,
                 event_sequence: 1,
