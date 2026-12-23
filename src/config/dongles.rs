@@ -37,6 +37,11 @@ impl DonglesConfig {
             fs::create_dir_all(parent)?;
         }
 
+        // Never replace a file that cannot be read: it holds what the user wrote.
+        if let Err(e) = Self::load_from_yaml(path) {
+            return Err(format!("{} cannot be read, so it was not changed. Correct it first: {}", path.display(), e).into());
+        }
+
         let tmp_path = path.with_extension("tmp");
 
         {

@@ -67,6 +67,22 @@ pub struct SystemState {
 }
 
 impl SystemState {
+    /// Loads the state; a file that cannot be read is moved aside and an empty
+    /// state is returned. An error means that it could not be moved either.
+    pub fn load_or_set_aside<P: AsRef<Path>>(path: P) -> Result<Self, Box<dyn std::error::Error>> {
+        let path = path.as_ref();
+        Self::load_from_yaml(path).or_else(|e| {
+            let kept = super::set_aside(path).map_err(|m| format!("{}: {} (and moving it aside failed: {})", path.display(), e, m))?;
+            tracing::error!(
+                "Could not read {}: {}. Starting without the saved sensor states; the file is kept as {}.",
+                path.display(),
+                e,
+                kept.display()
+            );
+            Ok(Self::default())
+        })
+    }
+
     pub fn load_from_yaml<P: AsRef<Path>>(path: P) -> Result<Self, Box<dyn std::error::Error>> {
         if !path.as_ref().exists() {
             return Ok(SystemState::default());
