@@ -32,6 +32,7 @@ RUN mkdir src && \
     rm -rf src
 
 # Copy actual source and build
+COPY build.rs ./
 COPY src/ src/
 RUN touch src/main.rs src/lib.rs && \
     xx-cargo build --release --bin wyzesense2mqtt-rs && \
