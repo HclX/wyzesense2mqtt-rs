@@ -831,6 +831,8 @@ impl Firmware {
                 "motion-v1" => Some(crate::protocol::ows::board_id_of("wyze_motion_v1")),
                 "leak-v2" => Some(crate::protocol::ows::board_id_of("wyze_leak")),
                 "climate-v2" => Some(crate::protocol::ows::board_id_of("wyze_climate")),
+                "contact-v2" => Some(crate::protocol::ows::board_id_of("wyze_contact_v2")),
+                "motion-v2" => Some(crate::protocol::ows::board_id_of("wyze_motion_v2")),
                 "launchpad" => Some(crate::protocol::ows::board_id_of("launchxl_cc1310")),
                 _ => None,
             });
