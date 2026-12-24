@@ -483,6 +483,18 @@ pub const KNOWN_BOARDS: &[BoardSpec] = &[
         product: "sensor-climate-v2",
     },
     BoardSpec {
+        firmware_name: "Wyze Sense v2 contact",
+        slug: "wyze_contact_v2",
+        short_name: Some("contact-v2"),
+        product: "sensor-contact-v2",
+    },
+    BoardSpec {
+        firmware_name: "Wyze Sense v2 motion",
+        slug: "wyze_motion_v2",
+        short_name: Some("motion-v2"),
+        product: "sensor-motion-v2",
+    },
+    BoardSpec {
         firmware_name: "LAUNCHXL-CC1310",
         slug: "launchxl_cc1310",
         short_name: Some("launchpad"),
@@ -1103,6 +1115,22 @@ mod tests {
         assert_eq!(board_name_of(climate_id), Some("wyze_climate"));
         assert_eq!(product_of_board_id(climate_id), Some("sensor-climate-v2"));
         assert_eq!(short_board_name("wyze_climate"), Some("climate-v2"));
+
+        assert_eq!(board_id_of("Wyze Sense v2 contact"), 0xBD04_1444);
+        assert_eq!(board_id_of("wyze_contact_v2"), 0xBD04_1444);
+        assert_eq!(board_id_of("contact-v2"), 0xBD04_1444);
+        assert_eq!(board_id_of("sensor-contact-v2"), 0xBD04_1444);
+        assert_eq!(board_name_of(0xBD04_1444), Some("wyze_contact_v2"));
+        assert_eq!(product_of_board_id(0xBD04_1444), Some("sensor-contact-v2"));
+        assert_eq!(short_board_name("wyze_contact_v2"), Some("contact-v2"));
+
+        assert_eq!(board_id_of("Wyze Sense v2 motion"), 0x47EE_9F39);
+        assert_eq!(board_id_of("wyze_motion_v2"), 0x47EE_9F39);
+        assert_eq!(board_id_of("motion-v2"), 0x47EE_9F39);
+        assert_eq!(board_id_of("sensor-motion-v2"), 0x47EE_9F39);
+        assert_eq!(board_name_of(0x47EE_9F39), Some("wyze_motion_v2"));
+        assert_eq!(product_of_board_id(0x47EE_9F39), Some("sensor-motion-v2"));
+        assert_eq!(short_board_name("wyze_motion_v2"), Some("motion-v2"));
 
         assert_eq!(board_id_of("LAUNCHXL-CC1310"), 0x8A28_DA17);
         assert_eq!(board_id_of("launchxl_cc1310"), 0x8A28_DA17);

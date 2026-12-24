@@ -1983,6 +1983,8 @@
                                 <option value="sensor-motion-v1">sensor-motion-v1 (Slot A + B)</option>
                                 <option value="sensor-leak-v2">sensor-leak-v2 (Slot A + B)</option>
                                 <option value="sensor-climate-v2">sensor-climate-v2 (Slot A + B)</option>
+                                <option value="sensor-contact-v2">sensor-contact-v2 (Slot A + B)</option>
+                                <option value="sensor-motion-v2">sensor-motion-v2 (Slot A + B)</option>
                                 <option value="sensor-launchpad">sensor-launchpad (Slot A + B)</option>
                                 <option value="gateway-dongle">gateway-dongle (.bin)</option>
                                 <option value="relay-esp32s3-ota">relay-esp32s3-ota (.bin)</option>
