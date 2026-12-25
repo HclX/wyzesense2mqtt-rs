@@ -197,6 +197,7 @@ static HTML_CONTENT: LazyLock<String> = LazyLock::new(|| {
         .replace("@@STYLE@@", include_str!("static/dashboard.css"))
         .replace("@@VERSION@@", env!("CARGO_PKG_VERSION"))
         .replace("@@GIT_SUFFIX@@", env!("W2M_GIT_SUFFIX"))
+        .replace("@@BUILD_TIME_SUFFIX@@", env!("W2M_BUILD_TIME_SUFFIX"))
         .replace("@@SCRIPT@@", include_str!("static/dashboard.js"))
 });
 
