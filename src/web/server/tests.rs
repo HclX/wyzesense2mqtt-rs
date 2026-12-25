@@ -94,7 +94,7 @@ fn fast_settings() -> BridgeSettings {
 #[test]
 fn dashboard_is_one_page() {
     assert!(!HTML_CONTENT.contains("@@"), "a placeholder was not filled in");
-    assert!(HTML_CONTENT.contains(concat!("v", env!("CARGO_PKG_VERSION"), "</span>")));
+    assert!(HTML_CONTENT.contains(concat!("v", env!("CARGO_PKG_VERSION"), env!("W2M_GIT_SUFFIX"), "</span>")));
     for (tag, inside) in [("style", "body {"), ("script", "function loadDongles(")] {
         let start = HTML_CONTENT.find(&format!("<{tag}>")).expect("opening tag");
         let end = HTML_CONTENT.rfind(&format!("</{tag}>")).expect("closing tag");

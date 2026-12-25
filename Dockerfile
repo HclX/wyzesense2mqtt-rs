@@ -32,9 +32,15 @@ RUN mkdir src && \
     rm -rf src
 
 # Copy actual source and build
+ARG W2M_GIT_SHA=""
+ARG W2M_IS_RELEASE=""
+ARG W2M_BUILD_TIME=""
 COPY build.rs ./
 COPY src/ src/
 RUN touch src/main.rs src/lib.rs && \
+    W2M_GIT_SHA="${W2M_GIT_SHA}" \
+    W2M_IS_RELEASE="${W2M_IS_RELEASE}" \
+    W2M_BUILD_TIME="${W2M_BUILD_TIME}" \
     xx-cargo build --release --bin wyzesense2mqtt-rs && \
     cp target/$(xx-cargo --print-target-triple)/release/wyzesense2mqtt-rs /build/wyzesense2mqtt-rs
 
