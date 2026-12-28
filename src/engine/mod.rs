@@ -605,12 +605,16 @@ impl Engine {
                         Some(ows::SUB_GW_BOOT) => match ows::parse_gw_boot(bytes) {
                             Ok((src, radio_ok)) => {
                                 let gw_mac = shared_dongle_mac.lock().unwrap().clone();
+                                let diag_suffix = ows::parse_gw_boot_diag(bytes)
+                                    .map(|d| format!(", {}", ows::format_gw_boot_diag(&d)))
+                                    .unwrap_or_default();
                                 warn!(
-                                    "Gateway {} booted/reset: source={} ({}), radio_ok={}",
+                                    "Gateway {} booted/reset: source={} ({}), radio_ok={}{}",
                                     gw_mac.as_deref().unwrap_or("unknown"),
                                     src,
                                     ows::reset_source_name(src),
-                                    radio_ok
+                                    radio_ok,
+                                    diag_suffix
                                 );
                                 if let Some(ref mac) = gw_mac {
                                     let evt = DongleEvent {

@@ -754,6 +754,93 @@ pub fn reset_source_name(src: u8) -> &'static str {
     }
 }
 
+/// Human-readable firmware call-site reset reason for extended `OWS_SUB_GW_BOOT` (byte 3).
+pub fn reset_reason_name(reason: u8) -> &'static str {
+    match reason {
+        0 => "NONE",
+        1 => "WDT",
+        2 => "FS_STUCK",
+        3 => "RX_STOP_RX",
+        4 => "RX_STOP_TX",
+        5 => "TX_STUCK",
+        6 => "RX_CHECK",
+        7 => "SW",
+        _ => "UNKNOWN",
+    }
+}
+
+/// Optional extended crash diagnostics carried by `OWS_SUB_GW_BOOT` (4 B, 16 B, or 52 B payload).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GwBootDiag {
+    pub reason: u8,
+    /// `w[0..12]` little-endian snapshot words when present (`p.len() >= 16` gives 3 words; `>= 52` gives 12).
+    pub words: Vec<u32>,
+}
+
+/// Parses optional extended diagnostic bytes from `OWS_SUB_GW_BOOT`.
+/// Returns `None` for legacy 3-byte payloads (`[0x27, reset_source, radio_ok]`).
+pub fn parse_gw_boot_diag(p: &[u8]) -> Option<GwBootDiag> {
+    if p.len() < 4 || p[0] != SUB_GW_BOOT {
+        return None;
+    }
+    let reason = p[3];
+    let n_words = ((p.len() - 4) / 4).min(12);
+    let mut words = Vec::with_capacity(n_words);
+    for i in 0..n_words {
+        let off = 4 + i * 4;
+        words.push(u32::from_le_bytes([p[off], p[off + 1], p[off + 2], p[off + 3]]));
+    }
+    Some(GwBootDiag { reason, words })
+}
+
+/// Formats `GwBootDiag` as a concise single-line log string for crash triage.
+pub fn format_gw_boot_diag(d: &GwBootDiag) -> String {
+    let mut out = format!("reason={} ({})", d.reason, reset_reason_name(d.reason));
+    if d.words.len() >= 3 {
+        let st_before = d.words[0] & 0xFFFF;
+        let st_after = (d.words[0] >> 16) & 0xFFFF;
+        let flags = d.words[1] & 0xFF;
+        let tx_len = (d.words[1] >> 8) & 0xFF;
+        let stop_ms = (d.words[1] >> 16) & 0xFF;
+        let gap_ms = (d.words[1] >> 24) & 0xFF;
+        let since_tx = d.words[2] & 0xFFFF;
+        let last_tx_len = (d.words[2] >> 16) & 0xFF;
+        let cstat = (d.words[2] >> 24) & 0xFF;
+        out.push_str(&format!(
+            " st=0x{:04x}->0x{:04x} cstat=0x{:02x} flags=0x{:02x} tx_len={} gap_ms={} stop_ms={} since_tx={} last_tx_len={}",
+            st_before, st_after, cstat, flags, tx_len, gap_ms, stop_ms, since_tx, last_tx_len
+        ));
+    }
+    if d.words.len() >= 12 {
+        let rf_status = d.words[3] & 0x0F;
+        let pdstat0 = (d.words[3] >> 4) & 0x0F;
+        let rf_pconstr = (d.words[3] >> 8) & 0xFF;
+        let rf_fxn = (d.words[3] >> 16) & 0xFFFF;
+        let qflags = d.words[4] & 0xFF;
+        let inflight = (d.words[4] >> 8) & 0xFF;
+        let cmdfs_st = (d.words[4] >> 16) & 0xFFFF;
+        let setup_st = d.words[5] & 0xFFFF;
+        let ratsync_st = (d.words[5] >> 16) & 0xFFFF;
+        let clk_ticks = d.words[6];
+        let clk_next = d.words[7];
+        let pwrup_timeout = d.words[8];
+        let rtc_now = d.words[9];
+        let rtc_ch0cmp = d.words[10];
+        let b11_lo = d.words[11] & 0xFF;
+        let evf = (d.words[11] >> 8) & 0xFF;
+        let b11_hi = (d.words[11] >> 16) & 0xFFFF;
+        let next_rem = clk_next.wrapping_sub(clk_ticks) as i32;
+        let pwrup_rem = pwrup_timeout.wrapping_sub(clk_ticks) as i32;
+        let cmp_rem = rtc_ch0cmp.wrapping_sub(rtc_now);
+        out.push_str(&format!(
+            " rf_status={} pdstat0=0x{:x} pconstr=0x{:02x} fxn=0x{:04x} qflags=0x{:02x} inflight={} setup=0x{:04x} ratsync=0x{:04x} fs=0x{:04x} clk_next_rem={} pwrup_rem={} rtc=0x{:08x} cmp_rem=0x{:08x} evf=0x{:02x} b11=0x{:02x}/0x{:04x}",
+            rf_status, pdstat0, rf_pconstr, rf_fxn, qflags, inflight, setup_st, ratsync_st, cmdfs_st,
+            next_rem, pwrup_rem, rtc_now, cmp_rem, evf, b11_lo, b11_hi
+        ));
+    }
+    out
+}
+
 /// Request payload for `OWS_SUB_SENSOR_CMD` (`0x28`):
 /// `[0x28, mac(8), seq, op, flags, len, data[0..len]]`.
 pub fn build_sensor_cmd(mac: &str, seq: u8, op: u8, flags: u8, data: &[u8]) -> Result<Vec<u8>, String> {
@@ -1198,5 +1285,24 @@ mod tests {
 
         assert_eq!(parse_gw_boot(&[SUB_GW_BOOT, 7, 1]).unwrap(), (7, true));
         assert_eq!(reset_source_name(7), "WARMRESET_WDT");
+        assert!(parse_gw_boot_diag(&[SUB_GW_BOOT, 7, 1]).is_none());
+
+        // Real 52-byte GW_BOOT payload captured from test dongle 77A85A36 (openwyzesense#231 Event #16).
+        let diag52: [u8; 52] = [
+            0x27, 0x06, 0x01, 0x05, 0x00, 0x00, 0x00, 0x00, 0x34, 0x29, 0x00, 0x21, 0x00, 0x00, 0x03, 0x83, 0x60, 0x00,
+            0x91, 0x87, 0x25, 0x01, 0x00, 0x04, 0x00, 0x34, 0x00, 0x04, 0x4c, 0x48, 0x1c, 0x16, 0x40, 0x4a, 0x1c, 0x16,
+            0x6c, 0x7e, 0x1c, 0x16, 0x06, 0x77, 0x7d, 0x0e, 0x37, 0x78, 0x7d, 0x0e, 0xfe, 0x00, 0x00, 0x04,
+        ];
+        assert_eq!(parse_gw_boot(&diag52).unwrap(), (6, true));
+        let d = parse_gw_boot_diag(&diag52).unwrap();
+        assert_eq!(d.reason, 5);
+        assert_eq!(d.words.len(), 12);
+        let s = format_gw_boot_diag(&d);
+        assert!(s.contains("reason=5 (TX_STUCK)"));
+        assert!(s.contains("st=0x0000->0x0000"));
+        assert!(s.contains("cstat=0x83"));
+        assert!(s.contains("tx_len=41"));
+        assert!(s.contains("rf_status=0"));
+        assert!(s.contains("pwrup_rem=13856"));
     }
 }
