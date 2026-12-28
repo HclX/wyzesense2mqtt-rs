@@ -964,7 +964,11 @@ impl Roaming {
                         info!("Gateway {} coredump init CLEAR deferred by device uptime throttle (<60s)", gateway)
                     }
                     Ok(st) => {
-                        warn!("Gateway {} coredump init CLEAR returned status={}", gateway, ows::coredump_status_name(st))
+                        warn!(
+                            "Gateway {} coredump init CLEAR returned status={}",
+                            gateway,
+                            ows::coredump_status_name(st)
+                        )
                     }
                     Err(e) => warn!("Gateway {} coredump init CLEAR failed: {}", gateway, e),
                 }
@@ -976,7 +980,11 @@ impl Roaming {
         if self.state.lock().unwrap().coredump_seen_sigs.get(gateway).is_some_and(|s| s.contains(&sig)) {
             info!(
                 "Gateway {} coredump matches already-saved signature (build_id={}, reason={}, pc=0x{:08X}, sp=0x{:08X}); skipping download and CLEAR",
-                gateway, info.build_id, ows::coredump_reason_name(info.reason), info.pc, info.sp
+                gateway,
+                info.build_id,
+                ows::coredump_reason_name(info.reason),
+                info.pc,
+                info.sp
             );
             return;
         }
@@ -1034,10 +1042,7 @@ impl Roaming {
             );
             return;
         }
-        let ts = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
+        let ts = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
         let dir = self.coredump_dir();
         if let Err(e) = std::fs::create_dir_all(&dir) {
             warn!("Gateway {} coredump dir {:?} create failed: {}", gateway, dir, e);
