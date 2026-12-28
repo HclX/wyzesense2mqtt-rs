@@ -960,11 +960,11 @@ pub struct CoredumpInfo {
     pub sram_crc32: u32,
     pub uptime_ms: u32,
     pub build_id: String,
+    pub sp: u32,
     pub pc: u32,
     pub lr: u32,
     pub cfsr: u32,
     pub hfsr: u32,
-    pub rtc_now: u32,
     pub rfc_cmdsta: u32,
 }
 
@@ -1018,11 +1018,11 @@ pub fn parse_coredump_info(p: &[u8]) -> Result<Option<CoredumpInfo>, String> {
         sram_crc32: u32::from_be_bytes(p[14..18].try_into().unwrap()),
         uptime_ms: u32::from_be_bytes(p[18..22].try_into().unwrap()),
         build_id,
-        pc: u32::from_be_bytes(p[30..34].try_into().unwrap()),
-        lr: u32::from_be_bytes(p[34..38].try_into().unwrap()),
-        cfsr: u32::from_be_bytes(p[38..42].try_into().unwrap()),
-        hfsr: u32::from_be_bytes(p[42..46].try_into().unwrap()),
-        rtc_now: u32::from_be_bytes(p[46..50].try_into().unwrap()),
+        sp: u32::from_be_bytes(p[30..34].try_into().unwrap()),
+        pc: u32::from_be_bytes(p[34..38].try_into().unwrap()),
+        lr: u32::from_be_bytes(p[38..42].try_into().unwrap()),
+        cfsr: u32::from_be_bytes(p[42..46].try_into().unwrap()),
+        hfsr: u32::from_be_bytes(p[46..50].try_into().unwrap()),
         rfc_cmdsta: u32::from_be_bytes(p[50..54].try_into().unwrap()),
     }))
 }
@@ -1337,11 +1337,11 @@ mod tests {
         p.extend_from_slice(&crc.to_be_bytes());
         p.extend_from_slice(&123_456u32.to_be_bytes());
         p.extend_from_slice(&[0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88]);
+        p.extend_from_slice(&0x2000_4F00u32.to_be_bytes()); // sp
         p.extend_from_slice(&0x0000_1234u32.to_be_bytes()); // pc
         p.extend_from_slice(&0x0000_5678u32.to_be_bytes()); // lr
         p.extend_from_slice(&0x0000_0000u32.to_be_bytes()); // cfsr
         p.extend_from_slice(&0x4000_0000u32.to_be_bytes()); // hfsr
-        p.extend_from_slice(&0x0000_ABCDu32.to_be_bytes()); // rtc_now
         p.extend_from_slice(&0x0000_00FEu32.to_be_bytes()); // rfc_cmdsta
         assert_eq!(p.len(), 54);
 
@@ -1351,6 +1351,7 @@ mod tests {
         assert_eq!(coredump_reason_name(info.reason), "TX_STUCK");
         assert_eq!(info.sram_crc32, crc);
         assert_eq!(info.build_id, "1122334455667788");
+        assert_eq!(info.sp, 0x2000_4F00);
         assert_eq!(info.pc, 0x1234);
         assert_eq!(info.lr, 0x5678);
         assert_eq!(info.rfc_cmdsta, 0xFE);

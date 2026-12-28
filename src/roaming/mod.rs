@@ -633,8 +633,10 @@ struct State {
     /// True once primary_network was loaded from disk, explicitly chosen by the user,
     /// or established by a gateway that already holds paired sensors.
     primary_locked: bool,
-    /// Last time each gateway's flash coredump was auto-cleared by the host (anti-wear throttle).
-    last_coredump_clear: HashMap<String, Instant>,
+    /// Already-saved coredump signatures per gateway: `(build_id, reason, pc, sp)`.
+    coredump_seen_sigs: HashMap<String, HashSet<(String, u8, u32, u32)>>,
+    /// Timestamps of auto-CLEARs sent per gateway within the rolling 24-hour window.
+    coredump_clears_24h: HashMap<String, std::collections::VecDeque<Instant>>,
 }
 
 impl State {
@@ -942,17 +944,27 @@ impl Roaming {
         }
     }
 
-    /// Reads, verifies, archives, and (with a 10-minute host-side cooldown) clears a flash coredump.
+    /// Reads, verifies, archives, and (with deduplication on `(build_id, reason, pc, sp)` and a
+    /// rolling 24-hour auto-CLEAR cap) clears a flash coredump.
     async fn fetch_and_save_coredump(&self, gateway: &str) {
-        const CLEAR_COOLDOWN: Duration = Duration::from_secs(600);
+        const DAILY_CLEAR_CAP: usize = 5;
+        const CLEAR_WINDOW: Duration = Duration::from_secs(24 * 60 * 60);
         let Some(mut engine) = self.engine(gateway).await else { return };
         let info = match engine.ows_coredump_info().await {
             Ok(Some(info)) => info,
             Ok(None) => return,
             Err(_) => return, // older firmware without OWS_SUB_COREDUMP
         };
+        let sig = (info.build_id.clone(), info.reason, info.pc, info.sp);
+        if self.state.lock().unwrap().coredump_seen_sigs.get(gateway).is_some_and(|s| s.contains(&sig)) {
+            info!(
+                "Gateway {} coredump matches already-saved signature (build_id={}, reason={}, pc=0x{:08X}, sp=0x{:08X}); skipping download and CLEAR",
+                gateway, info.build_id, ows::coredump_reason_name(info.reason), info.pc, info.sp
+            );
+            return;
+        }
         warn!(
-            "Gateway {} has flash coredump: reason={} ({}), reset_source={} ({}), uptime={}ms, build_id={}, pc=0x{:08X}, lr=0x{:08X}, total={}B",
+            "Gateway {} has flash coredump: reason={} ({}), reset_source={} ({}), uptime={}ms, build_id={}, sp=0x{:08X}, pc=0x{:08X}, lr=0x{:08X}, total={}B",
             gateway,
             info.reason,
             ows::coredump_reason_name(info.reason),
@@ -960,6 +972,7 @@ impl Roaming {
             ows::reset_source_name(info.reset_source),
             info.uptime_ms,
             info.build_id,
+            info.sp,
             info.pc,
             info.lr,
             info.total_len
@@ -1031,26 +1044,29 @@ impl Roaming {
         let _ = std::fs::write(&meta_path, serde_json::to_string_pretty(&meta).unwrap_or_default());
         info!("Gateway {} coredump verified & saved to {:?}", gateway, bin_path);
 
-        // Host-side anti-wear throttle: never auto-clear more than once per 10 minutes per gateway.
+        // Record signature so identical crashes are not repeatedly downloaded or cleared.
+        self.state.lock().unwrap().coredump_seen_sigs.entry(gateway.to_string()).or_default().insert(sig);
+
+        // Host-side anti-wear throttle: cap auto-CLEARs at DAILY_CLEAR_CAP per rolling 24h window.
         let now = Instant::now();
         let allow_clear = {
-            let st = self.state.lock().unwrap();
-            st.last_coredump_clear
-                .get(gateway)
-                .map(|t| now.duration_since(*t) >= CLEAR_COOLDOWN)
-                .unwrap_or(true)
+            let mut st = self.state.lock().unwrap();
+            let q = st.coredump_clears_24h.entry(gateway.to_string()).or_default();
+            while q.front().is_some_and(|t| now.duration_since(*t) >= CLEAR_WINDOW) {
+                q.pop_front();
+            }
+            q.len() < DAILY_CLEAR_CAP
         };
         if !allow_clear {
             warn!(
-                "Gateway {} coredump saved, skipping auto-CLEAR (within {}s anti-wear cooldown)",
-                gateway,
-                CLEAR_COOLDOWN.as_secs()
+                "Gateway {} coredump saved, skipping auto-CLEAR (reached rolling 24h cap of {})",
+                gateway, DAILY_CLEAR_CAP
             );
             return;
         }
         match engine.ows_coredump_clear(false).await {
             Ok(ows::COREDUMP_ST_OK) => {
-                self.state.lock().unwrap().last_coredump_clear.insert(gateway.to_string(), now);
+                self.state.lock().unwrap().coredump_clears_24h.entry(gateway.to_string()).or_default().push_back(now);
                 info!("Gateway {} coredump slot cleared", gateway);
             }
             Ok(ows::COREDUMP_ST_THROTTLED) => {
