@@ -27,6 +27,22 @@ pub const SUB_GW_BOOT: u8 = 0x27;
 pub const SUB_SENSOR_CMD: u8 = 0x28;
 pub const SUB_SENSOR_CMD_RSP: u8 = 0x29;
 pub const SUB_PROVISION_KEY: u8 = 0x2A;
+pub const SUB_COREDUMP: u8 = 0x2B;
+
+pub const COREDUMP_OP_INFO: u8 = 0x00;
+pub const COREDUMP_OP_READ: u8 = 0x01;
+pub const COREDUMP_OP_CLEAR: u8 = 0x02;
+
+pub const COREDUMP_ST_OK: u8 = 0;
+pub const COREDUMP_ST_EMPTY: u8 = 1;
+pub const COREDUMP_ST_THROTTLED: u8 = 2;
+pub const COREDUMP_ST_FAIL: u8 = 3;
+pub const COREDUMP_ST_RANGE: u8 = 4;
+
+pub const COREDUMP_HDR_LEN: usize = 160;
+pub const COREDUMP_SRAM_LEN: usize = 20 * 1024;
+pub const COREDUMP_TOTAL_LEN: usize = COREDUMP_HDR_LEN + COREDUMP_SRAM_LEN;
+pub const COREDUMP_MAX_READ: u8 = 48;
 
 pub const CMD_CANCEL: u8 = 0x00;
 pub const CMD_PING: u8 = 0x01;
@@ -933,6 +949,114 @@ pub fn decode_tlv_entries(buf: &[u8]) -> Result<Vec<(u8, TlvValue)>, String> {
     Ok(out)
 }
 
+/// Metadata returned by `OWS_SUB_COREDUMP` `INFO` (`[0x2B, 0x00]`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct CoredumpInfo {
+    pub version: u8,
+    pub reason: u8,
+    pub reset_source: u8,
+    pub total_len: u32,
+    pub sram_len: u32,
+    pub sram_crc32: u32,
+    pub uptime_ms: u32,
+    pub build_id: String,
+    pub pc: u32,
+    pub lr: u32,
+    pub cfsr: u32,
+    pub hfsr: u32,
+    pub rtc_now: u32,
+    pub rfc_cmdsta: u32,
+}
+
+pub fn coredump_reason_name(reason: u8) -> &'static str {
+    match reason {
+        0 => "NONE",
+        1 => "WDT",
+        2 => "FS_STUCK",
+        3 => "RX_STOP_RX",
+        4 => "RX_STOP_TX",
+        5 => "TX_STUCK",
+        6 => "RX_CHECK",
+        7 => "HARDFAULT",
+        8 => "SW",
+        _ => "UNKNOWN",
+    }
+}
+
+pub fn coredump_status_name(status: u8) -> &'static str {
+    match status {
+        COREDUMP_ST_OK => "OK",
+        COREDUMP_ST_EMPTY => "EMPTY",
+        COREDUMP_ST_THROTTLED => "THROTTLED",
+        COREDUMP_ST_FAIL => "FAIL",
+        COREDUMP_ST_RANGE => "RANGE",
+        _ => "UNKNOWN",
+    }
+}
+
+pub fn build_coredump_info() -> Vec<u8> {
+    vec![SUB_COREDUMP, COREDUMP_OP_INFO]
+}
+
+pub fn parse_coredump_info(p: &[u8]) -> Result<Option<CoredumpInfo>, String> {
+    if p.len() < 3 || p[0] != SUB_COREDUMP || p[1] != COREDUMP_OP_INFO {
+        return Err(format!("bad coredump info reply: {:02x?}", p));
+    }
+    if p[2] == 0 {
+        return Ok(None);
+    }
+    if p.len() < 54 {
+        return Err(format!("short coredump info reply ({} B): {:02x?}", p.len(), p));
+    }
+    let build_id = p[22..30].iter().map(|b| format!("{:02x}", b)).collect();
+    Ok(Some(CoredumpInfo {
+        version: p[3],
+        reason: p[4],
+        reset_source: p[5],
+        total_len: u32::from_be_bytes(p[6..10].try_into().unwrap()),
+        sram_len: u32::from_be_bytes(p[10..14].try_into().unwrap()),
+        sram_crc32: u32::from_be_bytes(p[14..18].try_into().unwrap()),
+        uptime_ms: u32::from_be_bytes(p[18..22].try_into().unwrap()),
+        build_id,
+        pc: u32::from_be_bytes(p[30..34].try_into().unwrap()),
+        lr: u32::from_be_bytes(p[34..38].try_into().unwrap()),
+        cfsr: u32::from_be_bytes(p[38..42].try_into().unwrap()),
+        hfsr: u32::from_be_bytes(p[42..46].try_into().unwrap()),
+        rtc_now: u32::from_be_bytes(p[46..50].try_into().unwrap()),
+        rfc_cmdsta: u32::from_be_bytes(p[50..54].try_into().unwrap()),
+    }))
+}
+
+pub fn build_coredump_read(offset: u32, len: u8) -> Vec<u8> {
+    let mut p = Vec::with_capacity(7);
+    p.push(SUB_COREDUMP);
+    p.push(COREDUMP_OP_READ);
+    p.extend_from_slice(&offset.to_be_bytes());
+    p.push(len.min(COREDUMP_MAX_READ));
+    p
+}
+
+/// Parses `[0x2B, 0x01, status(1), off_be32(4), data(...)]` -> `(status, offset, data)`.
+pub fn parse_coredump_read(p: &[u8]) -> Result<(u8, u32, Vec<u8>), String> {
+    if p.len() < 7 || p[0] != SUB_COREDUMP || p[1] != COREDUMP_OP_READ {
+        return Err(format!("bad coredump read reply: {:02x?}", p));
+    }
+    let st = p[2];
+    let off = u32::from_be_bytes(p[3..7].try_into().unwrap());
+    Ok((st, off, p[7..].to_vec()))
+}
+
+pub fn build_coredump_clear(force: bool) -> Vec<u8> {
+    vec![SUB_COREDUMP, COREDUMP_OP_CLEAR, u8::from(force)]
+}
+
+pub fn parse_coredump_clear(p: &[u8]) -> Result<u8, String> {
+    if p.len() < 3 || p[0] != SUB_COREDUMP || p[1] != COREDUMP_OP_CLEAR {
+        return Err(format!("bad coredump clear reply: {:02x?}", p));
+    }
+    Ok(p[2])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1198,5 +1322,48 @@ mod tests {
 
         assert_eq!(parse_gw_boot(&[SUB_GW_BOOT, 7, 1]).unwrap(), (7, true));
         assert_eq!(reset_source_name(7), "WARMRESET_WDT");
+    }
+
+    #[test]
+    fn coredump_roundtrip_and_crc() {
+        assert_eq!(build_coredump_info(), vec![SUB_COREDUMP, COREDUMP_OP_INFO]);
+        assert!(parse_coredump_info(&[SUB_COREDUMP, COREDUMP_OP_INFO, 0]).unwrap().is_none());
+
+        let sram = vec![0xA5u8; COREDUMP_SRAM_LEN];
+        let crc = crc32_ieee(&sram);
+        let mut p = vec![SUB_COREDUMP, COREDUMP_OP_INFO, 1, 1, 5, 7];
+        p.extend_from_slice(&(COREDUMP_TOTAL_LEN as u32).to_be_bytes());
+        p.extend_from_slice(&(COREDUMP_SRAM_LEN as u32).to_be_bytes());
+        p.extend_from_slice(&crc.to_be_bytes());
+        p.extend_from_slice(&123_456u32.to_be_bytes());
+        p.extend_from_slice(&[0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88]);
+        p.extend_from_slice(&0x0000_1234u32.to_be_bytes()); // pc
+        p.extend_from_slice(&0x0000_5678u32.to_be_bytes()); // lr
+        p.extend_from_slice(&0x0000_0000u32.to_be_bytes()); // cfsr
+        p.extend_from_slice(&0x4000_0000u32.to_be_bytes()); // hfsr
+        p.extend_from_slice(&0x0000_ABCDu32.to_be_bytes()); // rtc_now
+        p.extend_from_slice(&0x0000_00FEu32.to_be_bytes()); // rfc_cmdsta
+        assert_eq!(p.len(), 54);
+
+        let info = parse_coredump_info(&p).unwrap().unwrap();
+        assert_eq!(info.version, 1);
+        assert_eq!(info.reason, 5);
+        assert_eq!(coredump_reason_name(info.reason), "TX_STUCK");
+        assert_eq!(info.sram_crc32, crc);
+        assert_eq!(info.build_id, "1122334455667788");
+        assert_eq!(info.pc, 0x1234);
+        assert_eq!(info.lr, 0x5678);
+        assert_eq!(info.rfc_cmdsta, 0xFE);
+
+        let req = build_coredump_read(160, 64);
+        assert_eq!(req, vec![SUB_COREDUMP, COREDUMP_OP_READ, 0, 0, 0, 160, COREDUMP_MAX_READ]);
+        let mut rsp = vec![SUB_COREDUMP, COREDUMP_OP_READ, COREDUMP_ST_OK, 0, 0, 0, 160];
+        rsp.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
+        let (st, off, data) = parse_coredump_read(&rsp).unwrap();
+        assert_eq!((st, off, data), (COREDUMP_ST_OK, 160, vec![0xDE, 0xAD, 0xBE, 0xEF]));
+
+        assert_eq!(build_coredump_clear(false), vec![SUB_COREDUMP, COREDUMP_OP_CLEAR, 0]);
+        assert_eq!(parse_coredump_clear(&[SUB_COREDUMP, COREDUMP_OP_CLEAR, COREDUMP_ST_THROTTLED]).unwrap(), 2);
+        assert_eq!(coredump_status_name(COREDUMP_ST_THROTTLED), "THROTTLED");
     }
 }
