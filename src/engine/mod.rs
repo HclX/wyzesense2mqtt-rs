@@ -1063,7 +1063,7 @@ impl Engine {
     }
 
     /// Queries whether the gateway has a saved flash coredump (`OWS_SUB_COREDUMP`, `INFO`).
-    pub async fn ows_coredump_info(&mut self) -> Result<Option<ows::CoredumpInfo>> {
+    pub async fn ows_coredump_info(&mut self) -> Result<ows::CoredumpInfoReply> {
         let p = self.ows_command(ows::build_coredump_info(), OWS_TIMEOUT).await?;
         ows::parse_coredump_info(&p).map_err(|e| Error::new(ErrorKind::InvalidData, e))
     }

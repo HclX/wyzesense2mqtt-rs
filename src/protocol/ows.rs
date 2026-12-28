@@ -994,22 +994,39 @@ pub fn coredump_status_name(status: u8) -> &'static str {
     }
 }
 
+pub const COREDUMP_INFO_EMPTY: u8 = 0;
+pub const COREDUMP_INFO_PRESENT: u8 = 1;
+pub const COREDUMP_INFO_DIRTY: u8 = 2;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CoredumpInfoReply {
+    Empty,
+    Present(CoredumpInfo),
+    Dirty,
+}
+
 pub fn build_coredump_info() -> Vec<u8> {
     vec![SUB_COREDUMP, COREDUMP_OP_INFO]
 }
 
-pub fn parse_coredump_info(p: &[u8]) -> Result<Option<CoredumpInfo>, String> {
+pub fn parse_coredump_info(p: &[u8]) -> Result<CoredumpInfoReply, String> {
     if p.len() < 3 || p[0] != SUB_COREDUMP || p[1] != COREDUMP_OP_INFO {
         return Err(format!("bad coredump info reply: {:02x?}", p));
     }
-    if p[2] == 0 {
-        return Ok(None);
+    if p[2] == COREDUMP_INFO_EMPTY {
+        return Ok(CoredumpInfoReply::Empty);
+    }
+    if p[2] == COREDUMP_INFO_DIRTY {
+        return Ok(CoredumpInfoReply::Dirty);
+    }
+    if p[2] != COREDUMP_INFO_PRESENT {
+        return Err(format!("unknown coredump info state {}: {:02x?}", p[2], p));
     }
     if p.len() < 54 {
         return Err(format!("short coredump info reply ({} B): {:02x?}", p.len(), p));
     }
     let build_id = p[22..30].iter().map(|b| format!("{:02x}", b)).collect();
-    Ok(Some(CoredumpInfo {
+    Ok(CoredumpInfoReply::Present(CoredumpInfo {
         version: p[3],
         reason: p[4],
         reset_source: p[5],
@@ -1327,7 +1344,8 @@ mod tests {
     #[test]
     fn coredump_roundtrip_and_crc() {
         assert_eq!(build_coredump_info(), vec![SUB_COREDUMP, COREDUMP_OP_INFO]);
-        assert!(parse_coredump_info(&[SUB_COREDUMP, COREDUMP_OP_INFO, 0]).unwrap().is_none());
+        assert_eq!(parse_coredump_info(&[SUB_COREDUMP, COREDUMP_OP_INFO, 0]).unwrap(), CoredumpInfoReply::Empty);
+        assert_eq!(parse_coredump_info(&[SUB_COREDUMP, COREDUMP_OP_INFO, 2]).unwrap(), CoredumpInfoReply::Dirty);
 
         let sram = vec![0xA5u8; COREDUMP_SRAM_LEN];
         let crc = crc32_ieee(&sram);
@@ -1345,7 +1363,9 @@ mod tests {
         p.extend_from_slice(&0x0000_00FEu32.to_be_bytes()); // rfc_cmdsta
         assert_eq!(p.len(), 54);
 
-        let info = parse_coredump_info(&p).unwrap().unwrap();
+        let CoredumpInfoReply::Present(info) = parse_coredump_info(&p).unwrap() else {
+            panic!("expected Present");
+        };
         assert_eq!(info.version, 1);
         assert_eq!(info.reason, 5);
         assert_eq!(coredump_reason_name(info.reason), "TX_STUCK");

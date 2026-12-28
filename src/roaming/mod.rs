@@ -951,8 +951,25 @@ impl Roaming {
         const CLEAR_WINDOW: Duration = Duration::from_secs(24 * 60 * 60);
         let Some(mut engine) = self.engine(gateway).await else { return };
         let info = match engine.ows_coredump_info().await {
-            Ok(Some(info)) => info,
-            Ok(None) => return,
+            Ok(ows::CoredumpInfoReply::Present(info)) => info,
+            Ok(ows::CoredumpInfoReply::Empty) => return,
+            Ok(ows::CoredumpInfoReply::Dirty) => {
+                warn!(
+                    "Gateway {} coredump slot is dirty/unerased (no valid magic); requesting one-time CLEAR to initialize pages 24..29",
+                    gateway
+                );
+                match engine.ows_coredump_clear(false).await {
+                    Ok(ows::COREDUMP_ST_OK) => info!("Gateway {} coredump slot initialized (erased to 0xFF)", gateway),
+                    Ok(ows::COREDUMP_ST_THROTTLED) => {
+                        info!("Gateway {} coredump init CLEAR deferred by device uptime throttle (<60s)", gateway)
+                    }
+                    Ok(st) => {
+                        warn!("Gateway {} coredump init CLEAR returned status={}", gateway, ows::coredump_status_name(st))
+                    }
+                    Err(e) => warn!("Gateway {} coredump init CLEAR failed: {}", gateway, e),
+                }
+                return;
+            }
             Err(_) => return, // older firmware without OWS_SUB_COREDUMP
         };
         let sig = (info.build_id.clone(), info.reason, info.pc, info.sp);
