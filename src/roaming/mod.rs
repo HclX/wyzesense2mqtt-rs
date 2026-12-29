@@ -633,6 +633,10 @@ struct State {
     /// True once primary_network was loaded from disk, explicitly chosen by the user,
     /// or established by a gateway that already holds paired sensors.
     primary_locked: bool,
+    /// Already-saved coredump signatures per gateway: `(build_id, reason, pc, sp)`.
+    coredump_seen_sigs: HashMap<String, HashSet<(String, u8, u32, u32)>>,
+    /// Timestamps of auto-CLEARs sent per gateway within the rolling 24-hour window.
+    coredump_clears_24h: HashMap<String, std::collections::VecDeque<Instant>>,
 }
 
 impl State {
@@ -929,7 +933,174 @@ impl Roaming {
                 Err(e) => warn!("Re-pushing secured-link key to {} after GW_BOOT failed: {}", gateway, e),
             }
         }
+        self.fetch_and_save_coredump(gateway).await;
         let _ = self.broadcast_tx.send(());
+    }
+
+    fn coredump_dir(&self) -> std::path::PathBuf {
+        match self.cfg.owners_path.as_ref().and_then(|p| p.parent()) {
+            Some(dir) if !dir.as_os_str().is_empty() => dir.join("coredumps"),
+            _ => std::path::PathBuf::from("state/coredumps"),
+        }
+    }
+
+    /// Reads, verifies, archives, and (with deduplication on `(build_id, reason, pc, sp)` and a
+    /// rolling 24-hour auto-CLEAR cap) clears a flash coredump.
+    async fn fetch_and_save_coredump(&self, gateway: &str) {
+        const DAILY_CLEAR_CAP: usize = 5;
+        const CLEAR_WINDOW: Duration = Duration::from_secs(24 * 60 * 60);
+        let Some(mut engine) = self.engine(gateway).await else { return };
+        let info = match engine.ows_coredump_info().await {
+            Ok(ows::CoredumpInfoReply::Present(info)) => info,
+            Ok(ows::CoredumpInfoReply::Empty) => return,
+            Ok(ows::CoredumpInfoReply::Dirty) => {
+                warn!(
+                    "Gateway {} coredump slot is dirty/unerased (no valid magic); requesting one-time CLEAR to initialize pages 24..29",
+                    gateway
+                );
+                match engine.ows_coredump_clear(false).await {
+                    Ok(ows::COREDUMP_ST_OK) => info!("Gateway {} coredump slot initialized (erased to 0xFF)", gateway),
+                    Ok(ows::COREDUMP_ST_THROTTLED) => {
+                        info!("Gateway {} coredump init CLEAR deferred by device uptime throttle (<60s)", gateway)
+                    }
+                    Ok(st) => {
+                        warn!(
+                            "Gateway {} coredump init CLEAR returned status={}",
+                            gateway,
+                            ows::coredump_status_name(st)
+                        )
+                    }
+                    Err(e) => warn!("Gateway {} coredump init CLEAR failed: {}", gateway, e),
+                }
+                return;
+            }
+            Err(_) => return, // older firmware without OWS_SUB_COREDUMP
+        };
+        let sig = (info.build_id.clone(), info.reason, info.pc, info.sp);
+        if self.state.lock().unwrap().coredump_seen_sigs.get(gateway).is_some_and(|s| s.contains(&sig)) {
+            info!(
+                "Gateway {} coredump matches already-saved signature (build_id={}, reason={}, pc=0x{:08X}, sp=0x{:08X}); skipping download and CLEAR",
+                gateway,
+                info.build_id,
+                ows::coredump_reason_name(info.reason),
+                info.pc,
+                info.sp
+            );
+            return;
+        }
+        warn!(
+            "Gateway {} has flash coredump: reason={} ({}), reset_source={} ({}), uptime={}ms, build_id={}, sp=0x{:08X}, pc=0x{:08X}, lr=0x{:08X}, total={}B",
+            gateway,
+            info.reason,
+            ows::coredump_reason_name(info.reason),
+            info.reset_source,
+            ows::reset_source_name(info.reset_source),
+            info.uptime_ms,
+            info.build_id,
+            info.sp,
+            info.pc,
+            info.lr,
+            info.total_len
+        );
+        if info.total_len as usize != ows::COREDUMP_TOTAL_LEN || info.sram_len as usize != ows::COREDUMP_SRAM_LEN {
+            warn!(
+                "Gateway {} coredump unexpected size (total={}, sram={}); skipping download",
+                gateway, info.total_len, info.sram_len
+            );
+            return;
+        }
+        let mut buf = Vec::with_capacity(info.total_len as usize);
+        let mut off = 0u32;
+        while off < info.total_len {
+            let want = (info.total_len - off).min(ows::COREDUMP_MAX_READ as u32) as u8;
+            match engine.ows_coredump_read(off, want).await {
+                Ok((ows::COREDUMP_ST_OK, got_off, data)) if got_off == off && !data.is_empty() => {
+                    off += data.len() as u32;
+                    buf.extend_from_slice(&data);
+                }
+                Ok((st, _, _)) => {
+                    warn!(
+                        "Gateway {} coredump read aborted at off={} (status={})",
+                        gateway,
+                        off,
+                        ows::coredump_status_name(st)
+                    );
+                    return;
+                }
+                Err(e) => {
+                    warn!("Gateway {} coredump read failed at off={}: {}", gateway, off, e);
+                    return;
+                }
+            }
+        }
+        let sram_end = ows::COREDUMP_HDR_LEN + ows::COREDUMP_SRAM_LEN;
+        let calc_crc = ows::crc32_ieee(&buf[ows::COREDUMP_HDR_LEN..sram_end]);
+        if calc_crc != info.sram_crc32 {
+            warn!(
+                "Gateway {} coredump CRC mismatch (got 0x{:08X}, expected 0x{:08X}); NOT clearing slot",
+                gateway, calc_crc, info.sram_crc32
+            );
+            return;
+        }
+        let ts = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let dir = self.coredump_dir();
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            warn!("Gateway {} coredump dir {:?} create failed: {}", gateway, dir, e);
+            return;
+        }
+        let base = format!("{}-{}", gateway, ts);
+        let bin_path = dir.join(format!("{}.bin", base));
+        let meta_path = dir.join(format!("{}.json", base));
+        if let Err(e) = std::fs::write(&bin_path, &buf) {
+            warn!("Gateway {} coredump save to {:?} failed: {}", gateway, bin_path, e);
+            return;
+        }
+        let meta = serde_json::json!({
+            "gateway": gateway,
+            "captured_unix": ts,
+            "reason_name": ows::coredump_reason_name(info.reason),
+            "reset_source_name": ows::reset_source_name(info.reset_source),
+            "info": info,
+            "bin_file": bin_path.file_name().and_then(|s| s.to_str()).unwrap_or(""),
+        });
+        let _ = std::fs::write(&meta_path, serde_json::to_string_pretty(&meta).unwrap_or_default());
+        info!("Gateway {} coredump verified & saved to {:?}", gateway, bin_path);
+
+        // Record signature so identical crashes are not repeatedly downloaded or cleared.
+        self.state.lock().unwrap().coredump_seen_sigs.entry(gateway.to_string()).or_default().insert(sig);
+
+        // Host-side anti-wear throttle: cap auto-CLEARs at DAILY_CLEAR_CAP per rolling 24h window.
+        let now = Instant::now();
+        let allow_clear = {
+            let mut st = self.state.lock().unwrap();
+            let q = st.coredump_clears_24h.entry(gateway.to_string()).or_default();
+            while q.front().is_some_and(|t| now.duration_since(*t) >= CLEAR_WINDOW) {
+                q.pop_front();
+            }
+            q.len() < DAILY_CLEAR_CAP
+        };
+        if !allow_clear {
+            warn!(
+                "Gateway {} coredump saved, skipping auto-CLEAR (reached rolling 24h cap of {})",
+                gateway, DAILY_CLEAR_CAP
+            );
+            return;
+        }
+        match engine.ows_coredump_clear(false).await {
+            Ok(ows::COREDUMP_ST_OK) => {
+                self.state.lock().unwrap().coredump_clears_24h.entry(gateway.to_string()).or_default().push_back(now);
+                info!("Gateway {} coredump slot cleared", gateway);
+            }
+            Ok(ows::COREDUMP_ST_THROTTLED) => {
+                info!("Gateway {} coredump CLEAR deferred by device uptime throttle (<60s)", gateway);
+            }
+            Ok(st) => {
+                warn!("Gateway {} coredump CLEAR returned status={}", gateway, ows::coredump_status_name(st));
+            }
+            Err(e) => {
+                warn!("Gateway {} coredump CLEAR failed: {}", gateway, e);
+            }
+        }
     }
 
     fn primary_path(&self) -> Option<std::path::PathBuf> {

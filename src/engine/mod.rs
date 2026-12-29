@@ -1062,6 +1062,25 @@ impl Engine {
         ows::parse_flags(&p).map_err(|e| Error::new(ErrorKind::InvalidData, e))
     }
 
+    /// Queries whether the gateway has a saved flash coredump (`OWS_SUB_COREDUMP`, `INFO`).
+    pub async fn ows_coredump_info(&mut self) -> Result<ows::CoredumpInfoReply> {
+        let p = self.ows_command(ows::build_coredump_info(), OWS_TIMEOUT).await?;
+        ows::parse_coredump_info(&p).map_err(|e| Error::new(ErrorKind::InvalidData, e))
+    }
+
+    /// Reads up to `COREDUMP_MAX_READ` bytes from the saved flash coredump (`OWS_SUB_COREDUMP`, `READ`).
+    pub async fn ows_coredump_read(&mut self, offset: u32, len: u8) -> Result<(u8, u32, Vec<u8>)> {
+        let p = self.ows_command(ows::build_coredump_read(offset, len), OWS_TIMEOUT).await?;
+        ows::parse_coredump_read(&p).map_err(|e| Error::new(ErrorKind::InvalidData, e))
+    }
+
+    /// Clears the saved flash coredump (`OWS_SUB_COREDUMP`, `CLEAR`).
+    /// Device enforces minimum uptime throttle unless `force` is true.
+    pub async fn ows_coredump_clear(&mut self, force: bool) -> Result<u8> {
+        let p = self.ows_command(ows::build_coredump_clear(force), OWS_TIMEOUT).await?;
+        ows::parse_coredump_clear(&p).map_err(|e| Error::new(ErrorKind::InvalidData, e))
+    }
+
     /// Pushes (if `Some`) or queries (if `None`) the gateway's RAM-only secured-link
     /// network key (`OWS_SUB_NET_KEY`, `0x07`). Returns whether the gateway holds a key.
     pub async fn ows_net_key(&mut self, key: Option<[u8; 16]>) -> Result<bool> {
