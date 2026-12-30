@@ -526,7 +526,11 @@ fn report_rssi(evt: &DongleEvent) -> Option<i8> {
         TelemetryData::OwsInfo(info) => Some(info.rssi),
         TelemetryData::OwsDebug(dbg) => Some(dbg.rssi),
         TelemetryData::OwsCmdRsp(rsp) => Some(rsp.rssi),
-        _ => None,
+        TelemetryData::UnknownEvent(_)
+        | TelemetryData::Scanned { .. }
+        | TelemetryData::Paired { .. }
+        | TelemetryData::GwBoot { .. }
+        | TelemetryData::Offline => None,
     }
 }
 
@@ -538,11 +542,16 @@ fn set_report_rssi(evt: &mut DongleEvent, to: i8) {
         | TelemetryData::Climate { rssi, .. }
         | TelemetryData::AlarmData { rssi, .. }
         | TelemetryData::Leak { rssi, .. }
-        | TelemetryData::Keypad { rssi, .. } => *rssi = to,
+        | TelemetryData::Keypad { rssi, .. }
+        | TelemetryData::OverheardSealed { rssi, .. } => *rssi = to,
         TelemetryData::OwsInfo(info) => info.rssi = to,
         TelemetryData::OwsDebug(dbg) => dbg.rssi = to,
         TelemetryData::OwsCmdRsp(rsp) => rsp.rssi = to,
-        _ => {}
+        TelemetryData::UnknownEvent(_)
+        | TelemetryData::Scanned { .. }
+        | TelemetryData::Paired { .. }
+        | TelemetryData::GwBoot { .. }
+        | TelemetryData::Offline => {}
     }
 }
 
@@ -1932,12 +1941,12 @@ impl Roaming {
         let at = evt.timestamp.duration_since(std::time::SystemTime::UNIX_EPOCH).unwrap_or_default().as_secs();
         let mut actions: Vec<Action> = st.settle(now, &self.cfg).into_iter().map(Action::Handover).collect();
         let mut duplicate = false;
+        let own = evt.overheard_short.is_none();
+        if own {
+            st.tracker.mark_sealed_delivered(&evt.mac, &owner);
+        }
         if let Some(rssi) = raw_rssi {
-            let own = evt.overheard_short.is_none();
             st.tracker.record(&evt.mac, &gateway, rssi, now);
-            if own {
-                st.tracker.mark_sealed_delivered(&evt.mac, &owner);
-            }
             if let Some((key, counter)) = report_key(&evt) {
                 let is_overheard_sealed = matches!(evt.data, TelemetryData::OverheardSealed { .. });
                 let pinned = st.ota_pinned.contains_key(&evt.mac);

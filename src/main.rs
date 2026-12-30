@@ -386,59 +386,61 @@ async fn run_daemon(
 
     // Route A: MQTT Broker Gateway (if enabled)
     let mut mqtt_gateway_handle = None;
-    if config.mqtt.enabled {
-        if let Some(ref host) = config.mqtt.host {
-            info!("MQTT Gateway is enabled. Connecting to broker at {}:{}...", host, config.mqtt.port);
-            let mut mqtt_options = rumqttc::v5::MqttOptions::new("wyzesensers_daemon", host, config.mqtt.port);
-            if let (Some(user), Some(pass)) = (&config.mqtt.username, &config.mqtt.password) {
-                mqtt_options.set_credentials(user, pass);
-            }
-
-            // Set Last Will and Testament for bridge status with a 10 minute Will Delay
-            let status_topic = format!("{}/status", config.mqtt.self_topic_root);
-
-            let last_will_props = rumqttc::v5::mqttbytes::v5::LastWillProperties {
-                delay_interval: Some(600), // 10 minutes delay!
-                payload_format_indicator: None,
-                message_expiry_interval: None,
-                content_type: None,
-                response_topic: None,
-                correlation_data: None,
-                user_properties: Vec::new(),
-            };
-
-            let last_will = rumqttc::v5::mqttbytes::v5::LastWill::new(
-                status_topic,
-                "offline",
-                rumqttc::v5::mqttbytes::QoS::AtLeastOnce,
-                true, // retain
-                Some(last_will_props),
-            );
-
-            mqtt_options.set_last_will(last_will);
-
-            let gateway = MqttGateway::new(
-                mqtt_options,
-                event_rx, // Consumes event receiver
-                dongle_status_rx,
-                gateway_cmd_tx,
-                config.mqtt.self_topic_root.clone(),
-                Arc::clone(&sensor_manager),
-                broadcast_tx.clone(),
-                Arc::clone(&engines),
-            )
-            .with_keypad(&config.keypad);
-
-            // Spawn MQTT bridge in background
-            let handle = tokio::spawn(async move {
-                if let Err(e) = gateway.run().await {
-                    error!("MQTT Gateway encountered an error: {}", e);
-                }
-            });
-            mqtt_gateway_handle = Some(handle);
+    if let Some(host) = config.mqtt.host.as_ref().filter(|_| config.mqtt.enabled) {
+        info!("MQTT Gateway is enabled. Connecting to broker at {}:{}...", host, config.mqtt.port);
+        let mut mqtt_options = rumqttc::v5::MqttOptions::new("wyzesensers_daemon", host, config.mqtt.port);
+        if let (Some(user), Some(pass)) = (&config.mqtt.username, &config.mqtt.password) {
+            mqtt_options.set_credentials(user, pass);
         }
+
+        // Set Last Will and Testament for bridge status with a 10 minute Will Delay
+        let status_topic = format!("{}/status", config.mqtt.self_topic_root);
+
+        let last_will_props = rumqttc::v5::mqttbytes::v5::LastWillProperties {
+            delay_interval: Some(600), // 10 minutes delay!
+            payload_format_indicator: None,
+            message_expiry_interval: None,
+            content_type: None,
+            response_topic: None,
+            correlation_data: None,
+            user_properties: Vec::new(),
+        };
+
+        let last_will = rumqttc::v5::mqttbytes::v5::LastWill::new(
+            status_topic,
+            "offline",
+            rumqttc::v5::mqttbytes::QoS::AtLeastOnce,
+            true, // retain
+            Some(last_will_props),
+        );
+
+        mqtt_options.set_last_will(last_will);
+
+        let gateway = MqttGateway::new(
+            mqtt_options,
+            event_rx, // Consumes event receiver
+            dongle_status_rx,
+            gateway_cmd_tx,
+            config.mqtt.self_topic_root.clone(),
+            Arc::clone(&sensor_manager),
+            broadcast_tx.clone(),
+            Arc::clone(&engines),
+        )
+        .with_keypad(&config.keypad);
+
+        // Spawn MQTT bridge in background
+        let handle = tokio::spawn(async move {
+            if let Err(e) = gateway.run().await {
+                error!("MQTT Gateway encountered an error: {}", e);
+            }
+        });
+        mqtt_gateway_handle = Some(handle);
     } else {
-        info!("MQTT Gateway is disabled. Serving Web Control Panel only.");
+        if config.mqtt.enabled {
+            warn!("MQTT Gateway is enabled but mqtt.host is unset; draining events for Web Control Panel only.");
+        } else {
+            info!("MQTT Gateway is disabled. Serving Web Control Panel only.");
+        }
         // Drain the event receiver task and dispatch events to the sensor manager
         let mut drain_rx = event_rx;
         let sensor_manager_drain = Arc::clone(&sensor_manager);

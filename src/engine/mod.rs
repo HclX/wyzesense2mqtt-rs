@@ -53,7 +53,7 @@ pub struct Engine {
     dongle_version: Option<String>,
     exit_tx: Option<oneshot::Sender<()>>,
     auto_verify: Arc<AtomicBool>,
-    sensor_list_tx: Arc<Mutex<Option<mpsc::Sender<String>>>>,
+    sensor_list_tx: Arc<Mutex<Option<mpsc::UnboundedSender<String>>>>,
     is_scanning: Arc<AtomicBool>,
     // Transport metadata for dashboard display
     pub transport_label: String,     // "local" or "bridge"
@@ -446,7 +446,7 @@ impl Engine {
         event_tx: &mpsc::Sender<DongleEvent>,
         transport: &mut GatewayTransport,
         auto_verify_tx: &mpsc::Sender<(String, SensorType, u8)>,
-        sensor_list_tx: &Arc<Mutex<Option<mpsc::Sender<String>>>>,
+        sensor_list_tx: &Arc<Mutex<Option<mpsc::UnboundedSender<String>>>>,
         shared_dongle_mac: &Arc<Mutex<Option<String>>>,
         ota_listener: &OtaListener,
     ) {
@@ -680,7 +680,7 @@ impl Engine {
                 {
                     let list_tx_guard = sensor_list_tx.lock().unwrap();
                     if let Some(tx) = &*list_tx_guard {
-                        let _ = tx.try_send(mac);
+                        let _ = tx.send(mac);
                     }
                 }
             }
@@ -717,8 +717,17 @@ impl Engine {
         timeout: std::time::Duration,
     ) -> Result<Packet> {
         // Held for the whole round trip: see the comment on `cmd_lock`.
-        let _cmd_guard = self.cmd_lock.lock().await;
+        let cmd_lock = Arc::clone(&self.cmd_lock);
+        let _cmd_guard = cmd_lock.lock().await;
+        self.do_command_locked(pkt, expected_response_cmd, timeout).await
+    }
 
+    async fn do_command_locked(
+        &mut self,
+        pkt: Packet,
+        expected_response_cmd: u16,
+        timeout: std::time::Duration,
+    ) -> Result<Packet> {
         let (tx, rx) = oneshot::channel();
 
         {
@@ -947,8 +956,11 @@ impl Engine {
             return Ok(Vec::new());
         }
 
-        // Phase 2: Register receiver channel for streamed 0x5331 responses
-        let (tx, mut rx) = mpsc::channel::<String>(32);
+        // Phase 2: Hold cmd_lock across command dispatch and streamed 0x5331 collection (#37),
+        // and use an unbounded channel so >32 sensors are never dropped.
+        let cmd_lock = Arc::clone(&self.cmd_lock);
+        let _cmd_guard = cmd_lock.lock().await;
+        let (tx, mut rx) = mpsc::unbounded_channel::<String>();
         {
             let mut list_tx = self.sensor_list_tx.lock().unwrap();
             *list_tx = Some(tx);
@@ -958,7 +970,13 @@ impl Engine {
         let pkt = Packet::new_async((commands::CMD_GET_SENSOR_LIST & 0xFF) as u8, vec![count]);
         // The dongle first ACKs 0x5330, then streams individual 0x5331 responses.
         // We wait for the ACK to complete the do_command, then collect from the channel.
-        let _resp = self.do_command(pkt, commands::CMD_GET_SENSOR_LIST).await?;
+        if let Err(e) =
+            self.do_command_locked(pkt, commands::CMD_GET_SENSOR_LIST, tokio::time::Duration::from_secs(5)).await
+        {
+            let mut list_tx = self.sensor_list_tx.lock().unwrap();
+            *list_tx = None;
+            return Err(e);
+        }
 
         // Collect MAC addresses from the channel until we have all of them or timeout
         let mut sensors = Vec::new();
@@ -1051,6 +1069,7 @@ impl Engine {
 
     /// Writes a complete host packet as it is (e.g. built by `ows-host`).
     pub async fn write_raw(&self, bytes: &[u8]) -> Result<()> {
+        let _cmd_guard = self.cmd_lock.lock().await;
         let mut t = self.transport.clone();
         t.write(bytes).await
     }

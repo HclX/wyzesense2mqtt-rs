@@ -1641,7 +1641,9 @@ impl SensorManager {
                     );
                 }
             }
-            let _ = self.save_state_to_disk();
+            if !matches!(event.data, TelemetryData::UnknownEvent(_)) {
+                let _ = self.save_state_to_disk();
+            }
         }
         success
     }
