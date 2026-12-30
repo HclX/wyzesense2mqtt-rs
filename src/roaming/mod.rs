@@ -646,6 +646,8 @@ struct State {
     coredump_seen_sigs: HashMap<String, HashSet<(String, u8, u32, u32)>>,
     /// Timestamps of auto-CLEARs sent per gateway within the rolling 24-hour window.
     coredump_clears_24h: HashMap<String, std::collections::VecDeque<Instant>>,
+    /// Scheduled retry time when a gateway deferred coredump CLEAR with `COREDUMP_ST_THROTTLED`.
+    coredump_clear_retry_at: HashMap<String, Instant>,
 }
 
 impl State {
@@ -953,11 +955,64 @@ impl Roaming {
         }
     }
 
+    /// Attempts a rate-limited `OWS_SUB_COREDUMP CLEAR` (enforcing the rolling 24-hour cap).
+    /// When the gateway replies `COREDUMP_ST_THROTTLED` (uptime < 60 s), schedules a retry from `tick()`.
+    async fn try_clear_coredump(&self, gateway: &str, engine: &mut Engine, context: &str) {
+        const DAILY_CLEAR_CAP: usize = 5;
+        const CLEAR_WINDOW: Duration = Duration::from_secs(24 * 60 * 60);
+        const RETRY_DELAY: Duration = Duration::from_secs(65);
+        let now = Instant::now();
+        let allow_clear = {
+            let mut st = self.state.lock().unwrap();
+            let q = st.coredump_clears_24h.entry(gateway.to_string()).or_default();
+            while q.front().is_some_and(|t| now.duration_since(*t) >= CLEAR_WINDOW) {
+                q.pop_front();
+            }
+            q.len() < DAILY_CLEAR_CAP
+        };
+        if !allow_clear {
+            self.state.lock().unwrap().coredump_clear_retry_at.remove(gateway);
+            warn!(
+                "Gateway {} coredump {} skipped (reached rolling 24h auto-CLEAR cap of {})",
+                gateway, context, DAILY_CLEAR_CAP
+            );
+            return;
+        }
+        match engine.ows_coredump_clear(false).await {
+            Ok(ows::COREDUMP_ST_OK) => {
+                let mut st = self.state.lock().unwrap();
+                st.coredump_clears_24h.entry(gateway.to_string()).or_default().push_back(now);
+                st.coredump_clear_retry_at.remove(gateway);
+                info!("Gateway {} coredump {} completed", gateway, context);
+            }
+            Ok(ows::COREDUMP_ST_EMPTY) => {
+                self.state.lock().unwrap().coredump_clear_retry_at.remove(gateway);
+                info!("Gateway {} coredump {} found slot already empty", gateway, context);
+            }
+            Ok(ows::COREDUMP_ST_THROTTLED) => {
+                let retry_at = Instant::now() + RETRY_DELAY;
+                self.state.lock().unwrap().coredump_clear_retry_at.insert(gateway.to_string(), retry_at);
+                info!(
+                    "Gateway {} coredump {} deferred by device uptime throttle (<60s); retrying in {}s",
+                    gateway,
+                    context,
+                    RETRY_DELAY.as_secs()
+                );
+            }
+            Ok(st) => {
+                self.state.lock().unwrap().coredump_clear_retry_at.remove(gateway);
+                warn!("Gateway {} coredump {} returned status={}", gateway, context, ows::coredump_status_name(st));
+            }
+            Err(e) => {
+                self.state.lock().unwrap().coredump_clear_retry_at.remove(gateway);
+                warn!("Gateway {} coredump {} failed: {}", gateway, context, e);
+            }
+        }
+    }
+
     /// Reads, verifies, archives, and (with deduplication on `(build_id, reason, pc, sp)` and a
     /// rolling 24-hour auto-CLEAR cap) clears a flash coredump.
     async fn fetch_and_save_coredump(&self, gateway: &str) {
-        const DAILY_CLEAR_CAP: usize = 5;
-        const CLEAR_WINDOW: Duration = Duration::from_secs(24 * 60 * 60);
         let Some(mut engine) = self.engine(gateway).await else { return };
         let info = match engine.ows_coredump_info().await {
             Ok(ows::CoredumpInfoReply::Present(info)) => info,
@@ -967,20 +1022,7 @@ impl Roaming {
                     "Gateway {} coredump slot is dirty/unerased (no valid magic); requesting one-time CLEAR to initialize pages 24..29",
                     gateway
                 );
-                match engine.ows_coredump_clear(false).await {
-                    Ok(ows::COREDUMP_ST_OK) => info!("Gateway {} coredump slot initialized (erased to 0xFF)", gateway),
-                    Ok(ows::COREDUMP_ST_THROTTLED) => {
-                        info!("Gateway {} coredump init CLEAR deferred by device uptime throttle (<60s)", gateway)
-                    }
-                    Ok(st) => {
-                        warn!(
-                            "Gateway {} coredump init CLEAR returned status={}",
-                            gateway,
-                            ows::coredump_status_name(st)
-                        )
-                    }
-                    Err(e) => warn!("Gateway {} coredump init CLEAR failed: {}", gateway, e),
-                }
+                self.try_clear_coredump(gateway, &mut engine, "init CLEAR").await;
                 return;
             }
             Err(_) => return, // older firmware without OWS_SUB_COREDUMP
@@ -1078,38 +1120,7 @@ impl Roaming {
         // Record signature so identical crashes are not repeatedly downloaded or cleared.
         self.state.lock().unwrap().coredump_seen_sigs.entry(gateway.to_string()).or_default().insert(sig);
 
-        // Host-side anti-wear throttle: cap auto-CLEARs at DAILY_CLEAR_CAP per rolling 24h window.
-        let now = Instant::now();
-        let allow_clear = {
-            let mut st = self.state.lock().unwrap();
-            let q = st.coredump_clears_24h.entry(gateway.to_string()).or_default();
-            while q.front().is_some_and(|t| now.duration_since(*t) >= CLEAR_WINDOW) {
-                q.pop_front();
-            }
-            q.len() < DAILY_CLEAR_CAP
-        };
-        if !allow_clear {
-            warn!(
-                "Gateway {} coredump saved, skipping auto-CLEAR (reached rolling 24h cap of {})",
-                gateway, DAILY_CLEAR_CAP
-            );
-            return;
-        }
-        match engine.ows_coredump_clear(false).await {
-            Ok(ows::COREDUMP_ST_OK) => {
-                self.state.lock().unwrap().coredump_clears_24h.entry(gateway.to_string()).or_default().push_back(now);
-                info!("Gateway {} coredump slot cleared", gateway);
-            }
-            Ok(ows::COREDUMP_ST_THROTTLED) => {
-                info!("Gateway {} coredump CLEAR deferred by device uptime throttle (<60s)", gateway);
-            }
-            Ok(st) => {
-                warn!("Gateway {} coredump CLEAR returned status={}", gateway, ows::coredump_status_name(st));
-            }
-            Err(e) => {
-                warn!("Gateway {} coredump CLEAR failed: {}", gateway, e);
-            }
-        }
+        self.try_clear_coredump(gateway, &mut engine, "CLEAR").await;
     }
 
     fn primary_path(&self) -> Option<std::path::PathBuf> {
@@ -1636,6 +1647,7 @@ impl Roaming {
     /// Call when a gateway's connection is gone.
     pub fn gateway_disconnected(&self, gateway: &str) {
         let mut st = self.state.lock().unwrap();
+        st.coredump_clear_retry_at.remove(gateway);
         if let Some(g) = st.gateways.get_mut(gateway) {
             g.online = false;
             g.offline_since = Some(Instant::now());
@@ -1651,6 +1663,7 @@ impl Roaming {
     pub fn forget_gateway(&self, gateway: &str) {
         let mut st = self.state.lock().unwrap();
         st.gateways.remove(gateway);
+        st.coredump_clear_retry_at.remove(gateway);
         st.owners.retain(|_, owner| owner != gateway);
         st.tracker.remove_gateway(gateway);
         info!("Forgot offline gateway {} from roaming state", gateway);
@@ -2177,6 +2190,19 @@ impl Roaming {
         };
         for gateway in to_check {
             self.check_flags(&gateway).await;
+        }
+        let to_retry_clear: Vec<String> = {
+            let st = self.state.lock().unwrap();
+            st.coredump_clear_retry_at
+                .iter()
+                .filter(|(m, retry_at)| now >= **retry_at && st.gateways.get(*m).is_some_and(|g| g.online))
+                .map(|(m, _)| m.clone())
+                .collect()
+        };
+        for gateway in to_retry_clear {
+            if let Some(mut engine) = self.engine(&gateway).await {
+                self.try_clear_coredump(&gateway, &mut engine, "deferred CLEAR").await;
+            }
         }
         let handovers = self.state.lock().unwrap().settle(Instant::now(), &self.cfg);
         for h in handovers {
