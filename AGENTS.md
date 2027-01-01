@@ -60,14 +60,33 @@ Several agents may work here at once, with the user (HclX) reviewing. Read this 
    - A behaviour change gets a test. A protocol or hardware behaviour gets a test against `VirtualDongle` or
      `SimDongle`.
 5. Dashboard changes: check the page at phone width (about 390 px) as well as desktop, in both light and dark mode.
-   Say in the PR how you checked.
+   Keep `w2m` version + short git SHA visible in the header/footer; preserve the `${API}` prefix for reverse-proxy
+   subpaths; keep `header button, .compact-btn { min-height: 0; }` on mobile; verify `onmousedown` target on modal
+   backdrops so drag-selecting does not dismiss modals. Say in the PR how you checked.
 6. Update `README.md` (and `release/config.yaml.template` for a new setting) in the same branch.
-7. Open a PR to the branch you started from:
+7. For bugs: file a GitHub issue with root-cause evidence and add a failing regression test before claiming a fix is
+   verified.
+8. Open a PR to the branch you started from:
    - a title that says what changed;
    - a body with `Closes #<number>`, what you changed, how you tested it (paste the test summary lines), and anything
      left open.
-   The user reviews and merges.
-8. Unsure about anything that could touch hardware or the user's home setup: ask in the issue and wait.
+   The user reviews and merges. Never squash-merge long-lived branches or PRs containing `.git-blame-ignore-revs`
+   commits (such as formatting-only commits); use `--merge`.
+9. Unsure about anything that could touch hardware or the user's home setup: ask in the issue and wait.
+
+## Operational & Testing Gotchas
+
+- **CWD-relative paths:** `wyzesense2mqtt-rs` resolves `state/` (`state.yaml`, `bat-debug.csv`, `ota_history.json`,
+  `ota_queue.yaml`, `ota_overrides.yaml`, `roaming.yaml`) and `config/` (`sensors.yaml`, `dongles.yaml`) relative to
+  its current working directory. Always start it from its intended instance directory.
+- **OTA gating & upgrade order:** Gate OTA by `board_id`, never `SensorType`. Recommended upgrade order:
+  `1. wyzesense2mqtt-rs -> 2. Gateways -> 3. Sensors`. `raw.githubusercontent.com` caches `ota-catalog.json` for 5 min
+  (`POST /api/firmware/check` to refresh).
+- **Battery floors:** Explicit NV `ota_min_mv` overrides persist across firmware upgrades until reset to `0`.
+- **Dongle swap procedure:** Plug in new → `Join Roaming` (wait for `joined`) → `Make this gateway primary instead` →
+  unplug old while keeping `w2m` running until sensors migrate.
+- **Node/UI tests:** If `node` is not installed, JS VM tests in `server.rs` silently skip locally (run in CI). When
+  `node` is available, run `node --check src/web/static/dashboard.js` and `node tests/web_ui_e2e/run.mjs`.
 
 ## Style
 
