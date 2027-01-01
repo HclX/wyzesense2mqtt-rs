@@ -371,19 +371,23 @@ impl Engine {
         };
         // OpenWyzeSense replies all share 0x53F1 and are told apart by sub-ID.
         // Unsolicited notifications (overheard, sensor info/debug, gateway boot) complete nothing.
-        match (cmd, pkt.payload_bytes().and_then(|b| b.first())) {
+        match (cmd, pkt.payload_bytes()) {
             (
                 ows::CMD_OWS_RESPONSE,
                 Some(
-                    &(ows::SUB_OVERHEARD
-                    | ows::SUB_OVERHEARD_SEALED
-                    | ows::SUB_SENSOR_INFO
-                    | ows::SUB_SENSOR_DEBUG
-                    | ows::SUB_GW_BOOT
-                    | ows::SUB_SENSOR_CMD_RSP),
+                    [
+                        ows::SUB_OVERHEARD
+                        | ows::SUB_OVERHEARD_SEALED
+                        | ows::SUB_SENSOR_INFO
+                        | ows::SUB_SENSOR_DEBUG
+                        | ows::SUB_GW_BOOT
+                        | ows::SUB_SENSOR_CMD_RSP,
+                        ..,
+                    ],
                 ),
-            ) => None,
-            (ows::CMD_OWS_RESPONSE, Some(&sub)) => Some(ows::response_key(sub)),
+            )
+            | (ows::CMD_OWS_RESPONSE, Some([ows::SUB_SECLINK_DIAG, ows::DIAG_OP_EVENT, ..])) => None,
+            (ows::CMD_OWS_RESPONSE, Some([sub, ..])) => Some(ows::response_key(*sub)),
             _ => Some(cmd),
         }
     }
@@ -653,6 +657,33 @@ impl Engine {
                             }
                             Err(e) => warn!("Failed to parse OWS sensor cmd rsp: {}", e),
                         },
+                        Some(ows::SUB_SECLINK_DIAG) if bytes.get(1) == Some(&ows::DIAG_OP_EVENT) => {
+                            match ows::parse_seclink_diag_event(bytes) {
+                                Ok(ev) => {
+                                    let gw_mac = shared_dongle_mac.lock().unwrap().clone();
+                                    let sensor = if ev.mac.is_empty() {
+                                        format!("short=0x{:04X}", ev.short_addr)
+                                    } else {
+                                        format!("{} (0x{:04X})", ev.mac, ev.short_addr)
+                                    };
+                                    info!(
+                                        "OWS diag (0x2C) via {}: {} ({}) sensor={} seq={} rssi={}dBm \
+                                         mac_missing={} mac_dups={} sl_missing={} extra={}",
+                                        gw_mac.as_deref().unwrap_or("unknown"),
+                                        ev.kind_name(),
+                                        ev.reason_name(),
+                                        sensor,
+                                        ev.seq,
+                                        ev.rssi,
+                                        ev.mac_missing,
+                                        ev.mac_dups,
+                                        ev.sl_missing,
+                                        ev.extra,
+                                    );
+                                }
+                                Err(e) => warn!("Failed to parse OWS seclink diag: {}", e),
+                            }
+                        }
                         _ => {}
                     }
                 }
