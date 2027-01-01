@@ -28,6 +28,19 @@ pub const SUB_SENSOR_CMD: u8 = 0x28;
 pub const SUB_SENSOR_CMD_RSP: u8 = 0x29;
 pub const SUB_PROVISION_KEY: u8 = 0x2A;
 pub const SUB_COREDUMP: u8 = 0x2B;
+pub const SUB_SECLINK_DIAG: u8 = 0x2C;
+
+pub const DIAG_OP_EVENT: u8 = 0x01;
+pub const DIAG_OP_STATS: u8 = 0x02;
+pub const DIAG_OP_SENSORS: u8 = 0x03;
+
+pub const DIAG_KIND_MAC_GAP: u8 = 0x01;
+pub const DIAG_KIND_SL_GAP: u8 = 0x02;
+pub const DIAG_KIND_SL_HELLO: u8 = 0x03;
+pub const DIAG_KIND_SL_SESSION: u8 = 0x04;
+pub const DIAG_KIND_SL_RESYNC: u8 = 0x05;
+pub const DIAG_KIND_SL_FRAME_ERR: u8 = 0x06;
+pub const DIAG_KIND_SEQ_RESET: u8 = 0x07;
 
 pub const COREDUMP_OP_INFO: u8 = 0x00;
 pub const COREDUMP_OP_READ: u8 = 0x01;
@@ -85,8 +98,9 @@ pub const FLAG_OTA: u32 = 1 << 2;
 pub const FLAG_FIX_ZERO_MAC: u32 = 1 << 1;
 pub const FLAG_ANNOUNCE: u32 = 1 << 3;
 pub const FLAG_ROAM: u32 = 1 << 4;
+pub const FLAG_DIAG: u32 = 1 << 5;
 /// The flags this host sets from its configuration; others (OTA) it leaves alone.
-pub const MANAGED_FLAGS: u32 = FLAG_DEDUP | FLAG_FIX_ZERO_MAC | FLAG_ANNOUNCE | FLAG_ROAM;
+pub const MANAGED_FLAGS: u32 = FLAG_DEDUP | FLAG_FIX_ZERO_MAC | FLAG_ANNOUNCE | FLAG_ROAM | FLAG_DIAG;
 
 pub const STATUS_OK: u8 = 0x00;
 
@@ -747,6 +761,75 @@ pub fn parse_sensor_debug(p: &[u8]) -> Result<SensorDebug, String> {
     Ok(SensorDebug { timestamp_ms, mac, data: p[18..18 + len].to_vec(), rssi: p[18 + len] as i8 })
 }
 
+/// Parsed `OWS_SUB_SECLINK_DIAG` (`0x53F1 0x2C 0x01`) async event (23 bytes).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SeclinkDiagEvent {
+    pub kind: u8,
+    pub reason: u8,
+    pub short_addr: u16,
+    pub seq: u8,
+    pub rssi: i8,
+    pub mac: String,
+    pub mac_missing: u16,
+    pub mac_dups: u16,
+    pub sl_missing: u16,
+    pub extra: u8,
+}
+
+impl SeclinkDiagEvent {
+    pub fn kind_name(&self) -> &'static str {
+        match self.kind {
+            DIAG_KIND_MAC_GAP => "MAC_GAP",
+            DIAG_KIND_SL_GAP => "SL_GAP",
+            DIAG_KIND_SL_HELLO => "SL_HELLO",
+            DIAG_KIND_SL_SESSION => "SL_SESSION",
+            DIAG_KIND_SL_RESYNC => "SL_RESYNC",
+            DIAG_KIND_SL_FRAME_ERR => "SL_FRAME_ERR",
+            DIAG_KIND_SEQ_RESET => "SEQ_RESET",
+            _ => "UNKNOWN",
+        }
+    }
+
+    pub fn reason_name(&self) -> &'static str {
+        match (self.kind, self.reason) {
+            (DIAG_KIND_SL_HELLO, 0) => "ok",
+            (DIAG_KIND_SL_HELLO, 1) => "no_key",
+            (DIAG_KIND_SL_HELLO, 2) => "unpaired",
+            (DIAG_KIND_SL_HELLO, 3) => "bad_tag",
+            (DIAG_KIND_SL_HELLO, 4) => "queue_full",
+            (DIAG_KIND_SL_SESSION, 0) => "tx",
+            (DIAG_KIND_SL_SESSION, 1) => "cleared",
+            (DIAG_KIND_SL_SESSION, 2) => "exhausted",
+            (DIAG_KIND_SL_RESYNC, 0) => "queued",
+            (DIAG_KIND_SL_RESYNC, 1) => "tx",
+            (DIAG_KIND_SL_FRAME_ERR, 0) => "no_session",
+            (DIAG_KIND_SL_FRAME_ERR, 1) => "bad_open",
+            _ => "none",
+        }
+    }
+}
+
+pub fn parse_seclink_diag_event(p: &[u8]) -> Result<SeclinkDiagEvent, String> {
+    if p.len() < 23 || p[0] != SUB_SECLINK_DIAG || p[1] != DIAG_OP_EVENT {
+        return Err(format!("bad seclink diag event: {:02x?}", p));
+    }
+    let raw_mac = &p[8..16];
+    let mac =
+        if raw_mac.iter().all(|&b| b == 0) { String::new() } else { String::from_utf8_lossy(raw_mac).to_string() };
+    Ok(SeclinkDiagEvent {
+        kind: p[2],
+        reason: p[3],
+        short_addr: u16::from_le_bytes([p[4], p[5]]),
+        seq: p[6],
+        rssi: p[7] as i8,
+        mac,
+        mac_missing: u16::from_le_bytes([p[16], p[17]]),
+        mac_dups: u16::from_le_bytes([p[18], p[19]]),
+        sl_missing: u16::from_le_bytes([p[20], p[21]]),
+        extra: p[22],
+    })
+}
+
 /// Parses `OWS_SUB_GW_BOOT`: `[0x27, reset_source(1), radio_ok(1)]`.
 pub fn parse_gw_boot(p: &[u8]) -> Result<(u8, bool), String> {
     if p.len() < 3 || p[0] != SUB_GW_BOOT {
@@ -1339,6 +1422,26 @@ mod tests {
 
         assert_eq!(parse_gw_boot(&[SUB_GW_BOOT, 7, 1]).unwrap(), (7, true));
         assert_eq!(reset_source_name(7), "WARMRESET_WDT");
+    }
+
+    #[test]
+    fn test_parse_seclink_diag_event() {
+        let mut p = vec![SUB_SECLINK_DIAG, DIAG_OP_EVENT, DIAG_KIND_MAC_GAP, 0, 0x55, 0x00, 14, (-104i8) as u8];
+        p.extend_from_slice(b"778B77D9");
+        p.extend_from_slice(&7u16.to_le_bytes());
+        p.extend_from_slice(&3u16.to_le_bytes());
+        p.extend_from_slice(&2u16.to_le_bytes());
+        p.push(4);
+        let ev = parse_seclink_diag_event(&p).unwrap();
+        assert_eq!(ev.kind_name(), "MAC_GAP");
+        assert_eq!(ev.short_addr, 0x0055);
+        assert_eq!(ev.seq, 14);
+        assert_eq!(ev.rssi, -104);
+        assert_eq!(ev.mac, "778B77D9");
+        assert_eq!(ev.mac_missing, 7);
+        assert_eq!(ev.mac_dups, 3);
+        assert_eq!(ev.sl_missing, 2);
+        assert_eq!(ev.extra, 4);
     }
 
     #[test]

@@ -201,6 +201,9 @@ pub struct OwsFeatures {
     /// gateways sharing one network identity.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub roam: Option<bool>,
+    /// Emit `OWS_SUB_SECLINK_DIAG (0x2C)` async events (MAC/SL seq gaps & seclink init).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diag: Option<bool>,
 }
 
 impl OwsFeatures {
@@ -211,22 +214,23 @@ impl OwsFeatures {
             fix_zero_mac: over.fix_zero_mac.or(self.fix_zero_mac),
             announce: over.announce.or(self.announce),
             roam: over.roam.or(self.roam),
+            diag: over.diag.or(self.diag),
         }
     }
 
-    /// As `0x53F0` flag bits. Both `announce` and `roam` default to `true` on
-    /// the `ows` branch so gateways advertise OpenWyzeSense capabilities (such
-    /// as sensor version info `0xC4`) and stay in roaming mode even when only a
-    /// single gateway is online after a restart (#140), unless explicitly disabled.
+    /// As `0x53F0` flag bits. `announce`, `roam`, and `diag` default to `true`
+    /// unless explicitly disabled.
     pub fn flags(&self) -> u32 {
         use crate::protocol::ows;
         let announce = self.announce.or(Some(true));
         let roam = self.roam.or(Some(true));
+        let diag = self.diag.or(Some(true));
         [
             (self.dedup, ows::FLAG_DEDUP),
             (self.fix_zero_mac, ows::FLAG_FIX_ZERO_MAC),
             (announce, ows::FLAG_ANNOUNCE),
             (roam, ows::FLAG_ROAM),
+            (diag, ows::FLAG_DIAG),
         ]
         .iter()
         .filter(|(on, _)| *on == Some(true))
