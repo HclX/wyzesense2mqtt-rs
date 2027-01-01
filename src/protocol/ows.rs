@@ -804,6 +804,7 @@ impl SeclinkDiagEvent {
             (DIAG_KIND_SL_RESYNC, 1) => "tx",
             (DIAG_KIND_SL_FRAME_ERR, 0) => "no_session",
             (DIAG_KIND_SL_FRAME_ERR, 1) => "bad_open",
+            (DIAG_KIND_SL_FRAME_ERR, 2) => "replay",
             _ => "none",
         }
     }
@@ -1442,6 +1443,20 @@ mod tests {
         assert_eq!(ev.mac_dups, 3);
         assert_eq!(ev.sl_missing, 2);
         assert_eq!(ev.extra, 4);
+
+        let mut f = vec![SUB_SECLINK_DIAG, DIAG_OP_EVENT, DIAG_KIND_SL_FRAME_ERR, 2, 0x0F, 0x00, 245, (-91i8) as u8];
+        f.extend_from_slice(b"777C1FCA");
+        f.extend_from_slice(&0u16.to_le_bytes());
+        f.extend_from_slice(&2u16.to_le_bytes());
+        f.extend_from_slice(&0u16.to_le_bytes());
+        f.push(0);
+        let ev_replay = parse_seclink_diag_event(&f).unwrap();
+        assert_eq!(ev_replay.kind_name(), "SL_FRAME_ERR");
+        assert_eq!(ev_replay.reason_name(), "replay");
+        f[3] = 1;
+        assert_eq!(parse_seclink_diag_event(&f).unwrap().reason_name(), "bad_open");
+        f[3] = 0;
+        assert_eq!(parse_seclink_diag_event(&f).unwrap().reason_name(), "no_session");
     }
 
     #[test]
